@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "karv": {
+      "command": "karv",
+      "args": ["mcp"]
+    }
+  }
+}

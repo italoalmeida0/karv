@@ -1,0 +1,12 @@
+target/
+dist/
+.git/
+docs/
+tests/
+*.png
+*.mp4
+*.gif
+*.glb
+*.obj
+*.stl
+__pycache__/

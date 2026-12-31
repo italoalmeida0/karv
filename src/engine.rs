@@ -1,0 +1,5732 @@
+use crate::io::{base64_encode, encode_png_bytes, export_glb, export_obj, export_stl, load_image_rgba, load_project, save_png, save_project};
+use crate::math::{Vec3, parse_color, parse_color_strict};
+use crate::mesh::{StrandPoint, make_cylinder_caps, make_extrude, make_gem, make_hollow_frame, make_icosphere, make_lathe, make_loft_rings, make_param_loft, make_strand_ext, make_subdiv_box, make_torus};
+use crate::py_sandbox;
+use crate::ref_tools::{ref_contour, ref_grid_render, ref_measure, ref_palette, ref_pick};
+use crate::ref_vision::{
+    RefCalibration, fit_part_to_ref, ref_analyze_render, ref_measure_feature, ref_ruler_render,
+    ref_trace_render, ref_trace_seed_points, ref_trace_to_3d_data,
+};
+use crate::render::{RenderMode, RenderOptions, render_scene};
+use crate::scene::{Part, ProjectState, sanitize};
+use crate::sculpt::{BrushMask, Falloff, LatticeCage, PaintParams, bake_vertex_ao, brush_crease_stroke, brush_flatten, brush_grab, brush_inflate, brush_noise, brush_pinch, brush_smooth, conform_to_target, deform_modifier, make_wrapped_band, paint_faces_textured, paint_normal, paint_sphere, symmetrize_mesh};
+use crate::sdf::{SdfBoolOp, SdfNode, SdfShape, SdfStack};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub struct ExecResult {
+    pub json: Value,
+    pub png_bytes: Option<Vec<u8>>,
+}
+
+fn f3(v: Option<&Value>, def: [f32; 3]) -> [f32; 3] {
+    let Some(arr) = v.and_then(|x| x.as_array()) else { return def };
+    if arr.len() < 3 { return def; }
+    [
+        arr[0].as_f64().unwrap_or(def[0] as f64) as f32,
+        arr[1].as_f64().unwrap_or(def[1] as f64) as f32,
+        arr[2].as_f64().unwrap_or(def[2] as f64) as f32,
+    ]
+}
+
+fn f1(v: Option<&Value>, def: f32) -> f32 {
+    v.and_then(|x| x.as_f64()).unwrap_or(def as f64) as f32
+}
+
+fn b1(v: Option<&Value>, def: bool) -> bool {
+    v.and_then(|x| x.as_bool()).unwrap_or(def)
+}
+
+fn u1(v: Option<&Value>, def: u64) -> u64 {
+    v.and_then(|x| x.as_u64()).unwrap_or(def)
+}
+
+fn s1<'a>(v: Option<&'a Value>, def: &'a str) -> &'a str {
+    v.and_then(|x| x.as_str()).unwrap_or(def)
+}
+
+fn color_arg_strict(v: Option<&Value>, def: [f32; 3], field: &str) -> Result<[f32; 3], String> {
+    let Some(val) = v else { return Ok(def); };
+    if val.is_null() { return Ok(def); }
+    if let Some(s) = val.as_str() {
+        return parse_color_strict(s);
+    }
+    if let Some(arr) = val.as_array() {
+        if arr.len() < 3 || arr.len() > 4 {
+            return Err(format!("invalid {field}: expected [r,g,b] array of length 3, got length {}", arr.len()));
+        }
+        let r = arr[0].as_f64().ok_or_else(|| format!("invalid {field}[0]: expected number"))? as f32;
+        let g = arr[1].as_f64().ok_or_else(|| format!("invalid {field}[1]: expected number"))? as f32;
+        let b = arr[2].as_f64().ok_or_else(|| format!("invalid {field}[2]: expected number"))? as f32;
+        if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+            return Err(format!("invalid {field}: color components must be finite numbers"));
+        }
+        if r < 0.0 || g < 0.0 || b < 0.0 || r > 255.0 || g > 255.0 || b > 255.0 {
+            return Err(format!("invalid {field}: RGB values [{r}, {g}, {b}] out of range (expected 0..1 or 0..255)"));
+        }
+        let mx = r.max(g).max(b);
+        if mx > 1.0 {
+            // If max > 1.0, must be valid 0..255 scale (not mixed normalized float like [2.0, 0.5, 0.5])
+            let has_frac_small = [r, g, b].iter().any(|&c| c > 0.0 && c < 1.0);
+            if has_frac_small {
+                return Err(format!("invalid {field}: mixed out-of-range RGB [{r}, {g}, {b}] (expected all 0..1 or all 0..255)"));
+            }
+            return Ok([r / 255.0, g / 255.0, b / 255.0]);
+        }
+        return Ok([r, g, b]);
+    }
+    Err(format!("invalid {field}: expected #RRGGBB string, color name, or [r,g,b] array"))
+}
+
+fn pos_usize_arg(v: Option<&Value>, def: usize, field: &str) -> Result<usize, String> {
+    let Some(val) = v else { return Ok(def); };
+    if val.is_null() { return Ok(def); }
+    let Some(n) = val.as_i64().or_else(|| val.as_f64().map(|f| f.round() as i64)) else {
+        return Err(format!("invalid {field}: expected positive integer, got {val}"));
+    };
+    if n <= 0 {
+        return Err(format!("invalid {field}: {n} must be > 0"));
+    }
+    Ok(n as usize)
+}
+
+fn is_valid_view(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "" | "hero" | "3/4" | "front" | "back" | "left" | "right" | "top" | "bottom" | "angle" | "side" | "custom" | "ref"
+    )
+}
+
+fn parse_axis_strict(v: Option<&Value>, def: char, field: &str) -> Result<char, String> {
+    let Some(val) = v else { return Ok(def); };
+    if val.is_null() { return Ok(def); }
+    let Some(s) = val.as_str() else {
+        return Err(format!("invalid {field}: expected 'x', 'y', or 'z'"));
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "x" => Ok('x'),
+        "y" => Ok('y'),
+        "z" => Ok('z'),
+        other => Err(format!("invalid {field} '{other}': expected 'x', 'y', or 'z'")),
+    }
+}
+
+fn is_valid_boolean_op(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "union" | "add" | "subtract" | "diff" | "difference" | "intersect" | "intersection")
+}
+
+fn is_valid_uv_mode(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "box" | "triplanar" | "spherical" | "sphere" | "cylindrical" | "cylinder" | "planar" | "top" | "front")
+}
+
+fn is_valid_rig_preset(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "humanoid" | "biped" | "chibi" | "stylized" | "quadruped" | "animal" | "dog" | "cat" | "horse"
+        | "humanoid_fingers" | "chibi_fingers" | "biped_fingers"
+    )
+}
+
+fn is_valid_clay_shape(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "sphere" | "ball" | "ellipsoid" | "oval" | "capsule" | "limb" | "box" | "rbox" | "round_box"
+        | "cylinder" | "cyl" | "torus" | "ring" | "tube" | "strand" | "plane" | "cut_plane"
+    )
+}
+
+fn is_valid_clay_op(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "union" | "add" | "smooth_union" | "sunion" | "smin"
+        | "sub" | "subtract" | "cut" | "keep_above" | "keep_below"
+        | "ssub" | "smooth_sub" | "smooth_subtract" | "carve"
+        | "isect" | "intersect" | "clip" | "sisect" | "smooth_intersect"
+    )
+}
+
+fn is_valid_bump_type(s: &str) -> bool {
+    s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none") || is_valid_detail_type(s)
+}
+
+fn f3_strict(v: Option<&Value>, def: [f32; 3], field: &str, allow_scalar: bool) -> Result<[f32; 3], String> {
+    let Some(val) = v else { return Ok(def); };
+    if val.is_null() { return Ok(def); }
+    if allow_scalar {
+        if let Some(s) = val.as_f64() {
+            let f = s as f32;
+            if !f.is_finite() { return Err(format!("invalid {field}: must be finite")); }
+            return Ok([f, f, f]);
+        }
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(format!("invalid {field}: expected [x, y, z] array, got {val}"));
+    };
+    if arr.len() != 3 {
+        return Err(format!("invalid {field}: expected 3 elements [x, y, z], got {}", arr.len()));
+    }
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let f = arr[i].as_f64().ok_or_else(|| format!("invalid {field}[{i}]: expected number, got {}", arr[i]))? as f32;
+        if !f.is_finite() { return Err(format!("invalid {field}[{i}]: must be finite")); }
+        out[i] = f;
+    }
+    Ok(out)
+}
+
+fn check_nonzero_scale(s: Vec3) -> Result<(), String> {
+    if s.x.abs() < 1e-6 || s.y.abs() < 1e-6 || s.z.abs() < 1e-6 {
+        return Err(format!("invalid scale [{:.3}, {:.3}, {:.3}]: scale components must be non-zero", s.x, s.y, s.z));
+    }
+    Ok(())
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (curr[j] + 1).min(prev[j + 1] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn is_valid_lighting(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "" | "studio" | "outdoor" | "daylight" | "sun" | "sunset" | "golden" | "golden_hour"
+        | "miami" | "night" | "neon" | "night_neon" | "dramatic" | "rim" | "dark"
+    )
+}
+
+fn is_valid_render_mode(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "" | "shaded" | "flat" | "wire" | "wireframe" | "clay" | "normal" | "normals"
+        | "depth" | "z" | "zones" | "diff" | "studio" | "pbr" | "raytrace" | "cycles"
+    )
+}
+
+fn is_valid_detail_type(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "rock" | "stone" | "bark" | "wood" | "wood_grain" | "concrete" | "asphalt" | "brick"
+        | "scales" | "leather" | "leather_grain" | "fabric" | "fabric_weave" | "cloth"
+        | "skin_pores" | "water" | "water_ripples" | "carbon_fiber" | "brushed_metal"
+    )
+}
+
+/// Validate command keys against allowed parameters and emit "did you mean ...?" on typos!
+fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
+    let Some(obj) = cmd.as_object() else { return Ok(()); };
+    const RENDER_KEYS: &[&str] = &[
+        "cmd", "action", "render", "render_opts", "out", "include_base64",
+        "width", "height", "mode", "sheet", "view", "yaw", "pitch", "fov", "fov_deg",
+        "lighting", "shadows", "ssaa", "ao_rays", "grid", "rulers", "wire", "bbox",
+        "handles", "lattice", "faces", "verts", "labels", "skeleton", "title",
+        "only_part", "zoom_part", "zoom_box", "slice", "ref_compare", "part_compare",
+        "ref_crop", "use_ref_camera", "align", "mask", "ref_mask", "shadow_reject",
+        "parts", "exclude_groups", "exclude_parts", "verbose",
+    ];
+    let allowed: Option<&[&str]> = match action {
+        "add_part" | "create" | "loft" | "extrude" | "lathe" | "hollow_frame" | "gem" => Some(&[
+            "name", "part", "kind", "shape", "color", "pos", "center", "rot", "rotate_deg", "scale",
+            "flat", "flat_front", "twist_deg", "tag", "group", "parent", "mirror_x", "radius", "subdiv", "half", "size", "segs",
+            "bevel", "thickness", "depth", "sides", "rings", "dome_height", "r_bot", "r_top",
+            "major", "minor", "seg_u", "seg_v", "points", "samples", "profile", "cap_start", "cap_end",
+            "cap_bottom", "cap_top", "closed", "up_hint", "polygon", "init_handles", "handle_count",
+        ]),
+        "tube" | "ribbon" | "spike" => Some(&[
+            "name", "part", "color", "flat", "group", "mirror_x", "up_hint", "radius", "rx", "ry",
+            "points", "samples", "sides", "profile", "closed", "cap_start", "cap_end", "thickness",
+            "twist_deg", "base", "pos", "tip", "mid", "bend", "r_base", "r_mid", "r_tip",
+        ]),
+        "transform" | "move" => Some(&[
+            "part", "translate", "delta", "offset", "rotate_deg", "rot", "scale", "local", "move_rig",
+        ]),
+        "group_transform" => Some(&[
+            "group", "parts", "translate", "offset", "rotate_deg", "rot", "scale", "pivot", "move_rig",
+        ]),
+        "subdivide" => Some(&[
+            "part", "levels", "smooth", "crease_angle_deg", "crease_deg",
+        ]),
+        "decimate" => Some(&["part", "target_tris"]),
+        "set_material" | "material" | "mat" => Some(&[
+            "part", "parts", "group", "preset", "type", "color", "use_preset_color",
+            "metallic", "roughness", "opacity", "ior", "clearcoat", "clearcoat_roughness",
+            "subsurface", "sheen", "emissive", "emissive_strength",
+            "bump_type", "bump_scale", "bump_strength", "roughness_var", "double_sided",
+        ]),
+        "recolor" => Some(&["part", "color"]),
+        "boolean" | "csg" => Some(&[
+            "part", "a", "other", "b", "target", "op", "to", "out_part", "res",
+            "smooth_k", "blend", "keep_dense", "decimate_tris", "keep_other", "keep",
+            "flat", "color", "group",
+        ]),
+        "bevel" => Some(&["part", "width", "amount", "segments", "segs", "angle_deg", "angle", "clamp_overlap"]),
+        "shell" | "solidify" => Some(&["part", "thickness", "offset"]),
+        "inset_extrude" | "inset" | "extrude_faces" => Some(&[
+            "part", "faces", "dir", "normal_dir", "angle_deg", "angle", "center", "pos", "radius",
+            "inset", "extrude", "depth", "individual",
+        ]),
+        "array" => Some(&[
+            "part", "to", "count", "offset", "rotate_deg", "rot",
+            "radial_axis", "radial_center", "center", "radial_angle_deg", "angle_deg",
+        ]),
+        "displace_detail" => Some(&["part", "detail_type", "kind", "scale", "strength", "seed"]),
+        "sculpt" | "grab" | "inflate" | "deflate" | "smooth" | "flatten" | "pinch" | "crease" | "stroke" | "noise" | "paint" | "deform" | "paint_fill" | "paint_faces" | "paint_region" => Some(&[
+            "part", "parts", "brush", "op", "pos", "center", "radius", "falloff", "sym",
+            "mask_x", "mask_y", "mask_z", "delta", "amount", "strength", "global", "iters", "lambda",
+            "taubin", "normal", "points", "from", "to", "depth", "pinch", "amp", "freq", "seed",
+            "octaves", "color", "color2", "mix_mode", "mix", "jitter", "hue_jitter", "sat_jitter",
+            "noise_freq", "per_face", "faces", "box_min", "box_max", "normal_dir", "min_dot", "max_dot",
+            "kind", "modifier", "axis", "pivot", "angle_deg",
+        ]),
+        "clay_add" => Some(&[
+            "part", "id", "shape", "op", "blend", "k", "mirror_x", "color", "noise_amp", "noise_freq",
+            "noise_seed", "center", "pos", "radii", "scale", "rotate_deg", "rot", "a", "b", "r_a", "r_b",
+            "radius", "half", "size", "bevel", "major", "minor", "thickness", "tube", "points", "point",
+            "normal", "height", "length", "build", "res", "project_iters", "flat", "decimate_tris",
+        ]),
+        "rig_template" | "rig_init" => Some(&["preset", "kind", "auto_fit", "floor_y", "fingers", "hands"]),
+        "rig_add_bone" => Some(&["name", "parent", "head", "tail", "roll_deg"]),
+        "rig_remove_bone" => Some(&["bone", "name"]),
+        "rig_transform" => Some(&["translate", "offset", "rotate_deg", "rot", "scale", "pivot"]),
+        "rig_auto_bind" => Some(&["mode", "joint_blend", "joint_radius", "include_base", "overwrite", "only_unbound", "floating_parts"]),
+        "rig_bind_part" => Some(&["part", "parts", "group", "bone"]),
+        "rig_skin_part" => Some(&["part", "bones", "mode", "joint_blend", "joint_radius"]),
+        "rig_set_weights" => Some(&["part", "bone", "weight", "verts", "center", "pos", "radius"]),
+        "pose_set" => Some(&["bone", "clear", "pos", "poses", "rot", "rot_deg", "scale"]),
+        "anim_create" => Some(&["name", "duration", "fps", "looping"]),
+        "anim_delete" => Some(&["clip", "name"]),
+        "anim_preset" => Some(&["preset", "kind", "name", "duration", "stride", "arm_swing", "bounce", "height", "lean", "fps"]),
+        "anim_keyframe" => Some(&["clip", "name", "keyframes", "bone", "time", "rot_deg", "rot", "pos", "scale", "extend"]),
+        "anim_sheet" => Some(&["clip", "name", "frames", "floor_y"]),
+        "anim_video" | "turntable" => Some(&["clip", "name", "turntable", "frames", "fps", "speed", "qp", "path"]),
+        "anim_diagnose" => Some(&["clip", "name", "floor_y"]),
+        "morph_save" => Some(&["part", "name", "base_snapshot", "target_part", "restore_base"]),
+        "morph_set" => Some(&["part", "name", "weight", "weights"]),
+        "morph_list" => Some(&["part"]),
+        "clay_build" => Some(&["part", "res", "project_iters", "smooth_iters", "flat", "decimate_tris"]),
+        "clay_remove" => Some(&["part", "id"]),
+        "duplicate" | "dup" => Some(&["part", "from", "to", "name", "offset", "translate", "rot", "rotate_deg", "scale", "mirror_x", "mirror_y", "mirror_z", "color", "group", "overwrite"]),
+        "merge" => Some(&["into", "part", "parts", "keep", "weld", "overwrite"]),
+        "mirror" => Some(&["part", "axis"]),
+        "mirror_part" => Some(&["part", "from", "to", "name", "axis", "color", "group", "overwrite"]),
+        "symmetrize" => Some(&["part", "axis"]),
+        "conform" | "shrinkwrap" | "wrap" => Some(&["part", "target", "mode", "dir", "offset", "surface_offset", "strength"]),
+        "conform_group" => Some(&["parts", "target", "dir", "offset", "surface_offset", "layer_step"]),
+        "place_on" | "snap_to_surface" => Some(&["part", "target", "point", "pos", "ray_from", "ray_dir", "dir", "offset", "surface_offset", "sink", "align_normal", "up_axis", "spin", "spin_deg", "scale"]),
+        "scatter_on" => Some(&["part", "template", "target", "prefix", "group", "count", "min_dist", "normal_min_y", "offset", "surface_offset", "sink", "align_normal", "up_axis", "scale_range", "yaw_jitter_deg", "seed"]),
+        "shade" => Some(&["part", "flat", "smooth", "mode"]),
+        "uv_unwrap" => Some(&["part", "mode", "scale"]),
+        "paint_wear" | "cavity_wear" => Some(&["part", "cavity_color", "cavity_strength", "edge_color", "edge_strength"]),
+        "bake_ao" => Some(&["part", "radius", "strength"]),
+        "delete" | "remove" => Some(&["part"]),
+        "rename" => Some(&["part", "from", "to", "overwrite"]),
+        "visible" => Some(&["part", "visible"]),
+        "group_visible" | "solo_group" => Some(&["group", "visible", "solo"]),
+        "lattice_init" => Some(&["part", "nx", "ny", "nz", "pad"]),
+        "lattice_bake" => Some(&["part"]),
+        "handles_init" => Some(&["part", "count"]),
+        "handle_move" => Some(&["part", "id", "delta", "along_normal", "radius", "falloff", "sym", "mask_x", "mask_y", "mask_z"]),
+        "wrap_band" | "band" => Some(&["name", "part", "target", "y", "height", "thickness", "offset", "surface_offset", "sides", "tilt_x_deg", "color", "flat"]),
+        "export" => Some(&["path", "format", "bake_pose"]),
+        "new" | "project_new" => Some(&["name", "clear_ref", "clear_prelude"]),
+        "stats" | "status" => Some(&["full", "verbose", "include_parts"]),
+        "batch" => Some(&["commands", "atomic"]),
+        "lattice_move" => Some(&["part", "id", "ijk", "delta", "sym_x", "moves"]),
+        "move_verts" | "nudge_verts" => Some(&["part", "ids", "delta", "sym_x"]),
+        "ref_pick" | "pick_color" => Some(&["x", "y", "x1", "y1", "radius"]),
+        "render" | "inspect" | "diff" | "ref_compare" | "part_compare" => Some(&["snapshot", "baseline"]),
+        _ => None,
+    };
+    if let Some(cmd_keys) = allowed {
+        for key in obj.keys() {
+            if RENDER_KEYS.contains(&key.as_str()) || cmd_keys.contains(&key.as_str()) {
+                continue;
+            }
+            // Semantic parameter alias hints before edit-distance fallback (avoids misleading suggestions like 'tube' -> 'name')
+            let semantic_hint: Option<&str> = match key.as_str() {
+                "tube" | "tube_radius" | "minor_radius" => Some("thickness"),
+                "segments" | "subdivisions" => if cmd_keys.contains(&"segments") { Some("segments") } else if cmd_keys.contains(&"segs") { Some("segs") } else if cmd_keys.contains(&"subdiv") { Some("subdiv") } else { None },
+                "diameter" => Some("radius"),
+                "position" | "origin" | "location" => if cmd_keys.contains(&"pos") { Some("pos") } else if cmd_keys.contains(&"center") { Some("center") } else { None },
+                "rotation" | "angles" => if cmd_keys.contains(&"rot") { Some("rot") } else if cmd_keys.contains(&"rotate_deg") { Some("rotate_deg") } else { None },
+                _ => None,
+            };
+            if let Some(hint) = semantic_hint.filter(|h| cmd_keys.contains(h)) {
+                return Err(format!("unknown argument '{key}' for '{action}'; did you mean '{hint}'?"));
+            }
+            // Find closest suggestion by tight Levenshtein distance (prevents unrelated short-word guesses!)
+            let best = cmd_keys.iter().chain(RENDER_KEYS.iter())
+                .map(|&cand| (cand, levenshtein(key, cand)))
+                .min_by_key(|&(_, d)| d);
+            if let Some((cand, d)) = best {
+                let max_len = key.len().max(cand.len());
+                if d <= 2 && d * 2 < max_len {
+                    return Err(format!("unknown argument '{key}' for '{action}'; did you mean '{cand}'?"));
+                }
+            }
+            return Err(format!("unknown argument '{key}' for '{action}' (valid: {:?})", cmd_keys));
+        }
+    }
+    Ok(())
+}
+
+type SkinSnap = (Vec<Vec3>, Vec<[u16; 4]>, Vec<[f32; 4]>, Option<usize>);
+
+fn snapshot_part_skin(state: &ProjectState, part_name: &str) -> Option<SkinSnap> {
+    let p = state.scene.parts.get(part_name)?;
+    let rigid_bi = state.scene.rig.as_ref().and_then(|r| {
+        let bn = r.part_bindings.get(part_name)?;
+        r.bones.iter().position(|b| &b.name == bn)
+    });
+    if rigid_bi.is_none() && (p.mesh.skin_joints.is_empty() || p.mesh.skin_joints.len() != p.mesh.positions.len()) {
+        return None;
+    }
+    Some((p.mesh.positions.clone(), p.mesh.skin_joints.clone(), p.mesh.skin_weights.clone(), rigid_bi))
+}
+
+fn restore_part_skin(mesh: &mut crate::mesh::Mesh, snap: Option<SkinSnap>) {
+    if let Some((old_p, old_j, old_w, rigid_bi)) = snap {
+        crate::rig::preserve_mesh_skin_weights(&old_p, &old_j, &old_w, mesh, rigid_bi);
+    }
+}
+
+fn polygon_has_self_intersection(poly: &[[f32; 2]]) -> bool {
+    let n = poly.len();
+    if n < 4 { return false; }
+    let orient = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> f32 {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let seg_cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]| -> bool {
+        let o1 = orient(a, b, c);
+        let o2 = orient(a, b, d);
+        let o3 = orient(c, d, a);
+        let o4 = orient(c, d, b);
+        (o1 * o2 < -1e-9) && (o3 * o4 < -1e-9)
+    };
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 { continue; }
+            let c = poly[j];
+            let d = poly[(j + 1) % n];
+            if seg_cross(a, b, c, d) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn polygon_abs_area(poly: &[[f32; 2]]) -> f32 {
+    let n = poly.len();
+    if n < 3 { return 0.0; }
+    let mut s = 0.0f32;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        s += poly[i][0] * poly[j][1] - poly[j][0] * poly[i][1];
+    }
+    0.5 * s.abs()
+}
+
+fn color_arg(v: Option<&Value>, def: [f32; 3]) -> [f32; 3] {
+    let Some(val) = v else { return def };
+    if let Some(s) = val.as_str() {
+        return parse_color(s);
+    }
+    if let Some(arr) = val.as_array() {
+        if arr.len() >= 3 {
+            let r = arr[0].as_f64().unwrap_or(def[0] as f64) as f32;
+            let g = arr[1].as_f64().unwrap_or(def[1] as f64) as f32;
+            let b = arr[2].as_f64().unwrap_or(def[2] as f64) as f32;
+            if r > 1.0 || g > 1.0 || b > 1.0 {
+                return [r / 255.0, g / 255.0, b / 255.0];
+            }
+            return [r, g, b];
+        }
+    }
+    def
+}
+
+fn parse_mask(cmd: &Value) -> BrushMask {
+    let sym = cmd.get("sym").and_then(|v| v.as_str()).and_then(|s| s.chars().next()).and_then(|c| {
+        let lc = c.to_ascii_lowercase();
+        if lc == 'x' || lc == 'y' || lc == 'z' { Some(lc) } else { None }
+    });
+    let range = |k: &str| -> Option<[f32; 2]> {
+        let a = cmd.get(k)?.as_array()?;
+        if a.len() < 2 { return None; }
+        Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32])
+    };
+    BrushMask {
+        x_range: range("mask_x"),
+        y_range: range("mask_y"),
+        z_range: range("mask_z"),
+        sym,
+    }
+}
+
+fn translate_mount_path(raw: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    let rest_opt = norm.strip_prefix("/mnt/.virtiofs-root/shared/")
+        .or_else(|| norm.strip_prefix("/mnt/"));
+    if let Some(rest) = rest_opt {
+        if rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b'/' {
+            let drv = (rest.as_bytes()[0] as char).to_ascii_uppercase();
+            let tail = rest[2..].replace('/', "\\");
+            return format!("{drv}:\\{tail}");
+        }
+    }
+    raw.to_string()
+}
+
+fn cwd_is_writable() -> bool {
+    let Ok(cwd) = std::env::current_dir() else { return false; };
+    let s = cwd.to_string_lossy().to_ascii_lowercase();
+    if s.contains("\\windows\\system32") || s.contains("\\windowsapps") || s.contains("\\program files") {
+        return false;
+    }
+    true
+}
+
+/// Lexically normalize `.` and `..` path components without requiring the target file to exist.
+fn normalize_lexical_path(p: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(out.components().next_back(), Some(Component::RootDir | Component::Prefix(_))) {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn path_contains_parent_dir(p: &std::path::Path) -> bool {
+    p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn abs_base_dir(dir: &std::path::Path) -> PathBuf {
+    if dir.is_absolute() {
+        normalize_lexical_path(dir)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        normalize_lexical_path(&cwd.join(dir))
+    } else {
+        normalize_lexical_path(dir)
+    }
+}
+
+fn strip_win_verbatim(s: &str) -> &str {
+    s.strip_prefix("//?/unc/")
+        .or_else(|| s.strip_prefix("//?/"))
+        .unwrap_or(s)
+}
+
+fn path_within_base(path: &std::path::Path, base: &std::path::Path) -> bool {
+    let ps_raw = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let bs_raw = base.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let ps = strip_win_verbatim(&ps_raw);
+    let bs_trim = strip_win_verbatim(&bs_raw).trim_end_matches('/');
+    ps == bs_trim || ps.starts_with(&format!("{bs_trim}/"))
+}
+
+/// Canonicalize the deepest existing ancestor of `path` (resolving all NTFS junctions and symlinks!).
+/// Inspects `symlink_metadata` (no-follow) on EVERY walked component so dangling symlinks / dangling NTFS
+/// junctions pointing outside `base` can NEVER slip past `exists() == false`!
+fn canonicalize_with_tail(path: &std::path::Path) -> Result<PathBuf, String> {
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if let Ok(mut canon) = std::fs::canonicalize(&cur) {
+                for comp in tail.into_iter().rev() {
+                    canon.push(comp);
+                }
+                return Ok(canon);
+            }
+            // Entry exists as a link/reparse point whose target does not exist (dangling symlink/junction)!
+            // Follow read_link once and resolve its target recursively so containment checks still run on the real destination!
+            if meta.file_type().is_symlink() || std::fs::read_link(&cur).is_ok() {
+                if let Ok(link_target) = std::fs::read_link(&cur) {
+                    let resolved_link = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        cur.parent().map(|p| p.join(&link_target)).unwrap_or(link_target)
+                    };
+                    let mut full = normalize_lexical_path(&resolved_link);
+                    for comp in tail.into_iter().rev() {
+                        full.push(comp);
+                    }
+                    // Resolve any existing prefix of the link target itself (non-recursive 1-hop)
+                    let mut tc = full.clone();
+                    let mut ttail: Vec<std::ffi::OsString> = Vec::new();
+                    while let Err(_) = std::fs::canonicalize(&tc) {
+                        match (tc.file_name().map(|s| s.to_os_string()), tc.parent().map(|p| p.to_path_buf())) {
+                            (Some(nm), Some(pr)) if pr != tc => {
+                                ttail.push(nm);
+                                tc = pr;
+                            }
+                            _ => return Ok(full),
+                        }
+                    }
+                    if let Ok(mut canon) = std::fs::canonicalize(&tc) {
+                        for comp in ttail.into_iter().rev() {
+                            canon.push(comp);
+                        }
+                        return Ok(canon);
+                    }
+                    return Ok(full);
+                }
+                return Err(format!("unresolvable symlink/junction at '{}'", cur.display()));
+            }
+            break;
+        }
+        match (cur.file_name().map(|s| s.to_os_string()), cur.parent().map(|p| p.to_path_buf())) {
+            (Some(name), Some(parent)) if parent != cur => {
+                tail.push(name);
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    Ok(normalize_lexical_path(path))
+}
+
+fn canonical_within_base(path: &std::path::Path, base: &std::path::Path) -> bool {
+    let Ok(canon_base) = canonicalize_with_tail(base) else { return false; };
+    let Ok(canon_target) = canonicalize_with_tail(path) else { return false; };
+    path_within_base(&canon_target, &canon_base)
+}
+
+fn validate_crop_rect(crop: [f32; 4], img_w: u32, img_h: u32) -> Result<[f32; 4], String> {
+    let [x0, y0, x1, y1] = crop;
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return Err("crop coordinates must be finite numbers".into());
+    }
+    if x0 < 0.0 || y0 < 0.0 || x1 < 0.0 || y1 < 0.0 {
+        return Err(format!("crop coordinates out of bounds (negative value in [{x0}, {y0}, {x1}, {y1}])"));
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return Err(format!("invalid crop [{x0}, {y0}, {x1}, {y1}]: require x0 < x1 and y0 < y1"));
+    }
+    let any_gt1 = x0 > 1.0 || y0 > 1.0 || x1 > 1.0 || y1 > 1.0;
+    if any_gt1 {
+        let any_frac_unit = [x0, y0, x1, y1].iter().any(|&v| v > 0.0 && v < 1.0)
+            || ([x0, y0, x1, y1].iter().all(|&v| v <= 2.0)
+                && [x0, y0, x1, y1].iter().any(|&v| (v - v.round()).abs() > 1e-4));
+        if any_frac_unit {
+            return Err(format!(
+                "normalized crop coordinates must be within [0.0, 1.0] (got [{x0}, {y0}, {x1}, {y1}])"
+            ));
+        }
+        if x1 > img_w as f32 || y1 > img_h as f32 {
+            return Err(format!(
+                "pixel crop [{x0}, {y0}, {x1}, {y1}] exceeds image bounds ({img_w}x{img_h})"
+            ));
+        }
+    }
+    Ok(crop)
+}
+
+/// Resolve an output file path cleanly: translates Linux/Cowork `/mnt/...` mounts, blocks `..` path
+/// traversal and symlink/junction escapes outside `state.projects_dir` under MCP & HTTP daemon
+/// (`state.prefer_projects_dir`), jails absolute paths when `--sandbox` (`state.strict_sandbox`) is enabled,
+/// and creates parent dirs.
+fn resolve_write_path(state: &ProjectState, raw: &str, always_projects_dir: bool) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("invalid path: NUL byte not allowed".into());
+    }
+    let translated = translate_mount_path(raw);
+    let p = PathBuf::from(&translated);
+    let base = abs_base_dir(&state.projects_dir);
+    let must_contain = if p.is_relative() {
+        state.prefer_projects_dir || state.strict_sandbox
+    } else {
+        state.strict_sandbox
+    };
+    let resolved = if p.is_relative() {
+        let explicit_rel = raw.starts_with("./") || raw.starts_with(".\\") || raw.starts_with("../") || raw.starts_with("..\\");
+        if state.prefer_projects_dir || (always_projects_dir && !explicit_rel) || !cwd_is_writable() {
+            let joined = normalize_lexical_path(&base.join(&p));
+            if must_contain && (!path_within_base(&joined, &base) || !canonical_within_base(&joined, &base)) {
+                return Err(format!(
+                    "path traversal rejected: '{raw}' resolves outside projects_dir '{}'",
+                    state.projects_dir.display()
+                ));
+            }
+            joined
+        } else {
+            p
+        }
+    } else {
+        if state.prefer_projects_dir && path_contains_parent_dir(&p) {
+            return Err(format!("path traversal rejected: '{raw}' must not contain '..' components"));
+        }
+        let norm_p = normalize_lexical_path(&p);
+        if state.strict_sandbox && (!path_within_base(&norm_p, &base) || !canonical_within_base(&norm_p, &base)) {
+            return Err(format!(
+                "sandbox path rejected: '{raw}' resolves outside projects_dir '{}'",
+                state.projects_dir.display()
+            ));
+        }
+        norm_p
+    };
+    if let Some(parent) = resolved.parent() {
+        if !parent.as_os_str().is_empty() {
+            if must_contain && !canonical_within_base(parent, &base) {
+                let kind = if state.strict_sandbox { "sandbox path" } else { "path traversal" };
+                return Err(format!(
+                    "{kind} rejected: '{raw}' parent resolves outside projects_dir '{}'",
+                    state.projects_dir.display()
+                ));
+            }
+            std::fs::create_dir_all(parent).map_err(|e| format!("failed to create parent directory: {e}"))?;
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_read_path(state: &ProjectState, raw: &str) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("invalid path: NUL byte not allowed".into());
+    }
+    let translated = translate_mount_path(raw);
+    let p_raw = PathBuf::from(&translated);
+    if state.prefer_projects_dir || state.strict_sandbox {
+        let base = abs_base_dir(&state.projects_dir);
+        if p_raw.is_relative() {
+            let joined = normalize_lexical_path(&base.join(&p_raw));
+            if !path_within_base(&joined, &base) || !canonical_within_base(&joined, &base) {
+                return Err(format!(
+                    "path traversal rejected: '{raw}' resolves outside projects_dir '{}'",
+                    state.projects_dir.display()
+                ));
+            }
+            if joined.exists() {
+                return Ok(joined);
+            }
+            return Err(format!("file not found '{raw}' (tried: {})", joined.display()));
+        } else {
+            if path_contains_parent_dir(&p_raw) {
+                return Err(format!("path traversal rejected: '{raw}' must not contain '..' components"));
+            }
+            let norm_p = normalize_lexical_path(&p_raw);
+            if state.strict_sandbox && (!path_within_base(&norm_p, &base) || !canonical_within_base(&norm_p, &base)) {
+                return Err(format!(
+                    "sandbox path rejected: '{raw}' resolves outside projects_dir '{}'",
+                    state.projects_dir.display()
+                ));
+            }
+            if norm_p.exists() {
+                return Ok(norm_p);
+            }
+            return Err(format!("file not found '{raw}' (tried: {})", norm_p.display()));
+        }
+    }
+    let mut candidates = vec![PathBuf::from(raw)];
+    if translated != raw {
+        candidates.push(PathBuf::from(&translated));
+    }
+    if p_raw.is_relative() {
+        candidates.push(state.projects_dir.join(&p_raw));
+    }
+    for c in &candidates {
+        if c.exists() {
+            return Ok(c.clone());
+        }
+    }
+    let tried: Vec<String> = candidates.iter().map(|c| c.display().to_string()).collect();
+    Err(format!("file not found '{raw}' (tried: {})", tried.join(", ")))
+}
+
+/// Clamp `(w, h)` to `[min_dim .. max_w/max_h]` while preserving the exact requested aspect ratio,
+/// returning a warning message if clamping occurred.
+fn clamp_dims_preserve_aspect(req_w: u32, req_h: u32, min_dim: u32, max_w: u32, max_h: u32) -> (u32, u32, Option<String>) {
+    let mut w = req_w.max(1);
+    let mut h = req_h.max(1);
+    let mut changed = false;
+    if w > max_w || h > max_h {
+        let s = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
+        w = ((w as f32 * s).round() as u32).clamp(min_dim, max_w);
+        h = ((h as f32 * s).round() as u32).clamp(min_dim, max_h);
+        changed = true;
+    }
+    if w < min_dim || h < min_dim {
+        let s = (min_dim as f32 / w as f32).max(min_dim as f32 / h as f32);
+        w = ((w as f32 * s).round() as u32).clamp(min_dim, max_w);
+        h = ((h as f32 * s).round() as u32).clamp(min_dim, max_h);
+        changed = true;
+    }
+    let warn = if changed {
+        Some(format!("resolution clamped from {req_w}x{req_h} to {w}x{h} (aspect preserved; limits {max_w}x{max_h})"))
+    } else {
+        None
+    };
+    (w, h, warn)
+}
+
+/// Round all JSON floats to 4 decimal places (eliminating f32->f64 noise like `0.800000011920929`).
+fn clean_json_floats(v: &mut Value) {
+    match v {
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if !n.is_i64() && !n.is_u64() && f.is_finite() {
+                    let r = (f * 10000.0).round() / 10000.0;
+                    let r = if r == 0.0 { 0.0 } else { r };
+                    if let Some(nn) = serde_json::Number::from_f64(r) {
+                        *n = nn;
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                clean_json_floats(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, val) in map.iter_mut() {
+                clean_json_floats(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, force_render: bool) -> Result<(RenderOptions, Vec<String>), String> {
+    // On non-render commands (`render=true` on add_part/bevel/shade/merge/wrap_band/etc.), NEVER read colliding
+    // geometry keys (`width`, `height`, `mode`, `parts`) from top-level `cmd` — only from nested `render_opts`!
+    let nested = cmd.get("render_opts").filter(|v| v.is_object());
+    let r = nested.unwrap_or(cmd);
+    let r_colliding = if force_render { r } else { nested.unwrap_or(&Value::Null) };
+    let mode_s = s1(r_colliding.get("mode"), "shaded");
+    if !is_valid_render_mode(mode_s) {
+        return Err(format!("unknown render mode '{mode_s}'; valid modes: shaded, flat, wire, clay, normal, depth, zones, diff, studio"));
+    }
+    let lighting_s = s1(r.get("lighting"), "studio");
+    if !is_valid_lighting(lighting_s) {
+        return Err(format!("unknown lighting preset '{lighting_s}'; valid: studio, daylight, sunset, miami, night_neon, dramatic"));
+    }
+    if let Some(op) = r.get("only_part").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if !state.scene.parts.contains_key(op) {
+            return Err(format!("only_part '{op}' not found in scene"));
+        }
+    }
+    if let Some(zp) = r.get("zoom_part").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if !state.scene.parts.contains_key(zp) {
+            return Err(format!("zoom_part '{zp}' not found in scene"));
+        }
+    }
+    let mode = RenderMode::from_str(mode_s);
+    let mut warnings = Vec::new();
+    // Default to single-view (sheet=false) for Studio PBR OR when caller explicitly requests a specific view/yaw/pitch!
+    let explicit_view = r.get("view").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || r.get("yaw").is_some()
+        || r.get("pitch").is_some();
+    let sheet = match r.get("sheet").and_then(|v| v.as_bool()) {
+        Some(b) => b,
+        None => if matches!(mode, RenderMode::Studio) || explicit_view { false } else { default_sheet },
+    };
+    let parse_dim = |key: &str, default_v: u32| -> Result<u32, String> {
+        match r_colliding.get(key) {
+            None | Some(Value::Null) => Ok(default_v),
+            Some(v) => {
+                if let Some(i) = v.as_i64() {
+                    if i <= 0 {
+                        return Err(format!("inspect '{key}' must be a positive integer (>= 1, got {i})"));
+                    }
+                    Ok(i.min(u32::MAX as i64) as u32)
+                } else if let Some(f) = v.as_f64() {
+                    if !f.is_finite() || f < 1.0 {
+                        return Err(format!("inspect '{key}' must be a positive number (>= 1, got {f})"));
+                    }
+                    Ok(f.round().min(u32::MAX as f64) as u32)
+                } else {
+                    Err(format!("inspect '{key}' must be a positive number"))
+                }
+            }
+        }
+    };
+    let req_w = parse_dim("width", if sheet { 960 } else { 640 })?;
+    let req_h = parse_dim("height", if sheet { 600 } else { 640 })?;
+    let max_dim = if cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).is_some() { 4096 } else { 2048 };
+    let (width, height, dim_warn) = clamp_dims_preserve_aspect(req_w, req_h, 200, max_dim, max_dim);
+    if let Some(wmsg) = dim_warn {
+        if sheet {
+            // Report exact post-sheet-layout dimensions (3x2 grid + 26px header) so warning matches render_meta!
+            let pw = (width / 3).max(240);
+            let ph = (height.saturating_sub(26) / 2).max(220);
+            warnings.push(format!(
+                "resolution clamped from {req_w}x{req_h} to {}x{} (sheet 3x2 grid; limits {max_dim}x{max_dim})",
+                pw * 3, ph * 2 + 26
+            ));
+        } else {
+            warnings.push(wmsg);
+        }
+    }
+    let slice = r.get("slice").and_then(|sv| {
+        let axis = s1(sv.get("axis"), "y").chars().next().unwrap_or('y');
+        let val = sv.get("value")?.as_f64()? as f32;
+        Some((axis, val))
+    });
+    let zoom_box = if let Some(zb) = r.get("zoom_box").filter(|v| !v.is_null()) {
+        let a = zb.as_array().ok_or("zoom_box must be a 6-number array [min_x, min_y, min_z, max_x, max_y, max_z]")?;
+        if a.len() < 6 {
+            return Err("zoom_box requires 6 numbers [min_x, min_y, min_z, max_x, max_y, max_z]".into());
+        }
+        let mut nums = [0.0f32; 6];
+        for i in 0..6 {
+            let val = a[i].as_f64().ok_or("zoom_box entries must be finite numbers")? as f32;
+            if !val.is_finite() {
+                return Err("zoom_box entries must be finite numbers".into());
+            }
+            nums[i] = val;
+        }
+        let mn = Vec3::new(nums[0], nums[1], nums[2]);
+        let mx = Vec3::new(nums[3], nums[4], nums[5]);
+        if mn.x > mx.x || mn.y > mx.y || mn.z > mx.z {
+            return Err(format!(
+                "invalid zoom_box: min [{:.4},{:.4},{:.4}] > max [{:.4},{:.4},{:.4}]",
+                mn.x, mn.y, mn.z, mx.x, mx.y, mx.z
+            ));
+        }
+        if (mx - mn).len() < 1e-6 {
+            return Err("invalid zoom_box: zero-volume bounds (min == max)".into());
+        }
+        Some(crate::math::Aabb { min: mn, max: mx })
+    } else {
+        None
+    };
+    let view = s1(r.get("view"), "hero").to_string();
+    if !is_valid_view(&view) {
+        return Err(format!("unknown view '{view}'; valid: hero, front, back, left, right, top, bottom, angle, side, custom, ref"));
+    }
+    let explicit_rulers = r.get("rulers").and_then(|v| v.as_bool()) == Some(true);
+    if explicit_rulers && !sheet && matches!(view.to_ascii_lowercase().as_str(), "hero" | "3/4" | "angle" | "custom" | "ref") {
+        warnings.push(format!("rulers=true only draws on orthographic views (front/back/left/right/top/bottom or sheet=true), not perspective view '{view}'"));
+    }
+    let use_ref_cam = b1(r.get("use_ref_camera"), false) || view.eq_ignore_ascii_case("ref");
+    if use_ref_cam && state.ref_image.is_none() && state.scene.ref_camera.is_none() {
+        return Err("view='ref' / use_ref_camera requires a loaded reference image or solved ref_camera (call ref_set / ref_solve_camera first)".into());
+    }
+    let custom_camera = if use_ref_cam { state.scene.ref_camera.clone() } else { None };
+    let custom_mask = r.get("mask").or_else(|| r.get("ref_mask")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).and_then(|mp| {
+        match resolve_read_path(state, mp).and_then(|p| load_image_rgba(&p)) {
+            Ok(img) => Some(img),
+            Err(e) => {
+                warnings.push(format!("mask load failed: {e}"));
+                None
+            }
+        }
+    });
+    let ref_compare = b1(r.get("ref_compare"), false);
+    let part_compare = b1(r.get("part_compare"), false);
+    if (ref_compare || part_compare) && state.ref_image.is_none() {
+        return Err("no reference image loaded; call ref_set first".into());
+    }
+    let fov_deg = if let Some(fv) = r.get("fov_deg").or_else(|| r.get("fov")).filter(|v| !v.is_null()) {
+        let f = fv.as_f64().ok_or("fov_deg must be a finite number in (0, 180)")? as f32;
+        if !f.is_finite() || f <= 0.0 || f >= 180.0 {
+            return Err(format!("fov_deg must be in (0, 180) degrees (got {f})"));
+        }
+        Some(f)
+    } else {
+        None
+    };
+    Ok((RenderOptions {
+        width,
+        height,
+        mode,
+        sheet,
+        view,
+        only_part: r.get("only_part").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        zoom_part: r.get("zoom_part").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        zoom_box,
+        show_grid: b1(r.get("grid"), true),
+        show_rulers: b1(r.get("rulers"), true),
+        show_wire: b1(r.get("wire"), false),
+        show_bbox: b1(r.get("bbox"), false),
+        show_handles: b1(r.get("handles"), false),
+        show_lattice: b1(r.get("lattice"), false),
+        show_faces: b1(r.get("faces"), false),
+        show_verts: b1(r.get("verts"), false),
+        show_labels: b1(r.get("labels"), true),
+        show_skeleton: b1(r.get("skeleton"), false),
+        lighting: lighting_s.to_string(),
+        shadows: b1(r.get("shadows"), true),
+        ssaa: b1(r.get("ssaa"), false),
+        ao_rays: u1(r.get("ao_rays"), 16) as u32,
+        ref_compare,
+        part_compare,
+        ref_crop: r.get("ref_crop").and_then(|v| v.as_array()).and_then(|a| {
+            if a.len() < 4 { None } else {
+                Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32, a[3].as_f64()? as f32])
+            }
+        }),
+        filter_parts: r_colliding.get("parts").and_then(|v| v.as_array()).map(|a| {
+            a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+        }),
+        slice,
+        yaw_deg: r.get("yaw").and_then(|v| v.as_f64()).map(|v| v as f32),
+        pitch_deg: r.get("pitch").and_then(|v| v.as_f64()).map(|v| v as f32),
+        fov_deg,
+        custom_camera,
+        align_mode: s1(r.get("align"), "auto").to_ascii_lowercase(),
+        custom_mask,
+        shadow_reject: b1(r.get("shadow_reject"), true),
+        title: r.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()),
+    }, warnings))
+}
+
+fn attach_optional_render(
+    state: &ProjectState,
+    cmd: &Value,
+    mut resp: Value,
+    force_render: bool,
+    default_sheet: bool,
+) -> Result<ExecResult, String> {
+    let want_render = force_render || b1(cmd.get("render"), false);
+    if !want_render {
+        return Ok(ExecResult { json: resp, png_bytes: None });
+    }
+    let tr = Instant::now();
+    let (opts, warnings) = parse_render_opts(state, cmd, default_sheet, force_render)?;
+    let custom_baseline = if let Some(sname) = cmd.get("snapshot").or_else(|| cmd.get("baseline")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let snap = state.snapshots.get(sname).ok_or_else(|| format!("snapshot '{sname}' not found"))?;
+        Some(crate::scene::DiffBaseline::capture(snap, sname))
+    } else {
+        None
+    };
+    let baseline_ref = custom_baseline.as_ref().unwrap_or(&state.last_baseline);
+    let (fb, meta) = render_scene(&state.scene, &opts, Some(baseline_ref), state.ref_image.as_ref());
+    let png_bytes = encode_png_bytes(fb.w, fb.h, &fb.rgba)?;
+    if let Some(out_path) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let resolved = resolve_write_path(state, out_path, false)?;
+        save_png(&resolved, fb.w, fb.h, &fb.rgba)?;
+        resp["saved_image"] = json!(resolved.display().to_string());
+    }
+    let rms = (tr.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    resp["render_ms"] = json!(rms);
+    if resp.get("op_ms").and_then(|v| v.as_f64()).unwrap_or(1.0) <= 0.05 {
+        resp["op_ms"] = json!(rms);
+    }
+    resp["render_meta"] = meta;
+    if !warnings.is_empty() {
+        if let Some(arr) = resp.get_mut("warnings").and_then(|v| v.as_array_mut()) {
+            for w in warnings { arr.push(json!(w)); }
+        } else {
+            resp["warnings"] = json!(warnings);
+        }
+    }
+    if b1(cmd.get("include_base64"), false) {
+        resp["image_base64"] = json!(base64_encode(&png_bytes));
+    }
+    Ok(ExecResult {
+        json: resp,
+        png_bytes: Some(png_bytes),
+    })
+}
+
+/// Unified command executor shared by CLI, HTTP daemon, Python SDK, and MCP server!
+pub fn execute(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, String> {
+    let mut res = execute_inner(state, cmd)?;
+    clean_json_floats(&mut res.json);
+    Ok(res)
+}
+
+std::thread_local! {
+    static BATCH_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+struct BatchDepthGuard;
+impl Drop for BatchDepthGuard {
+    fn drop(&mut self) {
+        BATCH_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, String> {
+    let t0 = Instant::now();
+    let action = s1(cmd.get("cmd").or_else(|| cmd.get("action")), "stats");
+    validate_command_args(action, cmd)?;
+    // Pre-validate optional `render=true` options BEFORE mutating scene state on non-render commands!
+    if !matches!(action, "render" | "inspect" | "diff" | "ref_compare" | "part_compare") && b1(cmd.get("render"), false) {
+        parse_render_opts(state, cmd, true, false)?;
+    }
+
+    match action {
+        // ==================== PROJECT / UNDO / SNAPSHOT ====================
+        "docs" => {
+            let topic = cmd.get("topic").and_then(|v| v.as_str());
+            let query = cmd.get("query").and_then(|v| v.as_str());
+            let target_cmd = cmd.get("command").or_else(|| cmd.get("filter")).and_then(|v| v.as_str());
+            Ok(ExecResult {
+                json: crate::docs::query_docs(topic, query, target_cmd),
+                png_bytes: None,
+            })
+        }
+        "new" | "project_new" => {
+            let name = s1(cmd.get("name"), "untitled");
+            let dir = state.projects_dir.clone();
+            let pref = state.prefer_projects_dir;
+            let sbx = state.strict_sandbox;
+            let keep_ref = !b1(cmd.get("clear_ref"), false);
+            let keep_prelude = !b1(cmd.get("clear_prelude"), false);
+            let old_ref = if keep_ref { state.ref_image.clone() } else { None };
+            let old_ref_path = if keep_ref { state.scene.reference_path.clone() } else { None };
+            let old_prelude = if keep_prelude { state.scene.script_prelude.clone() } else { String::new() };
+            let old_epoch = state.scene_epoch;
+            let old_hist = state.history_epoch;
+            *state = ProjectState::new(name, dir);
+            state.prefer_projects_dir = pref;
+            state.strict_sandbox = sbx;
+            state.scene_epoch = old_epoch.wrapping_add(1);
+            state.history_epoch = old_hist;
+            state.ref_image = old_ref;
+            state.scene.reference_path = old_ref_path;
+            state.scene.script_prelude = old_prelude;
+            let resp = json!({
+                "ok": true, "cmd": "new", "project": name,
+                "reference_kept": state.ref_image.is_some(),
+                "prelude_kept": !state.scene.script_prelude.is_empty(),
+                "next_stage": state.scene.plan_stages.first(),
+                "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "list_parts" | "parts" => {
+            let list: Vec<_> = state.scene.parts.values().map(|p| {
+                let bb = p.mesh.bbox();
+                json!({
+                    "name": p.name, "group": p.group, "visible": p.visible, "locked": p.locked,
+                    "verts": p.mesh.positions.len(), "tris": p.mesh.indices.len(),
+                    "approved": state.scene.approved_parts.contains_key(&p.name),
+                    "min": [round3(bb.min.x), round3(bb.min.y), round3(bb.min.z)],
+                    "max": [round3(bb.max.x), round3(bb.max.y), round3(bb.max.z)],
+                })
+            }).collect();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "count": list.len(), "parts": list, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "plan_set" => {
+            let stages: Vec<String> = cmd.get("stages").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            if !stages.is_empty() {
+                state.scene.plan_stages = stages;
+                state.scene.current_stage = 0;
+            }
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "plan_set", "stages": state.scene.plan_stages, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "approve_part" | "lock_part" => {
+            let part_name = s1(cmd.get("part"), "");
+            if part_name.is_empty() || !state.scene.parts.contains_key(part_name) {
+                return Err(format!("part '{part_name}' not found"));
+            }
+            let lock_val = if let Some(lv) = cmd.get("lock").or_else(|| cmd.get("locked")) {
+                lv.as_bool().unwrap_or(action == "lock_part")
+            } else {
+                action == "lock_part"
+            };
+            if action == "lock_part" {
+                if let Some(p) = state.scene.parts.get_mut(part_name) { p.locked = lock_val; }
+                return Ok(ExecResult {
+                    json: json!({
+                        "ok": true, "cmd": "lock_part", "part": part_name, "locked": lock_val, "op_ms": ms(t0)
+                    }),
+                    png_bytes: None,
+                });
+            }
+            if lock_val {
+                if let Some(p) = state.scene.parts.get_mut(part_name) { p.locked = true; }
+            }
+            let iou = f1(cmd.get("iou"), 0.0);
+            state.scene.approved_parts.insert(part_name.to_string(), iou);
+            state.take_snapshot(&format!("approved_{part_name}"));
+            if b1(cmd.get("advance"), true) && state.scene.current_stage + 1 < state.scene.plan_stages.len() {
+                state.scene.current_stage += 1;
+            }
+            let next = state.scene.plan_stages.get(state.scene.current_stage).cloned();
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "approve_part", "part": part_name, "locked": lock_val,
+                    "snapshot": format!("approved_{part_name}"),
+                    "approved_count": state.scene.approved_parts.len(), "next_stage": next, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "stage_status" | "coach" => {
+            let cur = state.scene.plan_stages.get(state.scene.current_stage).cloned();
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "current_stage": cur, "stage_index": state.scene.current_stage,
+                    "stages": state.scene.plan_stages, "approved_parts": state.scene.approved_parts, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "save" | "project_save" => {
+            let path = if let Some(raw) = cmd.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                resolve_write_path(state, raw, true)?
+            } else if let Some(active) = state.active_file.clone() {
+                let raw_a = active.to_string_lossy().to_string();
+                resolve_write_path(state, &raw_a, true)?
+            } else {
+                let def_name = format!("{}.karv.json", sanitize(&state.scene.name));
+                resolve_write_path(state, &def_name, true)?
+            };
+            save_project(&path, &state.scene)?;
+            state.active_file = Some(path.clone());
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "save", "path": path.display().to_string(), "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "open" | "load" | "project_open" => {
+            let raw = s1(cmd.get("path").or_else(|| cmd.get("name")), "");
+            if raw.is_empty() { return Err("missing path/name".into()); }
+            let path = match resolve_read_path(state, raw) {
+                Ok(p) => p,
+                Err(e) if e.contains("path traversal") || e.contains("sandbox path") => return Err(e),
+                Err(_) => {
+                    let fb_name = format!("{}.karv.json", sanitize(raw));
+                    resolve_read_path(state, &fb_name)
+                        .unwrap_or_else(|_| state.projects_dir.join(fb_name))
+                }
+            };
+            let scene = load_project(&path)?;
+            state.undo_stack.clear();
+            state.redo_stack.clear();
+            state.scene_epoch = state.scene_epoch.wrapping_add(1);
+            state.last_baseline = crate::scene::DiffBaseline::capture(&scene, "loaded");
+            state.scene = scene;
+            state.active_file = Some(path.clone());
+            state.ref_image = None;
+            let mut warnings: Vec<String> = Vec::new();
+            if let Some(rp) = state.scene.reference_path.clone() {
+                if state.strict_sandbox || state.prefer_projects_dir {
+                    match resolve_read_path(state, &rp).and_then(|p| load_image_rgba(&p)) {
+                        Ok(img) => state.ref_image = Some(img),
+                        Err(e) => warnings.push(format!("reference skipped: {e}")),
+                    }
+                } else {
+                    match load_image_rgba(&PathBuf::from(&rp)) {
+                        Ok(img) => state.ref_image = Some(img),
+                        Err(e) => warnings.push(format!("reference failed to load: {e}")),
+                    }
+                }
+            }
+            let want_full = b1(cmd.get("full").or_else(|| cmd.get("include_parts")), false);
+            let stats_val = if want_full { state.scene.stats_json() } else { state.scene.summary_json() };
+            let mut resp = json!({ "ok": true, "cmd": "open", "path": path.display().to_string(), "stats": stats_val, "op_ms": ms(t0) });
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "list_projects" => {
+            let mut list = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&state.projects_dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                        list.push(p.file_name().unwrap_or_default().to_string_lossy().to_string());
+                    }
+                }
+            }
+            Ok(ExecResult {
+                json: json!({ "ok": true, "projects_dir": state.projects_dir.display().to_string(), "projects": list, "active": state.scene.name, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "undo" => {
+            let steps = pos_usize_arg(cmd.get("steps"), 1, "steps")?;
+            let mut done = 0;
+            for _ in 0..steps {
+                if state.undo() { done += 1; } else { break; }
+            }
+            let resp = json!({ "ok": true, "cmd": "undo", "undone": done, "undo_left": state.undo_stack.len(), "redo_left": state.redo_stack.len(), "revision": state.scene.revision, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "redo" => {
+            let steps = pos_usize_arg(cmd.get("steps"), 1, "steps")?;
+            let mut done = 0;
+            for _ in 0..steps {
+                if state.redo() { done += 1; } else { break; }
+            }
+            let resp = json!({ "ok": true, "cmd": "redo", "redone": done, "undo_left": state.undo_stack.len(), "redo_left": state.redo_stack.len(), "revision": state.scene.revision, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "snapshot" | "snap" => {
+            let name = s1(cmd.get("name"), "checkpoint");
+            state.take_snapshot(name);
+            let names: Vec<_> = state.snapshots.keys().cloned().collect();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "snapshot", "saved": name, "snapshots": names, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "restore" => {
+            let name = s1(cmd.get("name"), "checkpoint");
+            if !state.restore_snapshot(name) {
+                return Err(format!("snapshot '{name}' not found"));
+            }
+            let resp = json!({ "ok": true, "cmd": "restore", "restored": name, "revision": state.scene.revision, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "snapshots" => {
+            let names: Vec<_> = state.snapshots.keys().cloned().collect();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "snapshots": names, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "guide" => {
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "guide", "guide": crate::docs::GUIDE_TEXT, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "schema" => {
+            let all = crate::docs::schema_json();
+            let filter = cmd.get("filter")
+                .or_else(|| cmd.get("command"))
+                .or_else(|| cmd.get("cmd_name"))
+                .or_else(|| cmd.get("name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            if let Some(k) = filter {
+                if let Some(v) = all.get(k) {
+                    Ok(ExecResult {
+                        json: json!({ "ok": true, "cmd": "schema", "target": k, "schema": v, "op_ms": ms(t0) }),
+                        png_bytes: None,
+                    })
+                } else {
+                    Err(format!("unknown command '{k}'. Call schema without filter to list all."))
+                }
+            } else {
+                Ok(ExecResult {
+                    json: json!({ "ok": true, "cmd": "schema", "schemas": all, "op_ms": ms(t0) }),
+                    png_bytes: None,
+                })
+            }
+        }
+        "set_prelude" => {
+            let code = s1(cmd.get("code"), "").to_string();
+            let append = b1(cmd.get("append"), false);
+            let candidate = if append && !state.scene.script_prelude.is_empty() {
+                format!("{}\n{code}", state.scene.script_prelude)
+            } else {
+                code
+            };
+            if !candidate.trim().is_empty() {
+                crate::py_sandbox::validate_python_syntax(&candidate)?;
+            }
+            state.scene.script_prelude = candidate;
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true,
+                    "cmd": "set_prelude",
+                    "bytes": state.scene.script_prelude.len(),
+                    "lines": state.scene.script_prelude.lines().count(),
+                    "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "get_prelude" => {
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true,
+                    "cmd": "get_prelude",
+                    "code": state.scene.script_prelude,
+                    "bytes": state.scene.script_prelude.len(),
+                    "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "ref_set" | "reference" => {
+            let raw_path = s1(cmd.get("path"), "");
+            if raw_path.is_empty() { return Err("missing reference image path".into()); }
+            let resolved = resolve_read_path(state, raw_path)?;
+            let img = load_image_rgba(&resolved)?;
+            let resolved_str = resolved.display().to_string();
+            let (w, h) = (img.width, img.height);
+            state.scene.reference_path = Some(resolved_str.clone());
+            state.ref_image = Some(img);
+            let resp = json!({ "ok": true, "cmd": "ref_set", "path": resolved_str, "width": w, "height": h, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "stats" | "status" => {
+            let want_full = b1(cmd.get("full").or_else(|| cmd.get("verbose")).or_else(|| cmd.get("include_parts")), state.scene.parts.len() <= 64);
+            let stats_val = if want_full { state.scene.stats_json() } else { state.scene.summary_json() };
+            let mut warnings: Vec<String> = Vec::new();
+            if !want_full {
+                warnings.push(format!(
+                    "parts list omitted ({} parts > 64); pass full=true or verbose=true (or call list_parts) to include all parts",
+                    state.scene.parts.len()
+                ));
+            }
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true,
+                    "stats": stats_val,
+                    "parts_omitted": !want_full,
+                    "warnings": warnings,
+                    "undo_depth": state.undo_stack.len(),
+                    "redo_depth": state.redo_stack.len(),
+                    "snapshots": state.snapshots.keys().collect::<Vec<_>>(),
+                    "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+
+        // ==================== BATCH (ATOMIC OR CONTINUE-ON-ERROR EXECUTION!) ====================
+        "batch" => {
+            let depth = BATCH_DEPTH.with(|d| d.get());
+            if depth >= 4 {
+                return Err("nested batch depth limit (4) exceeded".into());
+            }
+            BATCH_DEPTH.with(|d| d.set(depth + 1));
+            let _batch_guard = BatchDepthGuard;
+
+            let cmds = cmd.get("commands").and_then(|v| v.as_array()).ok_or("missing commands array")?;
+            let atomic = b1(cmd.get("atomic"), true);
+            let pre_scene = Box::new(state.scene.clone());
+            let pre_undo = Box::new(state.undo_stack.clone());
+            let pre_scene_epoch = state.scene_epoch;
+            let pre_history_epoch = state.history_epoch;
+            let backup = if atomic {
+                Some(Box::new((
+                    (*pre_scene).clone(),
+                    (*pre_undo).clone(),
+                    state.redo_stack.clone(),
+                    state.snapshots.clone(),
+                    state.last_baseline.clone(),
+                    state.active_file.clone(),
+                    state.ref_image.clone(),
+                    pre_scene_epoch,
+                    pre_history_epoch,
+                )))
+            } else {
+                None
+            };
+            let mut results = Vec::with_capacity(cmds.len());
+            let mut errors: Vec<Value> = Vec::new();
+            for (i, sub) in cmds.iter().enumerate() {
+                match execute(state, sub) {
+                    Ok(r) => results.push(r.json),
+                    Err(e) => {
+                        if let Some(bk) = backup {
+                            let (sc, ul, rd, sn, bl, af, rf, se, he) = *bk;
+                            state.scene = sc;
+                            state.undo_stack = ul;
+                            state.redo_stack = rd;
+                            state.snapshots = sn;
+                            state.last_baseline = bl;
+                            state.active_file = af;
+                            state.ref_image = rf;
+                            state.scene_epoch = se;
+                            state.history_epoch = he;
+                            return Err(format!("batch step {i} failed: {e}"));
+                        }
+                        errors.push(json!({ "step": i, "error": e }));
+                    }
+                }
+            }
+            if state.scene_epoch == pre_scene_epoch
+                && state.history_epoch == pre_history_epoch
+                && state.scene.revision != pre_scene.revision
+                && results.len() > 1
+            {
+                state.undo_stack = *pre_undo;
+                state.undo_stack.push_back(*pre_scene);
+                while state.undo_stack.len() > 32 {
+                    state.undo_stack.pop_front();
+                }
+                state.redo_stack.clear();
+            }
+            let resp = json!({
+                "ok": errors.is_empty(),
+                "cmd": "batch",
+                "steps": results.len() + errors.len(),
+                "succeeded": results.len(),
+                "failed": errors.len(),
+                "errors": errors,
+                "total_verts": state.scene.total_verts(),
+                "total_tris": state.scene.total_tris(),
+                "op_ms": ms(t0),
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+
+        // ==================== SDF CLAY ORGANIC SCULPTING ====================
+        "clay_init" => {
+            let part_name = s1(cmd.get("part"), "clay").to_string();
+            if part_name.trim().is_empty() { return Err("part name cannot be empty".into()); }
+            if let Some(existing) = state.scene.parts.get(&part_name) {
+                if existing.locked { return Err(format!("part '{part_name}' is locked")); }
+            }
+            state.push_undo(&format!("clay_init:{part_name}"));
+            let mut p = Part::new(&part_name, crate::mesh::Mesh::new(), "clay");
+            p.sdf = Some(SdfStack::default());
+            state.scene.parts.insert(part_name.clone(), p);
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "clay_init", "part": part_name, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "clay_add" => {
+            let part_name = s1(cmd.get("part"), "clay").to_string();
+            if part_name.trim().is_empty() { return Err("part name cannot be empty".into()); }
+            if let Some(existing) = state.scene.parts.get(&part_name) {
+                if existing.locked { return Err(format!("part '{part_name}' is locked")); }
+            }
+            let id = s1(cmd.get("id"), "").to_string();
+            let shape_name = s1(cmd.get("shape"), "sphere").to_ascii_lowercase();
+            if !is_valid_clay_shape(&shape_name) {
+                return Err(format!("unknown clay shape '{shape_name}'; valid: sphere, ellipsoid, capsule, box, rbox, cylinder, torus, tube, plane"));
+            }
+            let op_name = s1(cmd.get("op"), "smooth_union").to_ascii_lowercase();
+            if !is_valid_clay_op(&op_name) {
+                return Err(format!("unknown clay op '{op_name}'; valid: smooth_union, union, smooth_subtract, subtract, intersect, smooth_intersect, keep_above, keep_below"));
+            }
+            let op = match op_name.as_str() {
+                "union" | "add" => SdfBoolOp::Union,
+                "sub" | "subtract" | "cut" | "keep_above" | "keep_below" => SdfBoolOp::Subtract,
+                "ssub" | "smooth_sub" | "smooth_subtract" | "carve" => SdfBoolOp::SmoothSubtract,
+                "isect" | "intersect" | "clip" => SdfBoolOp::Intersect,
+                "sisect" | "smooth_intersect" => SdfBoolOp::SmoothIntersect,
+                _ => SdfBoolOp::SmoothUnion,
+            };
+            let blend = f1(cmd.get("blend").or_else(|| cmd.get("k")), 0.04);
+            if blend < 0.0 { return Err(format!("invalid clay blend {blend}: must be >= 0")); }
+            let mirror_x = b1(cmd.get("mirror_x"), false);
+            let color = color_arg_strict(cmd.get("color"), [0.86, 0.72, 0.62], "color")?;
+            let noise_amp = f1(cmd.get("noise_amp"), 0.0);
+            let noise_freq = f1(cmd.get("noise_freq"), 6.0);
+            let noise_seed = u1(cmd.get("noise_seed"), 42) as u32;
+
+            // Helper: derive endpoints (a, b) from center/pos + height + rot when explicit a/b are omitted!
+            let endpoints_from_center = |cmd: &Value| -> Result<([f32; 3], [f32; 3]), String> {
+                if cmd.get("a").is_some() || cmd.get("b").is_some() {
+                    Ok((
+                        f3_strict(cmd.get("a"), [0.0, 0.0, 0.0], "a", false)?,
+                        f3_strict(cmd.get("b"), [0.0, 0.4, 0.0], "b", false)?,
+                    ))
+                } else {
+                    let c = Vec3::from_arr(f3_strict(cmd.get("center").or_else(|| cmd.get("pos")), [0.0, 0.2, 0.0], "center", false)?);
+                    let h = f1(cmd.get("height").or_else(|| cmd.get("length")), 0.4).max(1e-4);
+                    let rot = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?);
+                    let half_ax = Vec3::new(0.0, h * 0.5, 0.0).rotate_euler_deg(rot);
+                    Ok(((c - half_ax).to_arr(), (c + half_ax).to_arr()))
+                }
+            };
+
+            let prim = match shape_name.as_str() {
+                "ellipsoid" | "oval" => SdfShape::Ellipsoid {
+                    center: f3_strict(cmd.get("center").or_else(|| cmd.get("pos")), [0.0, 0.5, 0.0], "center", false)?,
+                    radii: f3_strict(cmd.get("radii").or_else(|| cmd.get("scale")), [0.2, 0.25, 0.2], "radii", true)?,
+                    rotate_deg: f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?,
+                },
+                "capsule" | "limb" => {
+                    let (a, b) = endpoints_from_center(cmd)?;
+                    SdfShape::Capsule {
+                        a,
+                        b,
+                        r_a: f1(cmd.get("r_a").or_else(|| cmd.get("radius")), 0.08),
+                        r_b: f1(cmd.get("r_b"), 0.0),
+                    }
+                }
+                "box" | "rbox" | "round_box" => {
+                    let half = if let Some(hv) = cmd.get("half") {
+                        f3_strict(Some(hv), [0.2, 0.2, 0.2], "half", true)?
+                    } else if let Some(sv) = cmd.get("size") {
+                        let full = f3_strict(Some(sv), [0.4, 0.4, 0.4], "size", true)?;
+                        [full[0] * 0.5, full[1] * 0.5, full[2] * 0.5]
+                    } else {
+                        [0.2, 0.2, 0.2]
+                    };
+                    if half[0] <= 0.0 || half[1] <= 0.0 || half[2] <= 0.0 {
+                        return Err("clay_add rbox requires positive half/size extents".into());
+                    }
+                    SdfShape::RoundBox {
+                        center: f3_strict(cmd.get("center").or_else(|| cmd.get("pos")), [0.0, 0.5, 0.0], "center", false)?,
+                        half,
+                        bevel: f1(cmd.get("bevel"), 0.03).max(0.0),
+                        rotate_deg: f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?,
+                    }
+                }
+                "cylinder" | "cyl" => {
+                    let (a, b) = endpoints_from_center(cmd)?;
+                    SdfShape::Cylinder {
+                        a,
+                        b,
+                        radius: f1(cmd.get("radius"), 0.12),
+                        bevel: f1(cmd.get("bevel"), 0.015),
+                    }
+                }
+                "torus" | "ring" => {
+                    let (def_maj, def_min) = if let Some(arr) = cmd.get("radii").and_then(|v| v.as_array()) {
+                        if arr.len() >= 2 {
+                            (
+                                arr[0].as_f64().ok_or("clay_add torus radii[0] must be a number")? as f32,
+                                arr[1].as_f64().ok_or("clay_add torus radii[1] must be a number")? as f32,
+                            )
+                        } else if arr.len() == 1 {
+                            (
+                                arr[0].as_f64().ok_or("clay_add torus radii[0] must be a number")? as f32,
+                                0.05,
+                            )
+                        } else {
+                            return Err("clay_add torus radii must be [major, minor]".into());
+                        }
+                    } else {
+                        (0.2, 0.05)
+                    };
+                    let major = f1(cmd.get("major").or_else(|| cmd.get("radius")), def_maj);
+                    let minor = f1(cmd.get("minor").or_else(|| cmd.get("thickness")).or_else(|| cmd.get("tube")), def_min);
+                    if !major.is_finite() || !minor.is_finite() || major <= 0.0 || minor <= 0.0 {
+                        return Err("clay_add torus requires positive major/radius and minor/thickness".into());
+                    }
+                    SdfShape::Torus {
+                        center: f3_strict(cmd.get("center").or_else(|| cmd.get("pos")), [0.0, 0.5, 0.0], "center", false)?,
+                        major,
+                        minor,
+                        rotate_deg: f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?,
+                    }
+                }
+                "tube" | "strand" => {
+                    let mut pts = Vec::new();
+                    if let Some(arr) = cmd.get("points").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(pa) = item.as_array() {
+                                if pa.len() >= 4 {
+                                    pts.push([
+                                        pa[0].as_f64().unwrap_or(0.0) as f32,
+                                        pa[1].as_f64().unwrap_or(0.0) as f32,
+                                        pa[2].as_f64().unwrap_or(0.0) as f32,
+                                        pa[3].as_f64().unwrap_or(0.05) as f32,
+                                    ]);
+                                }
+                            }
+                        }
+                    }
+                    SdfShape::Tube { points: pts }
+                }
+                "plane" | "cut_plane" => {
+                    let mut n = f3(cmd.get("normal"), [0.0, 1.0, 0.0]);
+                    if op_name == "keep_above" {
+                        n = [0.0, 1.0, 0.0];
+                    } else if op_name == "keep_below" {
+                        n = [0.0, -1.0, 0.0];
+                    }
+                    SdfShape::Plane {
+                        point: f3(cmd.get("point").or_else(|| cmd.get("pos")).or_else(|| cmd.get("center")), [0.0, 0.0, 0.0]),
+                        normal: n,
+                    }
+                }
+                _ => SdfShape::Sphere {
+                    center: f3(cmd.get("center").or_else(|| cmd.get("pos")), [0.0, 0.5, 0.0]),
+                    radius: f1(cmd.get("radius"), 0.25),
+                },
+            };
+
+            state.push_undo(&format!("clay_add:{part_name}"));
+            let part = state.scene.parts.entry(part_name.clone()).or_insert_with(|| {
+                let mut np = Part::new(&part_name, crate::mesh::Mesh::new(), "clay");
+                np.sdf = Some(SdfStack::default());
+                np
+            });
+            let stack = part.sdf.get_or_insert_with(SdfStack::default);
+            let node_id = if id.is_empty() { format!("n{}", stack.nodes.len()) } else { id };
+            // Replace if same node id exists (allows instant live tweaking of a clay blob!)
+            let new_node = SdfNode {
+                id: node_id.clone(),
+                op,
+                blend,
+                mirror_x,
+                color,
+                noise_amp,
+                noise_freq,
+                noise_seed,
+                prim,
+            };
+            if let Some(existing) = stack.nodes.iter_mut().find(|n| n.id == node_id) {
+                *existing = new_node;
+            } else {
+                stack.nodes.push(new_node);
+            }
+            let node_count = stack.nodes.len();
+
+            if b1(cmd.get("build"), false) {
+                let res = u1(cmd.get("res"), 44) as usize;
+                let proj = u1(cmd.get("project_iters"), 2) as u32;
+                let bounds = stack.auto_bounds();
+                let mut m = stack.mesh_surface_nets(bounds, res, proj);
+                m.flat_shading = b1(cmd.get("flat"), false);
+                if let Some(dt) = cmd.get("decimate_tris").and_then(|v| v.as_u64()) {
+                    m.decimate_qem(dt as usize);
+                }
+                part.mesh = m;
+                part.lattice = None;
+                part.handles.clear();
+            }
+            let resp = json!({ "ok": true, "cmd": "clay_add", "part": part_name, "node_id": node_id, "nodes": node_count, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "clay_remove" => {
+            let part_name = s1(cmd.get("part"), "clay");
+            let id = s1(cmd.get("id"), "");
+            {
+                let chk = state.scene.parts.get(part_name).ok_or("part not found")?;
+                if chk.sdf.is_none() { return Err("part has no clay SDF".into()); }
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+            }
+            state.push_undo(&format!("clay_remove:{part_name}:{id}"));
+            let part = state.scene.parts.get_mut(part_name).unwrap();
+            let stack = part.sdf.as_mut().unwrap();
+            let before = stack.nodes.len();
+            stack.nodes.retain(|n| n.id != id);
+            let removed = before - stack.nodes.len();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "clay_remove", "removed": removed, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "clay_list" => {
+            let part_name = s1(cmd.get("part"), "clay");
+            let p = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+            let nodes: Vec<Value> = p.sdf.as_ref().map(|s| {
+                s.nodes.iter().map(|n| json!({
+                    "id": n.id, "op": format!("{:?}", n.op), "blend": n.blend, "mirror_x": n.mirror_x
+                })).collect()
+            }).unwrap_or_default();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "clay_list", "part": part_name, "count": nodes.len(), "nodes": nodes, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "clay_build" => {
+            let part_name = s1(cmd.get("part"), "clay").to_string();
+            let req_res = pos_usize_arg(cmd.get("res"), 48, "res")?;
+            let res = req_res.clamp(12, 192);
+            let mut warnings = Vec::new();
+            if req_res < 12 || req_res > 192 {
+                warnings.push(format!("clay_build res clamped from {req_res} to {res} (limit 12..192)"));
+            }
+            let proj = u1(cmd.get("project_iters"), 2) as u32;
+            let smooth_iters = u1(cmd.get("smooth_iters"), 0) as u32;
+            let flat = b1(cmd.get("flat"), true);
+            let decimate_tris = cmd.get("decimate_tris").and_then(|v| v.as_u64()).map(|x| x as usize);
+
+            {
+                let chk = state.scene.parts.get(&part_name).ok_or("part not found")?;
+                if chk.sdf.is_none() { return Err("part has no SDF clay stack".into()); }
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+            }
+            state.push_undo(&format!("clay_build:{part_name}"));
+            let part = state.scene.parts.get_mut(&part_name).unwrap();
+            let stack = part.sdf.as_ref().unwrap();
+            let bounds = stack.auto_bounds();
+            let mut m = stack.mesh_surface_nets(bounds, res, proj);
+            if smooth_iters > 0 {
+                brush_smooth(&mut m, Vec3::ZERO, -1.0, smooth_iters, 0.45, true, Falloff::Constant, &BrushMask::default());
+            }
+            if let Some(dt) = decimate_tris {
+                m.decimate_qem(dt);
+            }
+            m.flat_shading = flat;
+            let (nv, nt) = (m.positions.len(), m.indices.len());
+            part.mesh = m;
+            part.lattice = None;
+            part.handles.clear();
+            if nt == 0 || nv == 0 {
+                warnings.push(format!("ZERO_TRIS: clay_build '{part_name}' produced empty geometry (check plane normals / subtract ops!)"));
+            }
+            let resp = json!({ "ok": true, "cmd": "clay_build", "part": part_name, "verts": nv, "tris": nt, "warnings": warnings, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+
+        // ==================== PART CREATION & MANAGEMENT ====================
+        "add_part" | "create" | "loft" | "extrude" | "lathe" | "hollow_frame" | "gem" => {
+            let name = match cmd.get("name").or_else(|| cmd.get("part")) {
+                Some(v) => {
+                    let s = v.as_str().ok_or("part 'name' must be a string")?;
+                    if s.trim().is_empty() { return Err("part name cannot be empty".into()); }
+                    s.to_string()
+                }
+                None => "part".to_string(),
+            };
+            if let Some(existing) = state.scene.parts.get(&name) {
+                if existing.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            let kind = if matches!(action, "loft" | "extrude" | "lathe" | "hollow_frame" | "gem") {
+                action.to_ascii_lowercase()
+            } else {
+                s1(cmd.get("kind").or_else(|| cmd.get("shape")), "sphere").to_ascii_lowercase()
+            };
+            let color = color_arg_strict(cmd.get("color"), [0.82, 0.76, 0.68], "color")?;
+            let pos = Vec3::from_arr(f3_strict(cmd.get("pos").or_else(|| cmd.get("center")), [0.0, 0.0, 0.0], "pos", false)?);
+            let rot = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?);
+            let scale = Vec3::from_arr(f3_strict(cmd.get("scale"), [1.0, 1.0, 1.0], "scale", true)?);
+            check_nonzero_scale(scale)?;
+            let flat = b1(cmd.get("flat"), true);
+            let tag = s1(cmd.get("tag"), &kind).to_string();
+            let mirror_x = b1(cmd.get("mirror_x"), false);
+            let mut warnings = Vec::new();
+
+            let mut m = match kind.as_str() {
+                "icosphere" | "sphere" | "ball" => {
+                    let radius = f1(cmd.get("radius"), 0.25);
+                    if !radius.is_finite() || radius <= 0.0 {
+                        return Err(format!("invalid sphere radius {radius}: must be > 0"));
+                    }
+                    let req_subdiv = u1(cmd.get("subdiv"), 2) as u32;
+                    let subdiv = req_subdiv.min(5);
+                    if req_subdiv > 5 {
+                        warnings.push(format!("subdiv clamped from {req_subdiv} to {subdiv}"));
+                    }
+                    make_icosphere(radius, subdiv, color)
+                }
+                "box" | "cube" => {
+                    // Explicit convention: `half` = half-extents, `size` = FULL extents (half = size * 0.5)!
+                    let half = if cmd.get("half").is_some() {
+                        Vec3::from_arr(f3_strict(cmd.get("half"), [0.2, 0.2, 0.2], "half", true)?)
+                    } else if cmd.get("size").is_some() {
+                        Vec3::from_arr(f3_strict(cmd.get("size"), [0.4, 0.4, 0.4], "size", true)?) * 0.5
+                    } else {
+                        Vec3::new(0.2, 0.2, 0.2)
+                    };
+                    if half.x <= 0.0 || half.y <= 0.0 || half.z <= 0.0 {
+                        return Err(format!("invalid box dimensions [{:.3}, {:.3}, {:.3}]: must be > 0", half.x * 2.0, half.y * 2.0, half.z * 2.0));
+                    }
+                    make_subdiv_box(half, u1(cmd.get("segs"), 2) as u32, f1(cmd.get("bevel"), 0.0), color)
+                }
+                "hollow_frame" | "frame" | "buckle" => {
+                    let fw = f1(cmd.get("width"), 0.08);
+                    let fh = f1(cmd.get("height"), 0.08);
+                    let ft = f1(cmd.get("thickness"), 0.015);
+                    let fd = f1(cmd.get("depth"), 0.02);
+                    if fw <= 0.0 || fh <= 0.0 || ft <= 0.0 || fd <= 0.0 {
+                        return Err(format!("invalid hollow_frame dimensions (width={fw}, height={fh}, thickness={ft}, depth={fd} must be > 0)"));
+                    }
+                    if ft * 2.0 >= fw.min(fh) {
+                        return Err(format!("invalid hollow_frame: thickness ({ft}) * 2 must be < min(width={fw}, height={fh})"));
+                    }
+                    make_hollow_frame(fw, fh, ft, fd, u1(cmd.get("sides"), 4) as usize, color)
+                }
+                "gem" | "lens" | "dome" => {
+                    let r = f1(cmd.get("radius"), 0.08);
+                    let gh = f1(cmd.get("height").or_else(|| cmd.get("dome_height")), 0.03);
+                    if r <= 0.0 || gh <= 0.0 {
+                        return Err(format!("invalid gem/dome dimensions: radius ({r}) and height ({gh}) must be > 0"));
+                    }
+                    make_gem(r, gh, u1(cmd.get("sides"), 8) as usize, u1(cmd.get("rings"), 2) as usize, color)
+                }
+                "cylinder" | "cyl" | "cone" => {
+                    let rb = f1(cmd.get("r_bot").or_else(|| cmd.get("radius")), 0.15);
+                    let rt = f1(cmd.get("r_top"), if kind == "cone" { 0.01 } else { rb });
+                    let ch = f1(cmd.get("height"), 0.5);
+                    if rb < 0.0 || rt < 0.0 || (rb <= 0.0 && rt <= 0.0) {
+                        return Err(format!("invalid {kind} radius (r_bot={rb}, r_top={rt}): radii must be >= 0 and at least one > 0"));
+                    }
+                    if ch <= 0.0 {
+                        return Err(format!("invalid {kind} height {ch}: must be > 0"));
+                    }
+                    make_cylinder_caps(
+                        rb, rt, ch,
+                        u1(cmd.get("sides"), 12) as u32,
+                        u1(cmd.get("rings").or_else(|| cmd.get("segs")), 2) as u32,
+                        color,
+                        b1(cmd.get("cap_bottom"), true),
+                        b1(cmd.get("cap_top"), true),
+                    )
+                }
+                "torus" | "ring" => {
+                    let maj = f1(cmd.get("major").or_else(|| cmd.get("radius")), 0.2);
+                    let minr = f1(cmd.get("minor").or_else(|| cmd.get("thickness")), 0.05);
+                    if !maj.is_finite() || !minr.is_finite() || maj <= 0.0 || minr <= 0.0 {
+                        return Err(format!("invalid torus radii (major/radius={maj}, minor/thickness={minr}): must be > 0"));
+                    }
+                    make_torus(
+                        maj, minr,
+                        u1(cmd.get("seg_u").or_else(|| cmd.get("sides")), 16) as u32,
+                        u1(cmd.get("seg_v").or_else(|| cmd.get("rings")).or_else(|| cmd.get("segs")), 10) as u32,
+                        color,
+                    )
+                }
+                "strand" | "tube" | "hair" => {
+                    let def_r = f1(cmd.get("radius"), 0.05).max(0.001);
+                    let mut pts = Vec::new();
+                    if let Some(arr) = cmd.get("points").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Ok(sp) = serde_json::from_value::<StrandPoint>(item.clone()) {
+                                pts.push(sp);
+                            } else if let Some(pa) = item.as_array() {
+                                if pa.len() >= 3 {
+                                    let rx = pa.get(3).and_then(|x| x.as_f64()).map(|v| v as f32).unwrap_or(def_r).max(0.0005);
+                                    let ry = pa.get(4).and_then(|x| x.as_f64()).map(|v| v as f32).unwrap_or(0.0);
+                                    let tw = pa.get(5).and_then(|x| x.as_f64()).map(|v| v as f32).unwrap_or(0.0);
+                                    pts.push(StrandPoint {
+                                        pos: [
+                                            pa[0].as_f64().unwrap_or(0.0) as f32,
+                                            pa[1].as_f64().unwrap_or(0.0) as f32,
+                                            pa[2].as_f64().unwrap_or(0.0) as f32,
+                                        ],
+                                        rx, ry, twist_deg: tw,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if pts.len() < 2 {
+                        return Err("strand requires at least 2 points ([[x,y,z],...] or [[x,y,z,r],...])".into());
+                    }
+                    let plen: f32 = pts.windows(2).map(|w| Vec3::from_arr(w[0].pos).dist(Vec3::from_arr(w[1].pos))).sum();
+                    if plen < 1e-6 {
+                        return Err("strand path is degenerate (all points coincide; length is 0)".into());
+                    }
+                    let up_hint = cmd.get("up_hint").map(|u| Vec3::from_arr(f3(Some(u), [0.0, 1.0, 0.0])));
+                    make_strand_ext(
+                        &pts,
+                        u1(cmd.get("samples"), 10) as usize,
+                        u1(cmd.get("sides"), 6) as usize,
+                        s1(cmd.get("profile"), "circle"),
+                        b1(cmd.get("cap_start"), true),
+                        b1(cmd.get("cap_end"), true),
+                        b1(cmd.get("closed"), false),
+                        color,
+                        up_hint,
+                    )
+                }
+                "lathe" | "revolve" => {
+                    let mut prof = Vec::new();
+                    if let Some(arr) = cmd.get("profile").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(pa) = item.as_array() {
+                                if pa.len() >= 2 {
+                                    let r = pa[0].as_f64().unwrap_or(0.1) as f32;
+                                    let y = pa[1].as_f64().unwrap_or(0.0) as f32;
+                                    if r < 0.0 {
+                                        return Err(format!("invalid lathe profile: negative radius {r} (must be >= 0)"));
+                                    }
+                                    prof.push([r, y]);
+                                }
+                            }
+                        }
+                    }
+                    if prof.len() < 2 {
+                        return Err("lathe requires at least 2 [radius, y] profile points".into());
+                    }
+                    make_lathe(&prof, u1(cmd.get("sides"), 16) as u32, color, b1(cmd.get("cap_bottom"), true), b1(cmd.get("cap_top"), true))
+                }
+                "extrude" | "poly" => {
+                    let mut poly = Vec::new();
+                    if let Some(arr) = cmd.get("polygon").or_else(|| cmd.get("points")).and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(pa) = item.as_array() {
+                                if pa.len() >= 2 {
+                                    poly.push([pa[0].as_f64().unwrap_or(0.0) as f32, pa[1].as_f64().unwrap_or(0.0) as f32]);
+                                }
+                            }
+                        }
+                    }
+                    if poly.len() < 3 || polygon_abs_area(&poly) < 1e-8 {
+                        return Err("extrude polygon is degenerate (needs >= 3 non-collinear points with non-zero area)".into());
+                    }
+                    if polygon_has_self_intersection(&poly) {
+                        return Err("extrude polygon is self-intersecting (edges cross)".into());
+                    }
+                    let depth = f1(cmd.get("depth"), 0.06);
+                    if !depth.is_finite() || depth <= 1e-6 {
+                        return Err(format!("extrude depth must be > 0 (got {depth})"));
+                    }
+                    let bevel = f1(cmd.get("bevel"), 0.01);
+                    if !bevel.is_finite() || bevel < 0.0 {
+                        return Err(format!("extrude bevel must be >= 0 (got {bevel})"));
+                    }
+                    make_extrude(&poly, depth, bevel, color)
+                }
+                "loft" => {
+                    if let Some(arr) = cmd.get("rings").and_then(|v| v.as_array()) {
+                        if arr.len() < 2 {
+                            return Err("loft requires at least 2 rings".into());
+                        }
+                        // Support parametric ellipse rings: [[y, rx, rz, cx?, cz?, flat_front?, twist_deg?, squareness?], ...]
+                        // OR explicit vertex rings: [[[x,y,z], ...], ...]
+                        let is_param = arr.first().and_then(|x| x.as_array()).and_then(|r| r.first()).map(|e| e.is_number()).unwrap_or(false);
+                        if is_param {
+                            let mut rings = Vec::new();
+                            let mut max_r = 0.0f32;
+                            for rv in arr {
+                                if let Some(ra) = rv.as_array() {
+                                    let g = |i: usize, d: f32| ra.get(i).and_then(|x| x.as_f64()).unwrap_or(d as f64) as f32;
+                                    let rx = g(1, 0.2);
+                                    let rz = g(2, rx);
+                                    if rx < 0.0 || rz < 0.0 {
+                                        return Err(format!("invalid loft ring radii (rx={rx}, rz={rz}): must be >= 0"));
+                                    }
+                                    max_r = max_r.max(rx).max(rz);
+                                    let def_ff = f1(cmd.get("flat_front"), 0.0);
+                                    let def_tw = f1(cmd.get("twist_deg"), 0.0);
+                                    rings.push([g(0, 0.0), rx, rz, g(3, 0.0), g(4, 0.0), g(5, def_ff), g(6, def_tw), g(7, 0.0)]);
+                                }
+                            }
+                            if max_r <= 1e-6 {
+                                return Err("degenerate loft: all ring radii are 0".into());
+                            }
+                            let req_sides = cmd.get("sides").and_then(|v| v.as_i64());
+                            let raw_sides = u1(cmd.get("sides"), 16) as usize;
+                            let sides = raw_sides.clamp(3, 128);
+                            if let Some(rs) = req_sides {
+                                if rs < 3 || rs > 128 {
+                                    warnings.push(format!("loft sides clamped from {rs} to {sides} (limit 3..128)"));
+                                }
+                            }
+                            make_param_loft(&rings, sides, b1(cmd.get("cap_bottom"), true), b1(cmd.get("cap_top"), true), color)
+                        } else {
+                            let mut rings = Vec::new();
+                            for (ri, rv) in arr.iter().enumerate() {
+                                let ra = rv.as_array().ok_or_else(|| format!("loft ring {ri} must be an array of [x,y,z] points"))?;
+                                if ra.len() < 3 {
+                                    return Err(format!("loft ring {ri} needs at least 3 points (got {})", ra.len()));
+                                }
+                                let mut pts = Vec::with_capacity(ra.len());
+                                for pv in ra { pts.push(f3(Some(pv), [0.0; 3])); }
+                                rings.push(pts);
+                            }
+                            let n0 = rings[0].len();
+                            for (ri, ring) in rings.iter().enumerate().skip(1) {
+                                if ring.len() != n0 {
+                                    return Err(format!(
+                                        "loft rings have mismatched vertex counts: ring 0 has {n0} points, ring {ri} has {} points",
+                                        ring.len()
+                                    ));
+                                }
+                            }
+                            make_loft_rings(&rings, b1(cmd.get("cap_bottom"), true), b1(cmd.get("cap_top"), true), color)
+                        }
+                    } else {
+                        return Err("loft requires rings array".into());
+                    }
+                }
+                _ => return Err(format!("unknown part kind: {kind}")),
+            };
+            m.transform(pos, rot, scale);
+            if mirror_x {
+                m.mirror_copy('x');
+            }
+            m.flat_shading = flat;
+            let skin_snap = snapshot_part_skin(state, &name);
+            restore_part_skin(&mut m, skin_snap);
+            let (nv, nt) = (m.positions.len(), m.indices.len());
+            if nt == 0 || nv == 0 {
+                warnings.push(format!("ZERO_TRIS: add_part '{name}' ({kind}) produced empty mesh — check schema!"));
+            }
+            state.push_undo(&format!("add_part:{name}"));
+            let mut p = Part::new(&name, m, tag);
+            p.group = s1(cmd.get("group"), "").to_string();
+            p.parent = s1(cmd.get("parent"), "").to_string();
+            if b1(cmd.get("init_handles"), false) {
+                p.refresh_handles(u1(cmd.get("handle_count"), 16) as usize);
+            }
+            state.scene.parts.insert(name.clone(), p);
+            let resp = json!({ "ok": true, "cmd": "add_part", "part": name, "verts": nv, "tris": nt, "warnings": warnings, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "tube" | "ribbon" | "spike" => {
+            let name = match cmd.get("name").or_else(|| cmd.get("part")) {
+                Some(v) => {
+                    let s = v.as_str().ok_or("part 'name' must be a string")?;
+                    if s.trim().is_empty() { return Err("part name cannot be empty".into()); }
+                    s.to_string()
+                }
+                None => action.to_string(),
+            };
+            if let Some(existing) = state.scene.parts.get(&name) {
+                if existing.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            let color = color_arg_strict(cmd.get("color"), [0.78, 0.78, 0.80], "color")?;
+            let flat = b1(cmd.get("flat"), true);
+            let group = s1(cmd.get("group"), "").to_string();
+            let mirror_x = b1(cmd.get("mirror_x"), false);
+            let up_hint = cmd.get("up_hint").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() >= 3 {
+                    Some(Vec3::new(a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32))
+                } else { None }
+            });
+            let mut m = match action {
+                "tube" => {
+                    let def_r = f1(cmd.get("radius"), 0.025).max(0.001);
+                    let def_rx = f1(cmd.get("rx"), def_r).max(0.001);
+                    let def_ry = f1(cmd.get("ry"), def_rx).max(0.001);
+                    let pts_arr = cmd.get("points").and_then(|v| v.as_array()).ok_or("tube requires points: [[x,y,z],...] or [[x,y,z,r],...]")?;
+                    let mut spts = Vec::with_capacity(pts_arr.len());
+                    for item in pts_arr {
+                        if let Some(a) = item.as_array() {
+                            if a.len() >= 3 {
+                                let rx = a.get(3).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(def_rx).max(0.0005);
+                                let ry = a.get(4).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(if a.len() >= 4 { rx * (def_ry / def_rx) } else { def_ry }).max(0.0005);
+                                let tw = a.get(5).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(0.0);
+                                spts.push(StrandPoint {
+                                    pos: [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32],
+                                    rx, ry, twist_deg: tw,
+                                });
+                            }
+                        }
+                    }
+                    // Deduplicate consecutive identical control points (prevents zero-length non-manifold rings!)
+                    let mut dedup_pts: Vec<StrandPoint> = Vec::with_capacity(spts.len());
+                    for sp in spts {
+                        if let Some(prev) = dedup_pts.last() {
+                            if Vec3::from_arr(prev.pos).dist(Vec3::from_arr(sp.pos)) < 1e-6 {
+                                continue;
+                            }
+                        }
+                        dedup_pts.push(sp);
+                    }
+                    if dedup_pts.len() < 2 {
+                        return Err("tube path is degenerate (fewer than 2 distinct control points)".into());
+                    }
+                    let samples = u1(cmd.get("samples"), (dedup_pts.len() * 3).clamp(6, 48) as u64) as usize;
+                    let sides = u1(cmd.get("sides"), 8) as usize;
+                    let profile = s1(cmd.get("profile"), "circle");
+                    let closed = b1(cmd.get("closed"), false);
+                    let cap_start = b1(cmd.get("cap_start"), !closed);
+                    let cap_end = b1(cmd.get("cap_end"), !closed);
+                    make_strand_ext(&dedup_pts, samples, sides, profile, cap_start, cap_end, closed, color, up_hint)
+                }
+                "ribbon" => {
+                    let w_half = (f1(cmd.get("width"), 0.05) * 0.5).max(0.001);
+                    let t_half = (f1(cmd.get("thickness"), 0.012) * 0.5).max(0.0005);
+                    let base_tw = f1(cmd.get("twist_deg"), 0.0);
+                    let pts_arr = cmd.get("points").and_then(|v| v.as_array()).ok_or("ribbon requires points: [[x,y,z],...]")?;
+                    let mut spts = Vec::with_capacity(pts_arr.len());
+                    for item in pts_arr {
+                        if let Some(a) = item.as_array() {
+                            if a.len() >= 3 {
+                                let rx = a.get(3).and_then(|v| v.as_f64()).map(|v| (v as f32) * 0.5).unwrap_or(w_half).max(0.001);
+                                let ry = a.get(4).and_then(|v| v.as_f64()).map(|v| (v as f32) * 0.5).unwrap_or(t_half).max(0.0005);
+                                let tw = a.get(5).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(base_tw);
+                                spts.push(StrandPoint {
+                                    pos: [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32],
+                                    rx, ry, twist_deg: tw,
+                                });
+                            }
+                        }
+                    }
+                    let mut dedup_pts: Vec<StrandPoint> = Vec::with_capacity(spts.len());
+                    for sp in spts {
+                        if let Some(prev) = dedup_pts.last() {
+                            if Vec3::from_arr(prev.pos).dist(Vec3::from_arr(sp.pos)) < 1e-6 {
+                                continue;
+                            }
+                        }
+                        dedup_pts.push(sp);
+                    }
+                    if dedup_pts.len() < 2 {
+                        return Err("ribbon path is degenerate (fewer than 2 distinct control points)".into());
+                    }
+                    let samples = u1(cmd.get("samples"), (dedup_pts.len() * 3).clamp(6, 48) as u64) as usize;
+                    let closed = b1(cmd.get("closed"), false);
+                    make_strand_ext(&dedup_pts, samples, 4, "rect", !closed, !closed, closed, color, up_hint)
+                }
+                _ => {
+                    // "spike": ergonomic curved hair lock / grass blade / horn / fang from base -> mid -> tip
+                    let base = Vec3::from_arr(f3_strict(cmd.get("base").or_else(|| cmd.get("pos")), [0.0, 0.0, 0.0], "base", false)?);
+                    let tip = Vec3::from_arr(f3_strict(cmd.get("tip"), [base.x, base.y + 0.18, base.z], "tip", false)?);
+                    let bend = Vec3::from_arr(f3_strict(cmd.get("bend"), [0.0, 0.0, 0.0], "bend", false)?);
+                    let mid = if let Some(ma) = cmd.get("mid") {
+                        Vec3::from_arr(f3_strict(Some(ma), ((base + tip) * 0.5).to_arr(), "mid", false)?)
+                    } else {
+                        (base + tip) * 0.5 + bend
+                    };
+                    if base.dist(mid) + mid.dist(tip) < 1e-6 {
+                        return Err("spike is degenerate (base and tip coincide with zero length)".into());
+                    }
+                    let r_base = f1(cmd.get("r_base").or_else(|| cmd.get("radius")), 0.045).max(0.002);
+                    let rx_base = f1(cmd.get("width"), r_base * 2.0) * 0.5;
+                    let ry_base = f1(cmd.get("thickness"), r_base * 1.4) * 0.5;
+                    let r_mid_scale = f1(cmd.get("r_mid"), r_base * 0.65) / r_base;
+                    let r_tip = f1(cmd.get("r_tip"), 0.002).max(0.0005);
+                    let tw = f1(cmd.get("twist_deg"), 0.0);
+                    let spts = vec![
+                        StrandPoint { pos: base.to_arr(), rx: rx_base, ry: ry_base, twist_deg: 0.0 },
+                        StrandPoint { pos: mid.to_arr(), rx: (rx_base * r_mid_scale).max(0.001), ry: (ry_base * r_mid_scale).max(0.001), twist_deg: tw * 0.5 },
+                        StrandPoint { pos: tip.to_arr(), rx: r_tip, ry: r_tip, twist_deg: tw },
+                    ];
+                    let samples = u1(cmd.get("samples"), 6) as usize;
+                    let sides = u1(cmd.get("sides"), 5) as usize;
+                    let profile = s1(cmd.get("profile"), "blade");
+                    make_strand_ext(&spts, samples, sides, profile, true, true, false, color, up_hint)
+                }
+            };
+            m.flat_shading = flat;
+            if mirror_x {
+                m.mirror_copy('x');
+            }
+            m.compute_normals();
+            let skin_snap = snapshot_part_skin(state, &name);
+            restore_part_skin(&mut m, skin_snap);
+            let (nv, nt) = (m.positions.len(), m.indices.len());
+            state.push_undo(&format!("{action}:{name}"));
+            let mut p = Part::new(&name, m, action);
+            p.group = group;
+            state.scene.parts.insert(name.clone(), p);
+            let resp = json!({ "ok": true, "cmd": action, "part": name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "mirror_part" => {
+            let src_name = s1(cmd.get("part").or_else(|| cmd.get("from")), "");
+            if src_name.is_empty() { return Err("mirror_part requires part".into()); }
+            let dst_name = {
+                let explicit = s1(cmd.get("to").or_else(|| cmd.get("name")), "");
+                if !explicit.is_empty() {
+                    explicit.to_string()
+                } else if let Some(stem) = src_name.strip_suffix("_L") {
+                    format!("{stem}_R")
+                } else if let Some(stem) = src_name.strip_suffix("_R") {
+                    format!("{stem}_L")
+                } else if let Some(stem) = src_name.strip_suffix("_l") {
+                    format!("{stem}_r")
+                } else if let Some(stem) = src_name.strip_suffix("_r") {
+                    format!("{stem}_l")
+                } else {
+                    format!("{src_name}_mirror")
+                }
+            };
+            if let Some(existing_dst) = state.scene.parts.get(&dst_name) {
+                if existing_dst.locked { return Err(format!("destination part '{dst_name}' is locked")); }
+                if !b1(cmd.get("overwrite"), true) {
+                    return Err(format!("part '{dst_name}' already exists"));
+                }
+            }
+            let axis = parse_axis_strict(cmd.get("axis"), 'x', "axis")?;
+            let src = state.scene.parts.get(src_name).ok_or_else(|| format!("part '{src_name}' not found"))?.clone();
+            let mut copy = src;
+            copy.name = dst_name.clone();
+            copy.locked = false;
+            copy.lattice = None;
+            copy.handles.clear();
+            copy.mesh = copy.mesh.mirrored(axis);
+            if cmd.get("color").is_some() {
+                copy.mesh.set_color(color_arg(cmd.get("color"), [0.8, 0.8, 0.8]));
+            }
+            if let Some(g) = cmd.get("group").and_then(|v| v.as_str()) {
+                copy.group = g.to_string();
+            }
+            state.push_undo(&format!("mirror_part:{src_name}->{dst_name}"));
+            let (nv, nt) = (copy.mesh.positions.len(), copy.mesh.indices.len());
+            state.scene.parts.insert(dst_name.clone(), copy);
+            let resp = json!({ "ok": true, "cmd": "mirror_part", "from": src_name, "to": dst_name, "axis": axis.to_string(), "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "duplicate" | "dup" => {
+            let src_name = s1(cmd.get("part").or_else(|| cmd.get("from")), "");
+            let dst_name = s1(cmd.get("to").or_else(|| cmd.get("name")), "").to_string();
+            if src_name.is_empty() || dst_name.is_empty() {
+                return Err("duplicate requires part and to/name".into());
+            }
+            if let Some(existing_dst) = state.scene.parts.get(&dst_name) {
+                if existing_dst.locked { return Err(format!("destination part '{dst_name}' is locked")); }
+                if !b1(cmd.get("overwrite"), false) {
+                    return Err(format!("destination part '{dst_name}' already exists (pass overwrite=true to replace)"));
+                }
+            }
+            let src = state.scene.parts.get(src_name).ok_or_else(|| format!("part '{src_name}' not found"))?.clone();
+            let mut copy = src;
+            copy.name = dst_name.clone();
+            if b1(cmd.get("mirror_x"), false) {
+                copy.mesh = copy.mesh.mirrored('x');
+            }
+            if b1(cmd.get("mirror_y"), false) {
+                copy.mesh = copy.mesh.mirrored('y');
+            }
+            if b1(cmd.get("mirror_z"), false) {
+                copy.mesh = copy.mesh.mirrored('z');
+            }
+            let t = Vec3::from_arr(f3_strict(cmd.get("offset").or_else(|| cmd.get("translate")), [0.0, 0.0, 0.0], "offset", false)?);
+            let r = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?);
+            let s = Vec3::from_arr(f3_strict(cmd.get("scale"), [1.0, 1.0, 1.0], "scale", true)?);
+            check_nonzero_scale(s)?;
+            copy.mesh.transform(t, r, s);
+            if cmd.get("color").is_some() {
+                copy.mesh.set_color(color_arg_strict(cmd.get("color"), [0.8, 0.8, 0.8], "color")?);
+            }
+            if let Some(g) = cmd.get("group").and_then(|v| v.as_str()) {
+                copy.group = g.to_string();
+            }
+            copy.locked = false;
+            state.push_undo(&format!("duplicate:{src_name}->{dst_name}"));
+            state.scene.parts.insert(dst_name.clone(), copy);
+            let resp = json!({ "ok": true, "cmd": "duplicate", "from": src_name, "to": dst_name, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "merge" | "join" => {
+            let into = s1(cmd.get("into").or_else(|| cmd.get("part")), "merged").to_string();
+            let parts_arr = cmd.get("parts").and_then(|v| v.as_array()).ok_or("merge requires parts array")?;
+            let names: Vec<String> = parts_arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+            if names.is_empty() { return Err("empty parts list".into()); }
+            {
+                let mut seen = std::collections::HashSet::new();
+                for n in &names {
+                    if !seen.insert(n.as_str()) {
+                        return Err(format!("duplicate part '{n}' in merge parts list"));
+                    }
+                    if !state.scene.parts.contains_key(n) {
+                        return Err(format!("part '{n}' not found"));
+                    }
+                }
+            }
+            let keep = b1(cmd.get("keep"), false);
+            let weld_eps = f1(cmd.get("weld"), 0.0);
+            let overwrite = b1(cmd.get("overwrite"), false);
+            if let Some(dst) = state.scene.parts.get(&into) {
+                if dst.locked { return Err(format!("destination part '{into}' is locked")); }
+                if !names.iter().any(|n| n == &into) && !overwrite {
+                    return Err(format!(
+                        "destination part '{into}' already exists and is not in 'parts'; include '{into}' in 'parts' to combine with it, or pass overwrite=true to replace it"
+                    ));
+                }
+            }
+            for n in &names {
+                if let Some(p) = state.scene.parts.get(n) {
+                    if p.locked && (!keep || n == &into) {
+                        return Err(format!("part '{n}' is locked"));
+                    }
+                }
+            }
+
+            state.push_undo(&format!("merge:{into}"));
+            let mut merged = crate::mesh::Mesh::new();
+            let mut flat = true;
+            for n in &names {
+                if let Some(p) = state.scene.parts.get(n) {
+                    merged.merge(&p.mesh);
+                    flat = p.mesh.flat_shading;
+                }
+            }
+            let mut warnings: Vec<String> = Vec::new();
+            if weld_eps > 0.0 {
+                merged.weld(weld_eps);
+                // Detect non-manifold interior seams when welding closed solids together
+                let mut e_cnt: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+                for &[a, b, c] in &merged.indices {
+                    for (u, v) in [(a, b), (b, c), (c, a)] {
+                        *e_cnt.entry(if u < v { (u, v) } else { (v, u) }).or_insert(0) += 1;
+                    }
+                }
+                let nm = e_cnt.values().filter(|&&c| c > 2).count();
+                if nm > 0 {
+                    warnings.push(format!("merge(weld={weld_eps}) produced {nm} non-manifold edge(s) (e.g. coplanar touching interior faces); use boolean(op='union') to fuse closed solids cleanly"));
+                }
+            }
+            merged.flat_shading = flat;
+            merged.compute_normals();
+            // Preserve material & group from existing target part (or first source part) and clean stale rig/approved refs!
+            let inherited_mat = state.scene.parts.get(&into)
+                .or_else(|| names.first().and_then(|n| state.scene.parts.get(n)))
+                .map(|p| p.material.clone())
+                .unwrap_or_default();
+            let inherited_grp = state.scene.parts.get(&into)
+                .or_else(|| names.first().and_then(|n| state.scene.parts.get(n)))
+                .map(|p| p.group.clone())
+                .unwrap_or_default();
+            if !keep {
+                for n in &names {
+                    if n != &into {
+                        state.scene.parts.remove(n);
+                        state.scene.approved_parts.remove(n);
+                        if let Some(ref mut rig) = state.scene.rig {
+                            rig.part_bindings.remove(n);
+                            rig.floating_parts.retain(|fp| fp != n);
+                        }
+                    }
+                }
+            }
+            let (nv, nt) = (merged.positions.len(), merged.indices.len());
+            let mut merged_part = Part::new(&into, merged, "merged");
+            merged_part.material = inherited_mat;
+            merged_part.group = inherited_grp;
+            state.scene.parts.insert(into.clone(), merged_part);
+            let mut resp = json!({ "ok": true, "cmd": "merge", "part": into, "merged": names, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            if !warnings.is_empty() {
+                resp["warnings"] = json!(warnings);
+            }
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "mirror" => {
+            let name = s1(cmd.get("part"), "");
+            let axis = s1(cmd.get("axis"), "x").chars().next().unwrap_or('x');
+            {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            state.push_undo(&format!("mirror:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            p.mesh.mirror_copy(axis);
+            p.lattice = None;
+            p.handles.clear();
+            let (nv, nt) = (p.mesh.positions.len(), p.mesh.indices.len());
+            let resp = json!({ "ok": true, "cmd": "mirror", "part": name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "symmetrize" => {
+            let name = s1(cmd.get("part"), "");
+            let axis = s1(cmd.get("axis"), "x").chars().next().unwrap_or('x');
+            {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            let skin_snap = snapshot_part_skin(state, name);
+            state.push_undo(&format!("symmetrize:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            symmetrize_mesh(&mut p.mesh, axis);
+            restore_part_skin(&mut p.mesh, skin_snap);
+            p.lattice = None;
+            p.handles.clear();
+            let (nv, nt) = (p.mesh.positions.len(), p.mesh.indices.len());
+            let resp = json!({ "ok": true, "cmd": "symmetrize", "part": name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "conform" | "shrinkwrap" | "wrap" => {
+            let part_name = s1(cmd.get("part"), "");
+            let target_name = s1(cmd.get("target"), "");
+            let mode = s1(cmd.get("mode"), "decal");
+            let dir = Vec3::from_arr(f3(cmd.get("dir"), [0.0, 0.0, -1.0]));
+            let offset = f1(cmd.get("surface_offset").or_else(|| cmd.get("offset")), 0.004);
+            let strength = f1(cmd.get("strength"), 1.0);
+            let target_mesh = state
+                .scene
+                .parts
+                .get(target_name)
+                .ok_or_else(|| format!("target part '{target_name}' not found"))?
+                .mesh
+                .clone();
+            {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+            }
+            state.push_undo(&format!("conform:{part_name}->{target_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            let changed = conform_to_target(&mut p.mesh, &target_mesh, mode, dir, offset, strength);
+            p.lattice = None;
+            let resp = json!({ "ok": true, "cmd": "conform", "part": part_name, "target": target_name, "mode": mode, "changed_verts": changed, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "conform_group" => {
+            let target_name = s1(cmd.get("target"), "");
+            let parts_arr = cmd.get("parts").and_then(|v| v.as_array()).ok_or("conform_group requires parts array")?;
+            let names: Vec<String> = parts_arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+            let dir = Vec3::from_arr(f3(cmd.get("dir"), [0.0, 0.0, -1.0])).norm_or(Vec3::new(0.0, 0.0, -1.0));
+            let base_offset = f1(cmd.get("surface_offset").or_else(|| cmd.get("offset")), 0.004);
+            let layer_step = f1(cmd.get("layer_step"), 0.003);
+            let target_mesh = state
+                .scene
+                .parts
+                .get(target_name)
+                .ok_or_else(|| format!("target part '{target_name}' not found"))?
+                .mesh
+                .clone();
+            for pn in &names {
+                if let Some(p) = state.scene.parts.get(pn) {
+                    if p.locked {
+                        return Err(format!("part '{pn}' is locked"));
+                    }
+                }
+            }
+            state.push_undo(&format!("conform_group->{target_name}"));
+            for (idx, pn) in names.iter().enumerate() {
+                if let Some(p) = state.scene.parts.get_mut(pn) {
+                    conform_to_target(&mut p.mesh, &target_mesh, "decal", dir, base_offset + idx as f32 * layer_step, 1.0);
+                    p.lattice = None;
+                }
+            }
+            let resp = json!({ "ok": true, "cmd": "conform_group", "target": target_name, "count": names.len(), "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "group_transform" => {
+            let grp = s1(cmd.get("group"), "");
+            let names_opt: Option<Vec<String>> = cmd.get("parts").and_then(|v| v.as_array()).map(|a| {
+                a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+            });
+            let t = Vec3::from_arr(f3_strict(cmd.get("translate").or_else(|| cmd.get("offset")), [0.0, 0.0, 0.0], "translate", false)?);
+            let r = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?);
+            let s = Vec3::from_arr(f3_strict(cmd.get("scale"), [1.0, 1.0, 1.0], "scale", true)?);
+            check_nonzero_scale(s)?;
+            // Compute shared pivot from matching parts (or explicit pivot)
+            let mut bb = crate::math::Aabb::empty();
+            let mut targets = Vec::new();
+            for (k, p) in &state.scene.parts {
+                let hit = if let Some(ref nl) = names_opt { nl.contains(k) } else { !grp.is_empty() && p.group == grp };
+                if hit {
+                    if p.locked { return Err(format!("part '{k}' is locked")); }
+                    bb = bb.union(&p.mesh.bbox());
+                    targets.push(k.clone());
+                }
+            }
+            if targets.is_empty() { return Err("no parts matched group_transform".into()); }
+            let pivot = if let Some(pv) = cmd.get("pivot") {
+                Vec3::from_arr(f3_strict(Some(pv), [0.0; 3], "pivot", false)?)
+            } else {
+                bb.center()
+            };
+            // Check how many rigged parts are being moved so we auto-transform the skeleton when the full character moves!
+            let rigged_parts: Vec<String> = if let Some(ref rig) = state.scene.rig {
+                state.scene.parts.iter()
+                    .filter(|(n, p)| rig.part_bindings.contains_key(*n) || !p.mesh.skin_joints.is_empty())
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let moved_rigged = rigged_parts.iter().filter(|n| targets.contains(n)).count();
+            let auto_move_rig = b1(cmd.get("move_rig"), true) && !rigged_parts.is_empty() && moved_rigged == rigged_parts.len();
+            let mut warnings: Vec<String> = Vec::new();
+            state.push_undo(&format!("group_transform:{grp}"));
+            for k in &targets {
+                if let Some(p) = state.scene.parts.get_mut(k) {
+                    for v in &mut p.mesh.positions {
+                        *v = (*v - pivot).mul_comp(s).rotate_euler_deg(r) + pivot + t;
+                    }
+                    p.mesh.transform_morphs(r, s);
+                    if s.x * s.y * s.z < 0.0 {
+                        for tri in &mut p.mesh.indices { tri.swap(1, 2); }
+                    }
+                    p.mesh.compute_normals();
+                    p.lattice = None;
+                }
+            }
+            if auto_move_rig {
+                if let Some(ref mut rig) = state.scene.rig {
+                    crate::rig::transform_rig(rig, pivot, t, r, s);
+                }
+            } else if moved_rigged > 0 {
+                warnings.push(format!(
+                    "moved {moved_rigged}/{} rigged parts without transforming skeleton; call rig_transform or rig_template if bone alignment changed",
+                    rigged_parts.len()
+                ));
+            }
+            let resp = json!({
+                "ok": true, "cmd": "group_transform", "group": grp, "moved_parts": targets.len(),
+                "rig_transformed": auto_move_rig, "warnings": warnings, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "wrap_band" | "band" => {
+            let name = s1(cmd.get("name").or_else(|| cmd.get("part")), "band").to_string();
+            if state.scene.parts.get(&name).map(|p| p.locked).unwrap_or(false) {
+                return Err(format!("part '{name}' is locked"));
+            }
+            let target_name = s1(cmd.get("target"), "");
+            let target_mesh = state
+                .scene
+                .parts
+                .get(target_name)
+                .ok_or_else(|| format!("target part '{target_name}' not found"))?
+                .mesh
+                .clone();
+            let y = f1(cmd.get("y"), target_mesh.bbox().center().y);
+            let height = f1(cmd.get("height"), 0.05);
+            let thickness = f1(cmd.get("thickness"), 0.02);
+            let sides = u1(cmd.get("sides"), 18) as usize;
+            let offset = f1(cmd.get("surface_offset").or_else(|| cmd.get("offset")), 0.002);
+            let tilt = f1(cmd.get("tilt_x_deg"), 0.0);
+            let color = color_arg(cmd.get("color"), [0.42, 0.28, 0.18]);
+            let mut m = make_wrapped_band(&target_mesh, y, height, thickness, sides, offset, tilt, color);
+            m.flat_shading = b1(cmd.get("flat"), true);
+            let (nv, nt) = (m.positions.len(), m.indices.len());
+            state.push_undo(&format!("wrap_band:{name}"));
+            state.scene.parts.insert(name.clone(), Part::new(&name, m, "band"));
+            let resp = json!({ "ok": true, "cmd": "wrap_band", "part": name, "target": target_name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "transform" | "move" => {
+            let name = s1(cmd.get("part"), "");
+            {
+                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            let t = Vec3::from_arr(f3_strict(cmd.get("translate").or_else(|| cmd.get("delta")).or_else(|| cmd.get("offset")), [0.0, 0.0, 0.0], "translate", false)?);
+            let r = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?);
+            let s = Vec3::from_arr(f3_strict(cmd.get("scale"), [1.0, 1.0, 1.0], "scale", true)?);
+            check_nonzero_scale(s)?;
+            let around_center = b1(cmd.get("local"), true);
+            let rigged_parts: Vec<String> = if let Some(ref rig) = state.scene.rig {
+                state.scene.parts.iter()
+                    .filter(|(n, p)| rig.part_bindings.contains_key(*n) || !p.mesh.skin_joints.is_empty())
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            } else { Vec::new() };
+            let is_sole_rigged = rigged_parts.len() == 1 && rigged_parts[0] == name;
+            let is_some_rigged = rigged_parts.iter().any(|n| n == name);
+            state.push_undo(&format!("transform:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            let c = p.mesh.bbox().center();
+            let pivot = if around_center && (r.len_sq() > 1e-6 || (s - Vec3::ONE).len_sq() > 1e-6) { c } else { Vec3::ZERO };
+            if around_center && (r.len_sq() > 1e-6 || (s - Vec3::ONE).len_sq() > 1e-6) {
+                for v in &mut p.mesh.positions {
+                    *v = (*v - c).mul_comp(s).rotate_euler_deg(r) + c + t;
+                }
+                p.mesh.transform_morphs(r, s);
+                if (s.x * s.y * s.z) < 0.0 {
+                    for tri in &mut p.mesh.indices { tri.swap(1, 2); }
+                }
+                p.mesh.compute_normals();
+            } else {
+                p.mesh.transform(t, r, s);
+            }
+            p.lattice = None;
+            let mut rig_moved = false;
+            let mut warnings: Vec<String> = Vec::new();
+            if is_sole_rigged && b1(cmd.get("move_rig"), true) {
+                if let Some(ref mut rig) = state.scene.rig {
+                    crate::rig::transform_rig(rig, pivot, t, r, s);
+                    rig_moved = true;
+                }
+            } else if is_some_rigged {
+                warnings.push(format!("transformed rigged part '{name}' without moving skeleton; call rig_transform if bone alignment changed"));
+            }
+            let resp = json!({ "ok": true, "cmd": "transform", "part": name, "rig_transformed": rig_moved, "warnings": warnings, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "delete" | "remove" => {
+            let name = s1(cmd.get("part"), "");
+            let Some(chk) = state.scene.parts.get(name) else {
+                return Err(format!("part '{name}' not found"));
+            };
+            if chk.locked { return Err(format!("part '{name}' is locked (unlock with lock_part lock=false)")); }
+            state.push_undo(&format!("delete:{name}"));
+            state.scene.parts.remove(name);
+            state.scene.approved_parts.remove(name);
+            if let Some(ref mut rig) = state.scene.rig {
+                rig.part_bindings.remove(name);
+                rig.floating_parts.retain(|n| n != name);
+            }
+            let resp = json!({ "ok": true, "cmd": "delete", "part": name, "removed": true, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "rename" => {
+            let from = s1(cmd.get("part").or_else(|| cmd.get("from")), "");
+            let to = s1(cmd.get("to"), "").to_string();
+            if to.trim().is_empty() { return Err("rename requires non-empty 'to'".into()); }
+            if !b1(cmd.get("overwrite"), false) && state.scene.parts.contains_key(&to) && to != from {
+                return Err(format!("part '{to}' already exists (pass overwrite=true)"));
+            }
+            let Some(chk) = state.scene.parts.get(from) else { return Err(format!("part '{from}' not found")); };
+            if chk.locked { return Err(format!("part '{from}' is locked")); }
+            if to != from {
+                if let Some(dst_chk) = state.scene.parts.get(&to) {
+                    if dst_chk.locked { return Err(format!("destination part '{to}' is locked")); }
+                }
+            }
+            state.push_undo(&format!("rename:{from}->{to}"));
+            let mut p = state.scene.parts.remove(from).unwrap();
+            p.name = to.clone();
+            state.scene.parts.insert(to.clone(), p);
+            if let Some(iou) = state.scene.approved_parts.remove(from) {
+                state.scene.approved_parts.insert(to.clone(), iou);
+            }
+            if let Some(ref mut rig) = state.scene.rig {
+                if let Some(bn) = rig.part_bindings.remove(from) {
+                    rig.part_bindings.insert(to.clone(), bn);
+                }
+                for fp in &mut rig.floating_parts {
+                    if fp == from { *fp = to.clone(); }
+                }
+            }
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "rename", "from": from, "to": to, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "measure_gap" | "contact" => {
+            let part_name = s1(cmd.get("part"), "");
+            let target_name = s1(cmd.get("target"), "");
+            let pm = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+            let tm = state.scene.parts.get(target_name).ok_or_else(|| format!("target '{target_name}' not found"))?;
+            if pm.mesh.positions.is_empty() { return Err("part has no vertices".into()); }
+            if tm.mesh.is_empty() { return Err("target has no triangles".into()); }
+            // Check whether target mesh is watertight/closed so we use exact volumetric SDF for closed solids
+            // and oriented closest-point distance for open 1-sided sheets (e.g. flat terrain grids).
+            let tm_closed = {
+                let mut e_cnt: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::with_capacity(tm.mesh.indices.len() * 2);
+                for &[a, b, c] in &tm.mesh.indices {
+                    for (u, v) in [(a, b), (b, c), (c, a)] {
+                        let k = if u < v { (u, v) } else { (v, u) };
+                        *e_cnt.entry(k).or_insert(0) += 1;
+                    }
+                }
+                !e_cnt.is_empty() && e_cnt.values().all(|&c| c >= 2)
+            };
+            let bvh = crate::modeling::MeshBvh::build(&tm.mesh);
+            // Sample vertices PLUS subdivided edge interior points & triangle centroids so long edges
+            // passing straight through a thin slab (with zero vertices inside) are detected accurately!
+            let mut sample_pts: Vec<Vec3> = pm.mesh.positions.clone();
+            let pm_bb = pm.mesh.bbox();
+            let tm_bb = tm.mesh.bbox();
+            let bb_overlap = pm_bb.max.x >= tm_bb.min.x - 0.01 && pm_bb.min.x <= tm_bb.max.x + 0.01
+                && pm_bb.max.y >= tm_bb.min.y - 0.01 && pm_bb.min.y <= tm_bb.max.y + 0.01
+                && pm_bb.max.z >= tm_bb.min.z - 0.01 && pm_bb.min.z <= tm_bb.max.z + 0.01;
+            if bb_overlap && pm.mesh.indices.len() <= 20_000 {
+                let mut seen_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::with_capacity(pm.mesh.indices.len() * 2);
+                let step_target = (tm_bb.size().x.min(tm_bb.size().y).min(tm_bb.size().z) * 0.45).clamp(0.01, 0.06);
+                for &[a, b, c] in &pm.mesh.indices {
+                    let pa = pm.mesh.positions[a as usize];
+                    let pb = pm.mesh.positions[b as usize];
+                    let pc = pm.mesh.positions[c as usize];
+                    sample_pts.push((pa + pb + pc) * (1.0 / 3.0));
+                    for (u, v, pu, pv) in [(a, b, pa, pb), (b, c, pb, pc), (c, a, pc, pa)] {
+                        let k = if u < v { (u, v) } else { (v, u) };
+                        if seen_edges.insert(k) {
+                            let elen = pu.dist(pv);
+                            let segs = ((elen / step_target).ceil() as usize).clamp(2, 16);
+                            for s in 1..segs {
+                                let t = s as f32 / segs as f32;
+                                sample_pts.push(pu.lerp(pv, t));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut gaps = Vec::with_capacity(sample_pts.len());
+            let mut pen = 0usize;
+            let mut best_d = f32::MAX;
+            let mut best_pq = (Vec3::ZERO, Vec3::ZERO);
+            for &v in &sample_pts {
+                let (d_sq, cp, cn, _) = bvh.closest(v).ok_or("closest point query failed")?;
+                let signed = if tm_closed {
+                    bvh.signed_distance(v).0
+                } else {
+                    (v - cp).dot(cn)
+                };
+                let ad = d_sq.sqrt();
+                if ad < best_d { best_d = ad; best_pq = (v, cp); }
+                if signed < -0.001 { pen += 1; }
+                gaps.push(signed);
+            }
+            gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = gaps.len();
+            let p10 = gaps[(n / 10).min(n - 1)];
+            let pen_ratio = pen as f32 / n as f32;
+            let status = if gaps[0] < -0.025 || pen_ratio > 0.25 {
+                "deep_clip"
+            } else if gaps[0] < -0.008 || pen_ratio > 0.08 {
+                "clipping"
+            } else if gaps[0] > 0.004 {
+                "floating_gap"
+            } else {
+                "flush"
+            };
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "measure_gap", "part": part_name, "target": target_name,
+                    "min_gap_m": round3(gaps[0]), "p10_gap_m": round3(p10), "max_gap_m": round3(gaps[n - 1]),
+                    "penetrating_ratio": round3(pen_ratio),
+                    "closest_pair": [[round3(best_pq.0.x), round3(best_pq.0.y), round3(best_pq.0.z)],
+                                     [round3(best_pq.1.x), round3(best_pq.1.y), round3(best_pq.1.z)]],
+                    "status": status, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "visible" => {
+            let name = s1(cmd.get("part"), "");
+            let v = b1(cmd.get("visible"), true);
+            let p = state.scene.parts.get_mut(name).ok_or("part not found")?;
+            if p.locked { return Err(format!("part '{name}' is locked")); }
+            p.visible = v;
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "visible", "part": name, "visible": v, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "group_visible" | "solo_group" => {
+            let grp = s1(cmd.get("group"), "");
+            let solo = action == "solo_group" || b1(cmd.get("solo"), false);
+            let vis = b1(cmd.get("visible"), true);
+            let mut affected = 0usize;
+            for p in state.scene.parts.values_mut() {
+                if p.locked { continue; }
+                if solo {
+                    p.visible = p.group == grp;
+                    affected += 1;
+                } else if p.group == grp {
+                    p.visible = vis;
+                    affected += 1;
+                }
+            }
+            let mut warnings: Vec<String> = Vec::new();
+            if affected == 0 {
+                warnings.push(format!("{action}: no unlocked parts matched group '{grp}'"));
+            }
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": action, "group": grp, "affected": affected, "warnings": warnings, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "shade" => {
+            let name = s1(cmd.get("part"), "");
+            let flat = if let Some(b) = cmd.get("flat").and_then(|v| v.as_bool()) {
+                b
+            } else if let Some(sm) = cmd.get("smooth").and_then(|v| v.as_bool()) {
+                !sm
+            } else {
+                !s1(cmd.get("mode"), "flat").eq_ignore_ascii_case("smooth")
+            };
+            if name != "*" && name != "all" {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            state.push_undo(&format!("shade:{name}"));
+            if name == "*" || name == "all" {
+                for p in state.scene.parts.values_mut() {
+                    if !p.locked {
+                        p.mesh.flat_shading = flat;
+                        p.mesh.compute_normals();
+                    }
+                }
+            } else {
+                let p = state.scene.parts.get_mut(name).unwrap();
+                p.mesh.flat_shading = flat;
+                p.mesh.compute_normals();
+            }
+            let resp = json!({ "ok": true, "cmd": "shade", "part": name, "flat": flat, "mode": if flat { "flat" } else { "smooth" }, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "recolor" => {
+            let name = s1(cmd.get("part"), "");
+            if cmd.get("color").is_none() { return Err("recolor requires 'color'".into()); }
+            let col = color_arg_strict(cmd.get("color"), [0.8, 0.8, 0.8], "color")?;
+            {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            state.push_undo(&format!("recolor:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            p.mesh.set_color(col);
+            let resp = json!({ "ok": true, "cmd": "recolor", "part": name, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "subdivide" => {
+            let name = s1(cmd.get("part"), "");
+            let req_levels = pos_usize_arg(cmd.get("levels"), 1, "levels")?;
+            let levels = req_levels.min(4) as u32;
+            let mut warnings: Vec<String> = Vec::new();
+            if req_levels > 4 {
+                warnings.push(format!("subdivide levels clamped from {req_levels} to {levels} (limit 1..4)"));
+            }
+            let smooth = b1(cmd.get("smooth"), true);
+            let crease_deg = cmd.get("crease_angle_deg").or_else(|| cmd.get("crease_deg")).and_then(|v| v.as_f64()).map(|v| v as f32);
+            {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+                const MAX_OP_TRIS: usize = 600_000;
+                let mult = 4usize.saturating_pow(levels);
+                let est = chk.mesh.indices.len().saturating_mul(mult);
+                if est > MAX_OP_TRIS {
+                    return Err(format!(
+                        "subdivide(levels={levels}) on '{name}' ({} tris) would produce ~{est} triangles (safety limit {MAX_OP_TRIS}); reduce levels or decimate first",
+                        chk.mesh.indices.len()
+                    ));
+                }
+            }
+            state.push_undo(&format!("subdivide:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            if let Some(cd) = crease_deg {
+                crate::modeling::subdivide_creased(&mut p.mesh, levels, smooth, cd);
+            } else {
+                p.mesh.subdivide(levels, smooth);
+            }
+            p.lattice = None;
+            p.handles.clear();
+            let resp = json!({ "ok": true, "cmd": "subdivide", "part": name, "levels": levels, "verts": p.mesh.positions.len(), "tris": p.mesh.indices.len(), "crease_angle_deg": crease_deg, "warnings": warnings, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "decimate" => {
+            let name = s1(cmd.get("part"), "");
+            let target = pos_usize_arg(cmd.get("target_tris"), 200, "target_tris")?;
+            {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            let skin_snap = snapshot_part_skin(state, name);
+            state.push_undo(&format!("decimate:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            let had_uvs = !p.mesh.uvs.is_empty();
+            let had_morphs = !p.mesh.morph_targets.is_empty();
+            let before = p.mesh.indices.len();
+            p.mesh.decimate_qem(target);
+            restore_part_skin(&mut p.mesh, skin_snap);
+            p.lattice = None;
+            p.handles.clear();
+            let mut warnings: Vec<String> = Vec::new();
+            if had_uvs || had_morphs {
+                warnings.push(format!(
+                    "decimate changed mesh topology and cleared {}{}{}; re-run uv_unwrap / morph_save if needed",
+                    if had_uvs { "UVs" } else { "" },
+                    if had_uvs && had_morphs { " and " } else { "" },
+                    if had_morphs { "morph targets" } else { "" }
+                ));
+            }
+            let mut resp = json!({ "ok": true, "cmd": "decimate", "part": name, "before_tris": before, "after_tris": p.mesh.indices.len(), "op_ms": ms(t0) });
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "bake_ao" => {
+            let name = s1(cmd.get("part"), "all");
+            let strength = f1(cmd.get("strength"), 0.03);
+            let radius = f1(cmd.get("radius"), 0.0);
+            if name != "all" && name != "*" {
+                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            state.push_undo(&format!("bake_ao:{name}"));
+            if name == "all" || name == "*" {
+                for p in state.scene.parts.values_mut() {
+                    if !p.locked { bake_vertex_ao(&mut p.mesh, strength, radius); }
+                }
+            } else {
+                let p = state.scene.parts.get_mut(name).ok_or("part not found")?;
+                bake_vertex_ao(&mut p.mesh, strength, radius);
+            }
+            let resp = json!({ "ok": true, "cmd": "bake_ao", "part": name, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+
+        // ==================== DIRECT ORGANIC SCULPT BRUSHES & TEXTURED PAINTING ====================
+        "paint_fill" | "paint_faces" | "paint_region" | "sculpt" | "grab" | "inflate" | "deflate" | "smooth" | "flatten" | "pinch" | "crease" | "stroke" | "noise" | "paint" | "deform" => {
+            let brush = if action == "sculpt" {
+                s1(cmd.get("brush").or_else(|| cmd.get("op")), "grab")
+            } else {
+                action
+            }
+            .to_ascii_lowercase();
+            let part_name = s1(cmd.get("part"), "");
+            let mask = parse_mask(cmd);
+            let falloff = Falloff::from_str(s1(cmd.get("falloff"), "smooth"));
+            let pos = Vec3::from_arr(f3(cmd.get("pos").or_else(|| cmd.get("center")), [0.0, 0.0, 0.0]));
+            let radius = f1(cmd.get("radius"), 0.25);
+
+            // Multi-part fill helper: allow `part: "all"` or `parts: [...]` on paint_fill!
+            if matches!(brush.as_str(), "paint_fill" | "paint_faces" | "paint_region")
+                || (brush == "paint" && (cmd.get("jitter").is_some() || cmd.get("faces").is_some() || cmd.get("color2").is_some() || b1(cmd.get("per_face"), false)))
+            {
+                let mut faces_vec: Option<Vec<usize>> = None;
+                if let Some(arr) = cmd.get("faces").and_then(|v| v.as_array()) {
+                    let mut fv = Vec::new();
+                    for item in arr {
+                        if let Some(n) = item.as_u64() {
+                            fv.push(n as usize);
+                        } else if let Some(rs) = item.as_str() {
+                            if let Some((a, b)) = rs.split_once("..") {
+                                if let (Ok(ia), Ok(ib)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                                    for k in ia..=ib { fv.push(k); }
+                                }
+                            }
+                        }
+                    }
+                    faces_vec = Some(fv);
+                }
+                let pp = PaintParams {
+                    color: color_arg(cmd.get("color"), [0.30, 0.56, 0.84]),
+                    color2: cmd.get("color2").map(|v| color_arg(Some(v), [0.20, 0.40, 0.68])),
+                    mix_mode: s1(cmd.get("mix_mode").or_else(|| cmd.get("mix")), "random").to_string(),
+                    jitter: f1(cmd.get("jitter"), 0.0),
+                    hue_jitter: f1(cmd.get("hue_jitter"), 0.0),
+                    sat_jitter: f1(cmd.get("sat_jitter"), 0.0),
+                    noise_freq: f1(cmd.get("noise_freq").or_else(|| cmd.get("freq")), 6.0),
+                    seed: u1(cmd.get("seed"), 42) as u32,
+                    strength: f1(cmd.get("strength"), 1.0),
+                    faces: faces_vec,
+                    sphere: if cmd.get("pos").or_else(|| cmd.get("center")).is_some() && cmd.get("radius").is_some() {
+                        Some((pos, radius))
+                    } else {
+                        None
+                    },
+                    box_range: if cmd.get("box_min").is_some() && cmd.get("box_max").is_some() {
+                        Some((f3(cmd.get("box_min"), [-10.0; 3]), f3(cmd.get("box_max"), [10.0; 3])))
+                    } else {
+                        None
+                    },
+                    normal_dir: cmd.get("normal_dir").map(|nd| {
+                        (
+                            Vec3::from_arr(f3(Some(nd), [0.0, 1.0, 0.0])),
+                            f1(cmd.get("min_dot"), 0.2),
+                            f1(cmd.get("max_dot"), 0.8),
+                        )
+                    }),
+                };
+                if cmd.get("parts").and_then(|v| v.as_array()).is_none() && part_name != "all" && part_name != "*" {
+                    let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                    if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+                }
+                state.push_undo(&format!("paint:{part_name}"));
+                let mut total_changed = 0usize;
+                let mut low_poly_checker_warns: Vec<String> = Vec::new();
+                let is_checker = pp.mix_mode.eq_ignore_ascii_case("checker");
+                if let Some(parr) = cmd.get("parts").and_then(|v| v.as_array()) {
+                    for pv in parr {
+                        if let Some(pn) = pv.as_str() {
+                            if let Some(pt) = state.scene.parts.get_mut(pn) {
+                                if !pt.locked {
+                                    if is_checker && pt.mesh.indices.len() <= 48 {
+                                        low_poly_checker_warns.push(format!("mix_mode='checker' colors per triangle; part '{pn}' has only {} faces (run subdivide first for square checkerboard tiles)", pt.mesh.indices.len()));
+                                    }
+                                    total_changed += paint_faces_textured(&mut pt.mesh, &pp, &mask);
+                                }
+                            }
+                        }
+                    }
+                } else if part_name == "all" || part_name == "*" {
+                    for (pn, pt) in state.scene.parts.iter_mut() {
+                        if !pt.locked {
+                            if is_checker && pt.mesh.indices.len() <= 48 {
+                                low_poly_checker_warns.push(format!("mix_mode='checker' colors per triangle; part '{pn}' has only {} faces (run subdivide first for square checkerboard tiles)", pt.mesh.indices.len()));
+                            }
+                            total_changed += paint_faces_textured(&mut pt.mesh, &pp, &mask);
+                        }
+                    }
+                } else {
+                    let pt = state.scene.parts.get_mut(part_name).unwrap();
+                    if is_checker && pt.mesh.indices.len() <= 48 {
+                        low_poly_checker_warns.push(format!("mix_mode='checker' colors per triangle; part '{part_name}' has only {} faces (run subdivide first for square checkerboard tiles)", pt.mesh.indices.len()));
+                    }
+                    total_changed = paint_faces_textured(&mut pt.mesh, &pp, &mask);
+                }
+                let mut resp = json!({ "ok": true, "cmd": "paint", "part": part_name, "changed_faces": total_changed, "jitter": pp.jitter, "op_ms": ms(t0) });
+                if !low_poly_checker_warns.is_empty() {
+                    resp["warnings"] = json!(low_poly_checker_warns);
+                }
+                return attach_optional_render(state, cmd, resp, false, true);
+            }
+
+            {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+            }
+            // Validate brush & parameters strictly BEFORE push_undo so failed calls NEVER wipe redo_stack!
+            let validated_delta = if matches!(brush.as_str(), "grab" | "pull" | "push") {
+                Some(Vec3::from_arr(f3_strict(cmd.get("delta"), [0.0, 0.0, 0.0], "delta", false)?))
+            } else {
+                None
+            };
+            let validated_paint_col = if brush.as_str() == "paint" {
+                Some(color_arg_strict(cmd.get("color"), [0.9, 0.4, 0.3], "color")?)
+            } else {
+                None
+            };
+            let validated_deform_axis = if matches!(brush.as_str(), "deform" | "bend" | "twist" | "taper" | "squash" | "shear") {
+                Some(parse_axis_strict(cmd.get("axis"), 'y', "axis")?)
+            } else {
+                None
+            };
+            if !matches!(
+                brush.as_str(),
+                "grab" | "pull" | "push" | "inflate" | "puff" | "deflate" | "carve" | "smooth" | "flatten"
+                | "pinch" | "crease" | "stroke" | "noise" | "paint" | "deform" | "bend" | "twist" | "taper" | "squash" | "shear"
+            ) {
+                return Err(format!("unknown sculpt brush: {brush}"));
+            }
+            state.push_undo(&format!("sculpt:{brush}:{part_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            let changed = match brush.as_str() {
+                "grab" | "pull" | "push" => {
+                    let delta = validated_delta.unwrap();
+                    brush_grab(&mut p.mesh, pos, radius, delta, falloff, &mask)
+                }
+                "inflate" | "puff" => {
+                    let amt = f1(cmd.get("amount").or_else(|| cmd.get("strength")), 0.03);
+                    brush_inflate(&mut p.mesh, pos, radius, amt, falloff, &mask)
+                }
+                "deflate" | "carve" => {
+                    let amt = f1(cmd.get("amount").or_else(|| cmd.get("strength")), 0.03).abs();
+                    brush_inflate(&mut p.mesh, pos, radius, -amt, falloff, &mask)
+                }
+                "smooth" => {
+                    let no_region = cmd.get("pos").is_none() && cmd.get("center").is_none() && cmd.get("radius").is_none();
+                    let r = if cmd.get("global").and_then(|v| v.as_bool()).unwrap_or(no_region) { -1.0 } else { radius };
+                    let lam = f1(cmd.get("lambda").or_else(|| cmd.get("strength")).or_else(|| cmd.get("amount")), 0.45);
+                    brush_smooth(
+                        &mut p.mesh,
+                        pos,
+                        r,
+                        u1(cmd.get("iters"), 3) as u32,
+                        lam,
+                        b1(cmd.get("taubin"), false),
+                        falloff,
+                        &mask,
+                    )
+                }
+                "flatten" => {
+                    let cn = cmd.get("normal").map(|n| Vec3::from_arr(f3(Some(n), [0.0, 1.0, 0.0])));
+                    let st = f1(cmd.get("strength").or_else(|| cmd.get("amount")), 0.8);
+                    brush_flatten(&mut p.mesh, pos, radius, st, cn, falloff, &mask)
+                }
+                "pinch" => {
+                    let st = f1(cmd.get("strength").or_else(|| cmd.get("amount")), 0.5);
+                    brush_pinch(&mut p.mesh, pos, radius, st, falloff, &mask)
+                }
+                "crease" | "stroke" => {
+                    let mut pts = Vec::new();
+                    if let Some(arr) = cmd.get("points").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            pts.push(Vec3::from_arr(f3(Some(item), [0.0, 0.0, 0.0])));
+                        }
+                    } else if cmd.get("from").is_some() && cmd.get("to").is_some() {
+                        pts.push(Vec3::from_arr(f3(cmd.get("from"), [0.0, 0.0, 0.0])));
+                        pts.push(Vec3::from_arr(f3(cmd.get("to"), [0.0, 0.0, 0.0])));
+                    } else if cmd.get("pos").or_else(|| cmd.get("center")).is_some() {
+                        pts.push(pos);
+                    }
+                    let depth = f1(cmd.get("depth").or_else(|| cmd.get("amount")).or_else(|| cmd.get("strength")), 0.03);
+                    brush_crease_stroke(&mut p.mesh, &pts, radius, depth, f1(cmd.get("pinch"), 0.4), &mask)
+                }
+                "noise" => {
+                    let center = cmd.get("pos").or_else(|| cmd.get("center")).map(|v| Vec3::from_arr(f3(Some(v), [0.0, 0.0, 0.0])));
+                    let amp = f1(cmd.get("amp").or_else(|| cmd.get("amount")).or_else(|| cmd.get("strength")), 0.02);
+                    brush_noise(
+                        &mut p.mesh,
+                        center,
+                        radius,
+                        amp,
+                        f1(cmd.get("freq"), 6.0),
+                        u1(cmd.get("seed"), 17) as u32,
+                        u1(cmd.get("octaves"), 2) as u32,
+                        falloff,
+                        &mask,
+                    )
+                }
+                "paint" => {
+                    let col = validated_paint_col.unwrap();
+                    if let Some(dir) = cmd.get("normal_dir") {
+                        paint_normal(
+                            &mut p.mesh,
+                            Vec3::from_arr(f3(Some(dir), [0.0, 1.0, 0.0])),
+                            f1(cmd.get("min_dot"), 0.2),
+                            f1(cmd.get("max_dot"), 0.8),
+                            col,
+                            f1(cmd.get("strength").or_else(|| cmd.get("amount")), 0.85),
+                        )
+                    } else {
+                        paint_sphere(&mut p.mesh, pos, radius, col, f1(cmd.get("strength").or_else(|| cmd.get("amount")), 1.0), falloff, &mask)
+                    }
+                }
+                "deform" | "bend" | "twist" | "taper" | "squash" | "shear" => {
+                    let kind = s1(cmd.get("kind").or_else(|| cmd.get("modifier")), &brush);
+                    let axis = validated_deform_axis.unwrap();
+                    let pivot = cmd.get("pivot").map(|v| Vec3::from_arr(f3(Some(v), [0.0, 0.0, 0.0])));
+                    let is_angular = matches!(kind.to_ascii_lowercase().as_str(), "bend" | "twist");
+                    let amt = if is_angular {
+                        f1(cmd.get("angle_deg").or_else(|| cmd.get("amount")).or_else(|| cmd.get("strength")), 0.2)
+                    } else {
+                        f1(cmd.get("amount").or_else(|| cmd.get("strength")), 0.2)
+                    };
+                    deform_modifier(&mut p.mesh, kind, axis, amt, pivot, &mask)
+                }
+                _ => return Err(format!("unknown sculpt brush: {brush}")),
+            };
+            p.lattice = None;
+            let mut warnings: Vec<String> = Vec::new();
+            if matches!(brush.as_str(), "deform" | "taper" | "squash" | "shear") {
+                let kind_chk = s1(cmd.get("kind").or_else(|| cmd.get("modifier")), &brush).to_ascii_lowercase();
+                if !matches!(kind_chk.as_str(), "bend" | "twist") && cmd.get("angle_deg").is_some() {
+                    warnings.push(format!("angle_deg is ignored by non-angular deformer '{kind_chk}'; use amount/strength"));
+                }
+            }
+            if changed == 0 {
+                warnings.push(format!("sculpt '{brush}' affected 0 vertices on '{part_name}' (check pos, radius, points, or mask)"));
+            }
+            let resp = json!({ "ok": true, "cmd": "sculpt", "brush": brush, "part": part_name, "changed_verts": changed, "warnings": warnings, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+
+        // ==================== FFD LATTICE CAGE (PUSH/PULL NUMBERED BOXES!) ====================
+        "lattice_init" => {
+            let name = s1(cmd.get("part"), "");
+            let nx = u1(cmd.get("nx"), 3) as usize;
+            let ny = u1(cmd.get("ny"), 3) as usize;
+            let nz = u1(cmd.get("nz"), 3) as usize;
+            let pad = f1(cmd.get("pad"), 0.03);
+            {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            let p = state.scene.parts.get_mut(name).unwrap();
+            let lat = LatticeCage::from_mesh(&p.mesh, nx, ny, nz, pad);
+            let actual_dims = lat.dims;
+            let nodes: Vec<_> = lat.points.iter().enumerate().map(|(id, pt)| {
+                let (i, j, k) = lat.ijk(id);
+                json!({ "id": id, "label": format!("L{id}"), "ijk": [i, j, k], "pos": [round3(pt.x), round3(pt.y), round3(pt.z)] })
+            }).collect();
+            p.lattice = Some(lat);
+            let resp = json!({ "ok": true, "cmd": "lattice_init", "part": name, "dims": actual_dims, "nodes": nodes, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "lattice_move" => {
+            let name = s1(cmd.get("part"), "");
+            let sym_x = b1(cmd.get("sym_x"), false);
+            let (max_nodes, dims) = {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                let lat = chk.lattice.as_ref().ok_or("part has no lattice; call lattice_init first")?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+                (lat.points.len(), lat.dims)
+            };
+            let resolve_node_id = |m: &Value| -> Result<usize, String> {
+                if let Some(id_v) = m.get("id") {
+                    let parsed_i = id_v.as_i64().or_else(|| {
+                        let s = id_v.as_str()?.trim();
+                        let stripped = s.strip_prefix('L').or_else(|| s.strip_prefix('l')).unwrap_or(s);
+                        stripped.parse::<i64>().ok()
+                    });
+                    let Some(id_i) = parsed_i else {
+                        return Err(format!("lattice_move invalid id {id_v}: expected integer or 'L0'..'L{}'", max_nodes.saturating_sub(1)));
+                    };
+                    if id_i < 0 || (id_i as usize) >= max_nodes {
+                        return Err(format!("lattice_move id {id_i} out of range (valid: 0..{})", max_nodes.saturating_sub(1)));
+                    }
+                    return Ok(id_i as usize);
+                }
+                if let Some(ijk_v) = m.get("ijk") {
+                    let Some(ijk) = ijk_v.as_array() else {
+                        return Err(format!("lattice_move invalid ijk {ijk_v}: expected [i,j,k]"));
+                    };
+                    if ijk.len() != 3 {
+                        return Err(format!("lattice_move invalid ijk: expected 3 indices [i,j,k], got {}", ijk.len()));
+                    }
+                    let ix = ijk[0].as_i64().ok_or("lattice_move ijk[0] must be integer")?;
+                    let iy = ijk[1].as_i64().ok_or("lattice_move ijk[1] must be integer")?;
+                    let iz = ijk[2].as_i64().ok_or("lattice_move ijk[2] must be integer")?;
+                    if ix < 0 || iy < 0 || iz < 0 || (ix as usize) >= dims[0] || (iy as usize) >= dims[1] || (iz as usize) >= dims[2] {
+                        return Err(format!("lattice_move ijk [{ix},{iy},{iz}] out of bounds ({}x{}x{})", dims[0], dims[1], dims[2]));
+                    }
+                    return Ok((iz as usize) * dims[1] * dims[0] + (iy as usize) * dims[0] + (ix as usize));
+                }
+                Err("lattice_move requires 'id' or 'ijk'".into())
+            };
+            // Validate ALL requested moves before pushing undo or mutating!
+            let mut resolved_moves: Vec<(usize, Vec3, bool)> = Vec::new();
+            if let Some(moves) = cmd.get("moves").and_then(|v| v.as_array()) {
+                for m in moves {
+                    let id = resolve_node_id(m)?;
+                    let delta = Vec3::from_arr(f3_strict(m.get("delta"), [0.0, 0.0, 0.0], "delta", false)?);
+                    resolved_moves.push((id, delta, b1(m.get("sym_x"), sym_x)));
+                }
+            } else {
+                let id = resolve_node_id(cmd)?;
+                let delta = Vec3::from_arr(f3_strict(cmd.get("delta"), [0.0, 0.0, 0.0], "delta", false)?);
+                resolved_moves.push((id, delta, sym_x));
+            }
+            state.push_undo(&format!("lattice_move:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            let lat = p.lattice.as_mut().unwrap();
+            let mut moved = 0usize;
+            for (id, delta, sx) in resolved_moves {
+                moved += lat.move_node(id, delta, sx);
+            }
+            lat.apply(&mut p.mesh);
+            let resp = json!({ "ok": true, "cmd": "lattice_move", "part": name, "moved_nodes": moved, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "lattice_bake" | "lattice_clear" => {
+            let name = s1(cmd.get("part"), "");
+            {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            let p = state.scene.parts.get_mut(name).unwrap();
+            p.lattice = None;
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": action, "part": name, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+
+        // ==================== NUMBERED SURFACE HANDLES (#0..#N) ====================
+        "handles_init" | "handles_list" => {
+            let name = s1(cmd.get("part"), "");
+            let count = u1(cmd.get("count"), 16) as usize;
+            if action == "handles_init" {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            let p = state.scene.parts.get_mut(name).ok_or("part not found")?;
+            if action == "handles_init" || p.handles.is_empty() {
+                p.refresh_handles(count);
+            }
+            let list: Vec<_> = p.handles.iter().map(|h| {
+                let wp = p.mesh.positions.get(h.vertex as usize).copied().unwrap_or(h.pos);
+                json!({
+                    "id": h.id,
+                    "label": format!("#{}", h.id),
+                    "region": h.label,
+                    "pos": [round3(wp.x), round3(wp.y), round3(wp.z)],
+                    "normal": [round3(h.normal.x), round3(h.normal.y), round3(h.normal.z)],
+                })
+            }).collect();
+            let resp = json!({ "ok": true, "cmd": action, "part": name, "handles": list, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "handle_move" => {
+            let name = s1(cmd.get("part"), "");
+            let id = u1(cmd.get("id"), 0) as usize;
+            let radius = f1(cmd.get("radius"), 0.16);
+            let along = f1(cmd.get("along_normal"), 0.0);
+            let falloff = Falloff::from_str(s1(cmd.get("falloff"), "smooth"));
+            let mask = parse_mask(cmd);
+            {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if !chk.handles.iter().any(|h| h.id == id) { return Err("handle id not found".into()); }
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            state.push_undo(&format!("handle_move:{name}:#{id}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            let h = p.handles.iter().find(|h| h.id == id).cloned().unwrap();
+            let pos = p.mesh.positions.get(h.vertex as usize).copied().unwrap_or(h.pos);
+            let delta = if along.abs() > 1e-6 {
+                h.normal * along
+            } else {
+                Vec3::from_arr(f3(cmd.get("delta"), [0.0, 0.0, 0.0]))
+            };
+            let changed = brush_grab(&mut p.mesh, pos, radius, delta, falloff, &mask);
+            // Update stored handle positions
+            for hh in &mut p.handles {
+                if let Some(&np) = p.mesh.positions.get(hh.vertex as usize) {
+                    hh.pos = np;
+                }
+                if let Some(&nn) = p.mesh.normals.get(hh.vertex as usize) {
+                    hh.normal = nn;
+                }
+            }
+            let resp = json!({ "ok": true, "cmd": "handle_move", "part": name, "handle": id, "changed_verts": changed, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+
+        // ==================== REFERENCE VISION HELPERS (ZERO PYTHON NEEDED!) ====================
+        "move_verts" | "nudge_verts" => {
+            let name = s1(cmd.get("part"), "");
+            let ids: Vec<usize> = cmd.get("ids").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect())
+                .unwrap_or_default();
+            let delta = Vec3::from_arr(f3_strict(cmd.get("delta"), [0.0, 0.0, 0.0], "delta", false)?);
+            let sym_x = b1(cmd.get("sym_x"), false);
+            {
+                let chk = state.scene.parts.get(name).ok_or("part not found")?;
+                if chk.locked {
+                    return Err(format!("part '{name}' is locked"));
+                }
+                let nv = chk.mesh.positions.len();
+                if let Some(&bad) = ids.iter().find(|&&id| id >= nv) {
+                    return Err(format!("move_verts vertex id {bad} out of range (part '{name}' has {nv} vertices: 0..{})", nv.saturating_sub(1)));
+                }
+            }
+            state.push_undo(&format!("move_verts:{name}"));
+            let p = state.scene.parts.get_mut(name).ok_or("part not found")?;
+            let bb = p.mesh.bbox();
+            let diag = (bb.max - bb.min).len().max(0.01);
+            let tol2 = (diag * 0.025).clamp(0.002, 0.04).powi(2);
+            let orig = p.mesh.positions.clone();
+            let mut moved_set = std::collections::HashSet::<usize>::new();
+            for id in ids {
+                if id >= orig.len() { continue; }
+                if moved_set.insert(id) {
+                    p.mesh.positions[id] += delta;
+                }
+                if sym_x && orig[id].x.abs() > 1e-4 {
+                    let mirror_target = orig[id].mirror_axis('x');
+                    if let Some((mi, _)) = orig.iter().enumerate()
+                        .filter(|&(j, _)| j != id)
+                        .map(|(j, &q)| (j, q.dist_sq(mirror_target)))
+                        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                        .filter(|&(_, d2)| d2 < tol2)
+                    {
+                        if moved_set.insert(mi) {
+                            p.mesh.positions[mi] += delta.mirror_axis('x');
+                        }
+                    }
+                }
+            }
+            let moved = moved_set.len();
+            p.mesh.compute_normals();
+            p.lattice = None;
+            p.handles.clear();
+            let resp = json!({ "ok": true, "cmd": "move_verts", "part": name, "moved_verts": moved, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        // ==================== v5 VISION-GUIDED MATHEMATICAL SCULPTING ====================
+        "ref_calibrate" | "calibrate" => {
+            if state.ref_image.is_none() {
+                return Err("no reference image loaded".into());
+            }
+            if b1(cmd.get("reset"), false) {
+                state.scene.ref_calib_crop = None;
+                state.scene.ref_center_x = None;
+                state.scene.ref_unit_height = 0.0;
+                state.scene.ref_world_height = 2.0;
+            }
+            let h = f1(cmd.get("height").or_else(|| cmd.get("world_height")), state.scene.ref_world_height).max(0.001);
+            state.scene.ref_world_height = h;
+            if let Some(arr) = cmd.get("crop").and_then(|v| v.as_array()) {
+                if arr.len() >= 4 {
+                    state.scene.ref_calib_crop = Some([
+                        arr[0].as_f64().unwrap_or(0.0) as f32,
+                        arr[1].as_f64().unwrap_or(0.0) as f32,
+                        arr[2].as_f64().unwrap_or(1.0) as f32,
+                        arr[3].as_f64().unwrap_or(1.0) as f32,
+                    ]);
+                }
+            }
+            if let Some(cx) = cmd.get("center_x").and_then(|v| v.as_f64()) {
+                state.scene.ref_center_x = Some(cx as f32);
+            }
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?;
+            let cal = RefCalibration::from_scene(img, &state.scene);
+            if let Some(uh) = cmd.get("unit_height").and_then(|v| v.as_f64()) {
+                state.scene.ref_unit_height = uh.max(0.0) as f32;
+            } else if let Some(uy) = cmd.get("unit_y").and_then(|v| v.as_array()) {
+                if uy.len() >= 2 {
+                    let (_, wy0) = cal.norm_to_world(img, 0.5, uy[0].as_f64().unwrap_or(0.0) as f32);
+                    let (_, wy1) = cal.norm_to_world(img, 0.5, uy[1].as_f64().unwrap_or(0.0) as f32);
+                    state.scene.ref_unit_height = (wy1 - wy0).abs();
+                }
+            }
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "ref_calibrate", "world_height": round3(h),
+                    "x_min": round3(cal.x_min_world), "x_max": round3(cal.x_max_world),
+                    "y_bot": round3(cal.y_bot_world), "y_top": round3(cal.y_top_world),
+                    "scale_m_per_px": (cal.scale_m_per_px() * 100000.0).round() / 100000.0,
+                    "unit_height": if state.scene.ref_unit_height > 0.01 { json!(round3(state.scene.ref_unit_height)) } else { Value::Null },
+                    "center_x": state.scene.ref_center_x,
+                    "crop": state.scene.ref_calib_crop,
+                    "fg_px": cal.fg_px, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "ref_point" | "world_point" | "point" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?;
+            let cal = RefCalibration::from_scene(img, &state.scene);
+            let x = cmd.get("x").and_then(|v| v.as_f64()).ok_or("ref_point requires numeric x")? as f32;
+            let y = cmd.get("y").and_then(|v| v.as_f64()).ok_or("ref_point requires numeric y")? as f32;
+            let (wx, wy) = cal.norm_to_world(img, x, y);
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "ref_point", "world_xy": [round3(wx), round3(wy)], "x": round3(wx), "y": round3(wy), "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "ref_ruler" | "ruler" | "caliper" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?;
+            let cal = RefCalibration::from_scene(img, &state.scene);
+            let mut spans: Vec<([f32; 2], [f32; 2], String)> = Vec::new();
+            if let Some(arr) = cmd.get("spans").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(sp) = item.as_array() {
+                        if let (Some(a), Some(b)) = (sp.first().and_then(|v| v.as_array()), sp.get(1).and_then(|v| v.as_array())) {
+                            if a.len() >= 2 && b.len() >= 2 {
+                                let p0 = [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32];
+                                let p1 = [b[0].as_f64().unwrap_or(0.0) as f32, b[1].as_f64().unwrap_or(0.0) as f32];
+                                let lbl = sp.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                spans.push((p0, p1, lbl));
+                            }
+                        } else if sp.len() >= 4 {
+                            let p0 = [sp[0].as_f64().unwrap_or(0.0) as f32, sp[1].as_f64().unwrap_or(0.0) as f32];
+                            let p1 = [sp[2].as_f64().unwrap_or(0.0) as f32, sp[3].as_f64().unwrap_or(0.0) as f32];
+                            let lbl = sp.get(4).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            spans.push((p0, p1, lbl));
+                        }
+                    } else if let Some(obj) = item.as_object() {
+                        if let (Some(a), Some(b)) = (obj.get("p0").and_then(|v| v.as_array()), obj.get("p1").and_then(|v| v.as_array())) {
+                            if a.len() >= 2 && b.len() >= 2 {
+                                let p0 = [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32];
+                                let p1 = [b[0].as_f64().unwrap_or(0.0) as f32, b[1].as_f64().unwrap_or(0.0) as f32];
+                                let lbl = obj.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                spans.push((p0, p1, lbl));
+                            }
+                        }
+                    }
+                }
+            } else if let (Some(a), Some(b)) = (cmd.get("p0").and_then(|v| v.as_array()), cmd.get("p1").and_then(|v| v.as_array())) {
+                if a.len() >= 2 && b.len() >= 2 {
+                    spans.push((
+                        [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32],
+                        [b[0].as_f64().unwrap_or(0.0) as f32, b[1].as_f64().unwrap_or(0.0) as f32],
+                        s1(cmd.get("label"), "").to_string(),
+                    ));
+                }
+            }
+            if spans.is_empty() {
+                return Err("ref_ruler requires p0:[x0,y0], p1:[x1,y1] OR spans:[[x0,y0,x1,y1,label],...]".into());
+            }
+            let crop = cmd.get("crop").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() < 4 { None } else {
+                    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32, a[3].as_f64()? as f32])
+                }
+            });
+            let out_path = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let (w, h, dim_warn) = clamp_dims_preserve_aspect(u1(cmd.get("width"), 640) as u32, u1(cmd.get("height"), 760) as u32, 240, 1600, 1600);
+            let unit_h = f1(cmd.get("unit_height"), state.scene.ref_unit_height);
+            let bg = s1(cmd.get("bg"), "photo");
+            let (png_opt, mut meta) = ref_ruler_render(img, &cal, unit_h, &spans, crop, w, h, out_path.is_some() || b1(cmd.get("render"), false), bg)?;
+            if let (Some(p), Some(png)) = (out_path, &png_opt) {
+                let resolved = resolve_write_path(state, p, false)?;
+                std::fs::write(&resolved, png).map_err(|e| e.to_string())?;
+                meta["saved_image"] = json!(resolved.display().to_string());
+            }
+            if let Some(wm) = dim_warn { meta["warnings"] = json!([wm]); }
+            meta["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: meta, png_bytes: png_opt })
+        }
+        "ref_solve_camera" | "solve_camera" => {
+            if b1(cmd.get("reset"), false) {
+                state.scene.ref_camera = None;
+                return Ok(ExecResult { json: json!({ "ok": true, "cmd": "ref_solve_camera", "reset": true, "op_ms": ms(t0) }), png_bytes: None });
+            }
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded; call ref_set first")?.clone();
+            let aspect = img.width.max(1) as f32 / img.height.max(1) as f32;
+            let bounds = state.scene.bbox(None);
+            let center = bounds.center();
+            let radius = (bounds.size().len() * 0.5).max(0.5);
+            let default_dist = radius * 3.2;
+            let existing = state.scene.ref_camera.clone();
+            let init_fov = cmd.get("fov_deg").or_else(|| cmd.get("fov")).and_then(|v| v.as_f64()).map(|v| v as f32)
+                .or_else(|| existing.as_ref().map(|c| c.fov_deg)).unwrap_or(32.0);
+            let fix_fov = b1(cmd.get("fix_fov"), cmd.get("fov_deg").or_else(|| cmd.get("fov")).is_some());
+            let ortho = b1(cmd.get("ortho"), existing.as_ref().map(|c| c.ortho).unwrap_or(false));
+            let mut init_cam = crate::scene::RefCamera {
+                yaw_deg: cmd.get("yaw").and_then(|v| v.as_f64()).map(|v| v as f32)
+                    .or_else(|| existing.as_ref().map(|c| c.yaw_deg)).unwrap_or(0.0),
+                pitch_deg: cmd.get("pitch").and_then(|v| v.as_f64()).map(|v| v as f32)
+                    .or_else(|| existing.as_ref().map(|c| c.pitch_deg)).unwrap_or(8.0),
+                fov_deg: init_fov,
+                dist: cmd.get("dist").and_then(|v| v.as_f64()).map(|v| v as f32)
+                    .or_else(|| existing.as_ref().map(|c| c.dist)).unwrap_or(default_dist),
+                target: cmd.get("target").map(|v| f3(Some(v), center.to_arr()))
+                    .or_else(|| existing.as_ref().map(|c| c.target)).unwrap_or(center.to_arr()),
+                ortho,
+                aspect,
+                ortho_half_h: cmd.get("ortho_half_h").and_then(|v| v.as_f64()).map(|v| v as f32)
+                    .or_else(|| existing.as_ref().map(|c| c.ortho_half_h)).unwrap_or((bounds.size().y * 0.62).max(0.5)),
+            };
+
+            // Optional ground ellipse pitch hint: [cx, cy, rx, ry] -> pitch = asin(ry/rx)
+            let mut ellipse_pitch: Option<f32> = None;
+            if let Some(el) = cmd.get("ground_ellipse").and_then(|v| v.as_array()) {
+                if el.len() >= 4 {
+                    let rx = el[2].as_f64().unwrap_or(1.0).abs() as f32;
+                    let ry = el[3].as_f64().unwrap_or(0.0).abs() as f32;
+                    if rx > 1e-4 {
+                        let p = (ry / rx).clamp(0.0, 0.99).asin().to_degrees();
+                        ellipse_pitch = Some(p);
+                        init_cam.pitch_deg = p;
+                    }
+                }
+            } else if let Some(ratio) = cmd.get("ellipse_ratio").and_then(|v| v.as_f64()) {
+                let p = (ratio.abs() as f32).clamp(0.0, 0.99).asin().to_degrees();
+                ellipse_pitch = Some(p);
+                init_cam.pitch_deg = p;
+            }
+
+            // Collect 2D↔3D point correspondences if provided
+            let norm_uv = |u: f32, v: f32| -> [f32; 2] {
+                let nu = if u > 1.0001 { u / img.width.max(1) as f32 } else { u };
+                let nv = if v > 1.0001 { v / img.height.max(1) as f32 } else { v };
+                [nu, nv]
+            };
+            let mut pairs: Vec<([f32; 2], Vec3)> = Vec::new();
+            if let Some(arr) = cmd.get("pairs").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(a) = item.as_array() {
+                        if a.len() >= 5 {
+                            let uv = norm_uv(a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32);
+                            let pt = Vec3::new(a[2].as_f64().unwrap_or(0.0) as f32, a[3].as_f64().unwrap_or(0.0) as f32, a[4].as_f64().unwrap_or(0.0) as f32);
+                            pairs.push((uv, pt));
+                        }
+                    }
+                }
+            }
+            let mut unresolved_parts: Vec<String> = Vec::new();
+            if let Some(arr) = cmd.get("part_pairs").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(a) = item.as_array() {
+                        if a.len() >= 3 {
+                            if let Some(pname) = a[2].as_str() {
+                                if let Some(part) = state.scene.parts.get(pname) {
+                                    let uv = norm_uv(a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32);
+                                    pairs.push((uv, part.mesh.bbox().center()));
+                                } else {
+                                    unresolved_parts.push(pname.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let apply = b1(cmd.get("apply"), true);
+            let want_sil = b1(cmd.get("fit_silhouette"), false) || b1(cmd.get("auto"), false);
+            let has_manual_pose = cmd.get("yaw").is_some()
+                || cmd.get("pitch").is_some()
+                || cmd.get("dist").is_some()
+                || cmd.get("target").is_some();
+            let manual_only = pairs.is_empty() && !want_sil
+                && (ellipse_pitch.is_some()
+                    || (has_manual_pose && b1(cmd.get("manual"), true)));
+
+            let (solved, method, extra) = if pairs.len() >= 3 {
+                // Seed target & dist from the 3D pair centroid/span unless explicitly provided
+                if cmd.get("target").is_none() {
+                    let mut c3 = Vec3::ZERO;
+                    for &(_, pt) in &pairs { c3 += pt; }
+                    c3 = c3 * (1.0 / pairs.len() as f32);
+                    init_cam.target = c3.to_arr();
+                    let mut max_r = 0.25f32;
+                    for &(_, pt) in &pairs { max_r = max_r.max((pt - c3).len()); }
+                    if cmd.get("dist").is_none() {
+                        init_cam.dist = (max_r * 3.5).max(1.2);
+                    }
+                }
+                if cmd.get("yaw").is_none() { init_cam.yaw_deg = 0.0; }
+                if cmd.get("pitch").is_none() && ellipse_pitch.is_none() { init_cam.pitch_deg = 5.0; }
+                let (cam, err_norm, per_pt) = crate::ref_vision::solve_camera_from_pairs(&pairs, aspect, init_cam, fix_fov, ortho);
+                let err_px = err_norm * img.height as f32;
+                let per_px: Vec<f32> = per_pt.into_iter().map(|e| e * img.height as f32).collect();
+                (cam, "pairs_pnp", json!({ "pair_count": pairs.len(), "reproj_err_norm": err_norm, "reproj_err_px": err_px, "per_point_err_px": per_px }))
+            } else if manual_only || state.scene.parts.is_empty() {
+                (init_cam, if ellipse_pitch.is_some() { "ellipse_hint" } else { "manual" }, json!({ "ellipse_pitch_deg": ellipse_pitch }))
+            } else {
+                let custom_mask = cmd.get("mask").or_else(|| cmd.get("ref_mask")).and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                    .and_then(|mp| resolve_read_path(state, mp).ok().and_then(|p| load_image_rgba(&p).ok()));
+                let shadow_reject = b1(cmd.get("shadow_reject"), true);
+                let ex_groups: Vec<String> = cmd.get("exclude_groups").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+                let ex_parts: Vec<String> = cmd.get("exclude_parts").and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+                let filter_parts: Option<Vec<String>> = if let Some(pa) = cmd.get("parts").and_then(|v| v.as_array()) {
+                    Some(pa.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                } else if !ex_groups.is_empty() || !ex_parts.is_empty() {
+                    Some(state.scene.parts.iter()
+                        .filter(|(n, p)| p.visible && !ex_parts.iter().any(|e| e == *n) && !ex_groups.iter().any(|g| g == &p.group))
+                        .map(|(n, _)| n.clone()).collect())
+                } else {
+                    None
+                };
+                let (cam, iou) = crate::render::solve_camera_by_silhouette(
+                    &state.scene,
+                    &img,
+                    custom_mask.as_ref(),
+                    shadow_reject,
+                    init_cam,
+                    fix_fov,
+                    filter_parts.as_deref(),
+                );
+                (cam, "silhouette_fit", json!({ "silhouette_iou": iou, "ellipse_pitch_deg": ellipse_pitch }))
+            };
+
+            if apply {
+                state.scene.ref_camera = Some(solved.clone());
+            }
+            let mut resp = json!({
+                "ok": true,
+                "cmd": "ref_solve_camera",
+                "method": method,
+                "applied": apply,
+                "yaw": solved.yaw_deg,
+                "pitch": solved.pitch_deg,
+                "fov_deg": solved.fov_deg,
+                "dist": solved.dist,
+                "target": solved.target,
+                "ortho": solved.ortho,
+                "aspect": solved.aspect,
+                "op_ms": ms(t0),
+            });
+            if let Some(m) = extra.as_object() {
+                for (k, v) in m { resp[k] = v.clone(); }
+            }
+            if !unresolved_parts.is_empty() {
+                resp["unresolved_parts"] = json!(unresolved_parts);
+                resp["warnings"] = json!([format!("part_pairs skipped {} unresolved part(s): {:?}", unresolved_parts.len(), unresolved_parts)]);
+            }
+            Ok(ExecResult { json: resp, png_bytes: None })
+        }
+        "ref_unproject" | "unproject" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded; call ref_set first")?;
+            let cal = RefCalibration::from_scene(img, &state.scene);
+            let cam_opt = state.scene.ref_camera.clone();
+            let norm_uv = |u: f32, v: f32| -> (f32, f32) {
+                let nu = if u > 1.0001 { u / img.width.max(1) as f32 } else { u };
+                let nv = if v > 1.0001 { v / img.height.max(1) as f32 } else { v };
+                (nu, nv)
+            };
+
+            let target_part = cmd.get("part").or_else(|| cmd.get("target")).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let bvh_opt = target_part.map(|tp| {
+                let only = if tp == "all" || tp == "scene" || tp == "*" { None } else { Some(tp) };
+                crate::raytrace::SceneBvh::build(&state.scene, only, None)
+            });
+            let depth_opt = cmd.get("depth").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let plane_x = cmd.get("plane_x").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let plane_y = cmd.get("plane_y").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let plane_z = cmd.get("plane_z").or_else(|| cmd.get("z")).and_then(|v| v.as_f64()).map(|v| v as f32);
+
+            let solve_one = |u_in: f32, v_in: f32| -> Result<Value, String> {
+                let (u, v) = norm_uv(u_in, v_in);
+                let (orig, dir) = if let Some(ref cam) = cam_opt {
+                    crate::ref_vision::unproject_ref_camera(cam, u, v)
+                } else {
+                    let (wx, wy) = cal.norm_to_world(img, u, v);
+                    (Vec3::new(wx, wy, 10.0), Vec3::new(0.0, 0.0, -1.0))
+                };
+                if let Some(ref bvh) = bvh_opt {
+                    if let Some((dist, hp, _gn, hn, _col, _mat_idx, _front, _eb)) = bvh.trace(orig, dir, 1000.0) {
+                        return Ok(json!({
+                            "uv": [u, v],
+                            "world": hp.to_arr(),
+                            "normal": hn.to_arr(),
+                            "dist": dist,
+                            "hit": true,
+                            "ray_origin": orig.to_arr(),
+                            "ray_dir": dir.to_arr(),
+                        }));
+                    }
+                    return Ok(json!({
+                        "uv": [u, v],
+                        "world": Value::Null,
+                        "hit": false,
+                        "ray_origin": orig.to_arr(),
+                        "ray_dir": dir.to_arr(),
+                    }));
+                }
+                let pt = if let Some(d) = depth_opt {
+                    if d <= 0.0 { return Err(format!("ref_unproject depth must be > 0 (got {d})")); }
+                    orig + dir * d
+                } else if let Some(px) = plane_x {
+                    if dir.x.abs() < 1e-6 { return Err("ray parallel to plane_x".into()); }
+                    let t = (px - orig.x) / dir.x;
+                    if t <= 1e-5 { return Err(format!("ray intersects plane_x={px} behind camera (t={t:.3})")); }
+                    orig + dir * t
+                } else if let Some(py) = plane_y {
+                    if dir.y.abs() < 1e-6 { return Err("ray parallel to plane_y".into()); }
+                    let t = (py - orig.y) / dir.y;
+                    if t <= 1e-5 { return Err(format!("ray intersects plane_y={py} behind camera (t={t:.3})")); }
+                    orig + dir * t
+                } else {
+                    let pz = plane_z.unwrap_or_else(|| cam_opt.as_ref().map(|c| c.target[2]).unwrap_or(0.0));
+                    if dir.z.abs() < 1e-6 { return Err("ray parallel to plane_z".into()); }
+                    let t = (pz - orig.z) / dir.z;
+                    if t <= 1e-5 { return Err(format!("ray intersects plane_z={pz} behind camera (t={t:.3})")); }
+                    orig + dir * t
+                };
+                Ok(json!({
+                    "uv": [u, v],
+                    "world": pt.to_arr(),
+                    "ray_origin": orig.to_arr(),
+                    "ray_dir": dir.to_arr(),
+                }))
+            };
+
+            if let Some(pts) = cmd.get("points").and_then(|v| v.as_array()) {
+                let mut results = Vec::with_capacity(pts.len());
+                for item in pts {
+                    if let Some(a) = item.as_array() {
+                        if a.len() >= 2 {
+                            results.push(solve_one(a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32)?);
+                        }
+                    }
+                }
+                return Ok(ExecResult {
+                    json: json!({
+                        "ok": true,
+                        "cmd": "ref_unproject",
+                        "camera_source": if cam_opt.is_some() { "ref_camera" } else { "ref_calibration" },
+                        "points": results,
+                        "op_ms": ms(t0),
+                    }),
+                    png_bytes: None,
+                });
+            }
+
+            let u_in = cmd.get("x").or_else(|| cmd.get("u")).and_then(|v| v.as_f64()).ok_or("ref_unproject requires x, y (or points)")? as f32;
+            let v_in = cmd.get("y").or_else(|| cmd.get("v")).and_then(|v| v.as_f64()).ok_or("ref_unproject requires x, y (or points)")? as f32;
+            let mut one = solve_one(u_in, v_in)?;
+            one["ok"] = json!(true);
+            one["cmd"] = json!("ref_unproject");
+            one["camera_source"] = json!(if cam_opt.is_some() { "ref_camera" } else { "ref_calibration" });
+            one["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: one, png_bytes: None })
+        }
+        "ref_measure_feature" | "measure_feature" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?;
+            let cal = RefCalibration::from_scene(img, &state.scene);
+            let crop_arr = cmd.get("crop").and_then(|v| v.as_array()).ok_or("requires crop [x0,y0,x1,y1]")?;
+            if crop_arr.len() < 4 { return Err("crop needs 4 numbers".into()); }
+            let crop = [
+                crop_arr[0].as_f64().unwrap_or(0.0) as f32,
+                crop_arr[1].as_f64().unwrap_or(0.0) as f32,
+                crop_arr[2].as_f64().unwrap_or(1.0) as f32,
+                crop_arr[3].as_f64().unwrap_or(1.0) as f32,
+            ];
+            let col = cmd.get("color").and_then(|v| v.as_str());
+            let tol = f1(cmd.get("tolerance"), 42.0);
+            let slices = u1(cmd.get("slices"), 8) as usize;
+            Ok(ExecResult { json: ref_measure_feature(img, &cal, crop, col, tol, slices), png_bytes: None })
+        }
+        "ref_analyze" | "analyze" | "ref_normals" | "ref_depth" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?;
+            let cal = RefCalibration::from_scene(img, &state.scene);
+            let crop = cmd.get("crop").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() < 4 { None } else {
+                    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32, a[3].as_f64()? as f32])
+                }
+            });
+            let (w, h, dim_warn) = clamp_dims_preserve_aspect(u1(cmd.get("width"), 380) as u32, u1(cmd.get("height"), 420) as u32, 180, 720, 720);
+            let (png, mut meta) = ref_analyze_render(img, &cal, crop, w, h)?;
+            if let Some(out_path) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let resolved = resolve_write_path(state, out_path, false)?;
+                std::fs::write(&resolved, &png).map_err(|e| e.to_string())?;
+                meta["saved_image"] = json!(resolved.display().to_string());
+            }
+            if let Some(wm) = dim_warn { meta["warnings"] = json!([wm]); }
+            meta["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: meta, png_bytes: Some(png) })
+        }
+        "ref_trace_seed" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?.clone();
+            let cal = RefCalibration::from_scene(&img, &state.scene);
+            let name = s1(cmd.get("name"), "trace").to_string();
+            let crop_arr = cmd.get("crop").and_then(|v| v.as_array()).ok_or("ref_trace_seed requires crop [x0,y0,x1,y1]")?;
+            if crop_arr.len() < 4 { return Err("crop needs 4 numbers".into()); }
+            let crop = [
+                crop_arr[0].as_f64().unwrap_or(0.0) as f32,
+                crop_arr[1].as_f64().unwrap_or(0.0) as f32,
+                crop_arr[2].as_f64().unwrap_or(1.0) as f32,
+                crop_arr[3].as_f64().unwrap_or(1.0) as f32,
+            ];
+            let col = cmd.get("color").and_then(|v| v.as_str());
+            let tol = f1(cmd.get("tolerance"), 42.0);
+            let samples = u1(cmd.get("samples"), 12) as usize;
+            let closed = b1(cmd.get("closed"), true);
+            let pts = ref_trace_seed_points(&img, crop, col, tol, samples)?;
+            let tr = crate::scene::RefTrace {
+                name: name.clone(),
+                points: pts,
+                closed,
+                color: s1(cmd.get("line_color"), "#00e5ff").to_string(),
+                verified: false,
+            };
+            state.scene.ref_traces.insert(name.clone(), tr);
+            let active = state.scene.ref_traces.get(&name).unwrap();
+            let (w, h, dim_warn) = clamp_dims_preserve_aspect(u1(cmd.get("width"), 640) as u32, u1(cmd.get("height"), 640) as u32, 240, 1400, 1400);
+            let (png, mut meta) = ref_trace_render(&img, &cal, &[active], Some(&name), Some(crop), w, h, s1(cmd.get("bg"), "photo"))?;
+            if let Some(p) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let resolved = resolve_write_path(state, p, false)?;
+                std::fs::write(&resolved, &png).map_err(|e| e.to_string())?;
+                meta["saved_image"] = json!(resolved.display().to_string());
+            }
+            if let Some(wm) = dim_warn { meta["warnings"] = json!([wm]); }
+            meta["verified"] = json!(false);
+            meta["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: meta, png_bytes: Some(png) })
+        }
+        "ref_trace_set" | "ref_trace" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?.clone();
+            let cal = RefCalibration::from_scene(&img, &state.scene);
+            let name = s1(cmd.get("name"), "trace").to_string();
+            let pts_arr = cmd.get("points").and_then(|v| v.as_array()).ok_or("ref_trace_set requires points: [[x,y], ...]")?;
+            let mut pts = Vec::with_capacity(pts_arr.len());
+            for item in pts_arr {
+                if let Some(a) = item.as_array() {
+                    if a.len() >= 2 {
+                        pts.push([a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32]);
+                    }
+                }
+            }
+            if pts.len() < 2 { return Err("ref_trace_set needs at least 2 points".into()); }
+            let tr = crate::scene::RefTrace {
+                name: name.clone(),
+                points: pts,
+                closed: b1(cmd.get("closed"), false),
+                color: s1(cmd.get("line_color").or_else(|| cmd.get("color")), "#00e5ff").to_string(),
+                verified: b1(cmd.get("verified"), false),
+            };
+            state.scene.ref_traces.insert(name.clone(), tr);
+            let crop = cmd.get("crop").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() < 4 { None } else {
+                    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32, a[3].as_f64()? as f32])
+                }
+            });
+            let active = state.scene.ref_traces.get(&name).unwrap();
+            let (w, h, dim_warn) = clamp_dims_preserve_aspect(u1(cmd.get("width"), 640) as u32, u1(cmd.get("height"), 640) as u32, 240, 1400, 1400);
+            let (png, mut meta) = ref_trace_render(&img, &cal, &[active], Some(&name), crop, w, h, s1(cmd.get("bg"), "photo"))?;
+            if let Some(p) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let resolved = resolve_write_path(state, p, false)?;
+                std::fs::write(&resolved, &png).map_err(|e| e.to_string())?;
+                meta["saved_image"] = json!(resolved.display().to_string());
+            }
+            if let Some(wm) = dim_warn { meta["warnings"] = json!([wm]); }
+            meta["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: meta, png_bytes: Some(png) })
+        }
+        "ref_trace_edit" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?.clone();
+            let cal = RefCalibration::from_scene(&img, &state.scene);
+            let name = s1(cmd.get("name"), "");
+            let mut tr_work = state.scene.ref_traces.get(name).ok_or_else(|| format!("trace '{name}' not found"))?.clone();
+            let tr = &mut tr_work;
+            // 1) Move numbered anchor dots: supports {"0": [x,y], ...}, {"index": 0, "point": [x,y]},
+            //    [{"index": 0, "point": [x,y]}, ...], or [[0, x, y], ...]; rejects unrecognized/out-of-range edits!
+            let parse_pt2 = |v: &Value| -> Option<[f32; 2]> {
+                let a = v.as_array()?;
+                if a.len() < 2 { return None; }
+                let x = a[0].as_f64()? as f32;
+                let y = a[1].as_f64()? as f32;
+                if x.is_finite() && y.is_finite() { Some([x, y]) } else { None }
+            };
+            let parse_idx_pt_obj = |o: &serde_json::Map<String, Value>| -> Option<(usize, [f32; 2])> {
+                let idx = o.get("index").or_else(|| o.get("idx")).or_else(|| o.get("i")).and_then(|v| v.as_u64())? as usize;
+                let pt = o.get("point").or_else(|| o.get("pt")).or_else(|| o.get("pos")).and_then(parse_pt2)?;
+                Some((idx, pt))
+            };
+            if let Some(mv_val) = cmd.get("move") {
+                if !mv_val.is_null() {
+                    let mut moves: Vec<(usize, [f32; 2])> = Vec::new();
+                    if let Some(mv) = mv_val.as_object() {
+                        if let Some(pair) = parse_idx_pt_obj(mv) {
+                            moves.push(pair);
+                        } else if !mv.is_empty() {
+                            for (k, val) in mv {
+                                let idx = k.parse::<usize>().map_err(|_| {
+                                    format!("invalid ref_trace_edit 'move' entry '{k}': expected {{\"0\": [x,y]}} or {{\"index\": 0, \"point\": [x,y]}}")
+                                })?;
+                                let pt = parse_pt2(val).ok_or_else(|| {
+                                    format!("invalid ref_trace_edit 'move' coordinates for index {idx}: expected [x, y]")
+                                })?;
+                                moves.push((idx, pt));
+                            }
+                        }
+                    } else if let Some(arr) = mv_val.as_array() {
+                        for item in arr {
+                            if let Some(o) = item.as_object() {
+                                let pair = parse_idx_pt_obj(o).ok_or_else(|| {
+                                    "invalid ref_trace_edit 'move' item: expected {\"index\": i, \"point\": [x,y]}".to_string()
+                                })?;
+                                moves.push(pair);
+                            } else if let Some(a) = item.as_array() {
+                                if a.len() >= 3 {
+                                    let idx = a[0].as_u64().ok_or("invalid move index")? as usize;
+                                    let x = a[1].as_f64().ok_or("invalid move x")? as f32;
+                                    let y = a[2].as_f64().ok_or("invalid move y")? as f32;
+                                    moves.push((idx, [x, y]));
+                                } else {
+                                    return Err("invalid ref_trace_edit 'move' tuple: expected [idx, x, y]".into());
+                                }
+                            } else {
+                                return Err("invalid ref_trace_edit 'move' array entry".into());
+                            }
+                        }
+                    } else {
+                        return Err("invalid ref_trace_edit 'move' format: expected {\"0\": [x,y]}, {\"index\": i, \"point\": [x,y]}, or array".into());
+                    }
+                    for (idx, pt) in moves {
+                        if idx >= tr.points.len() {
+                            return Err(format!("ref_trace_edit 'move' index {idx} out of range (trace '{name}' has {} points)", tr.points.len()));
+                        }
+                        tr.points[idx] = pt;
+                    }
+                }
+            }
+            // 2) Delete indices (sorted descending so indices stay valid!)
+            if let Some(del_val) = cmd.get("delete") {
+                if !del_val.is_null() {
+                    let del = del_val.as_array().ok_or("ref_trace_edit 'delete' must be an array of indices")?;
+                    let mut idxs: Vec<usize> = Vec::with_capacity(del.len());
+                    for v in del {
+                        let idx = v.as_u64().ok_or("ref_trace_edit 'delete' entries must be non-negative integer indices")? as usize;
+                        if idx >= tr.points.len() {
+                            return Err(format!("ref_trace_edit 'delete' index {idx} out of range (trace '{name}' has {} points)", tr.points.len()));
+                        }
+                        idxs.push(idx);
+                    }
+                    idxs.sort_unstable_by(|a, b| b.cmp(a));
+                    idxs.dedup();
+                    if tr.points.len().saturating_sub(idxs.len()) < 2 {
+                        return Err(format!(
+                            "cannot delete {} point(s) from trace '{}' ({} points): trace must keep at least 2 points (use ref_trace_clear to remove it)",
+                            idxs.len(), name, tr.points.len()
+                        ));
+                    }
+                    for idx in idxs {
+                        if idx < tr.points.len() {
+                            tr.points.remove(idx);
+                        }
+                    }
+                }
+            }
+            // 3) Insert new anchor dots: supports [[idx, x, y], ...], {"index": idx, "point": [x,y]}, or [{"index": idx, "point": [x,y]}, ...]
+            if let Some(ins_val) = cmd.get("insert") {
+                if !ins_val.is_null() {
+                    let mut items: Vec<(usize, [f32; 2])> = Vec::new();
+                    if let Some(o) = ins_val.as_object() {
+                        let pair = parse_idx_pt_obj(o).ok_or_else(|| {
+                            "invalid ref_trace_edit 'insert' object: expected {\"index\": i, \"point\": [x,y]}".to_string()
+                        })?;
+                        items.push(pair);
+                    } else if let Some(ins) = ins_val.as_array() {
+                        for item in ins {
+                            if let Some(o) = item.as_object() {
+                                let pair = parse_idx_pt_obj(o).ok_or_else(|| {
+                                    "invalid ref_trace_edit 'insert' item: expected {\"index\": i, \"point\": [x,y]}".to_string()
+                                })?;
+                                items.push(pair);
+                            } else if let Some(a) = item.as_array() {
+                                if a.len() >= 3 {
+                                    let idx = a[0].as_u64().ok_or("invalid insert index")? as usize;
+                                    let x = a[1].as_f64().ok_or("invalid insert x")? as f32;
+                                    let y = a[2].as_f64().ok_or("invalid insert y")? as f32;
+                                    if !x.is_finite() || !y.is_finite() {
+                                        return Err("invalid non-finite ref_trace_edit 'insert' coordinate".into());
+                                    }
+                                    items.push((idx, [x, y]));
+                                } else {
+                                    return Err("invalid ref_trace_edit 'insert' tuple: expected [idx, x, y]".into());
+                                }
+                            } else {
+                                return Err("invalid ref_trace_edit 'insert' entry: expected [idx, x, y] or {\"index\": i, \"point\": [x,y]}".into());
+                            }
+                        }
+                    } else {
+                        return Err("invalid ref_trace_edit 'insert' format: expected [[idx, x, y], ...] or {\"index\": i, \"point\": [x,y]}".into());
+                    }
+                    items.sort_by_key(|x| x.0);
+                    for (idx, pt) in items.into_iter().rev() {
+                        let pos = idx.min(tr.points.len());
+                        tr.points.insert(pos, pt);
+                    }
+                }
+            }
+            if let Some(cl) = cmd.get("closed").and_then(|v| v.as_bool()) { tr.closed = cl; }
+            if let Some(vf) = cmd.get("verified").and_then(|v| v.as_bool()) { tr.verified = vf; }
+            state.scene.ref_traces.insert(name.to_string(), tr_work);
+            let crop = cmd.get("crop").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() < 4 { None } else {
+                    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32, a[3].as_f64()? as f32])
+                }
+            });
+            let active = state.scene.ref_traces.get(name).unwrap();
+            let (w, h, dim_warn) = clamp_dims_preserve_aspect(u1(cmd.get("width"), 640) as u32, u1(cmd.get("height"), 640) as u32, 240, 1400, 1400);
+            let (png, mut meta) = ref_trace_render(&img, &cal, &[active], Some(name), crop, w, h, s1(cmd.get("bg"), "photo"))?;
+            if let Some(p) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let resolved = resolve_write_path(state, p, false)?;
+                std::fs::write(&resolved, &png).map_err(|e| e.to_string())?;
+                meta["saved_image"] = json!(resolved.display().to_string());
+            }
+            if let Some(wm) = dim_warn { meta["warnings"] = json!([wm]); }
+            meta["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: meta, png_bytes: Some(png) })
+        }
+        "ref_trace_clear" => {
+            let name = s1(cmd.get("name"), "");
+            if name.is_empty() || name == "all" || name == "*" {
+                let n = state.scene.ref_traces.len();
+                state.scene.ref_traces.clear();
+                Ok(ExecResult { json: json!({ "ok": true, "cmd": "ref_trace_clear", "removed": n, "op_ms": ms(t0) }), png_bytes: None })
+            } else {
+                let existed = state.scene.ref_traces.remove(name).is_some();
+                Ok(ExecResult { json: json!({ "ok": true, "cmd": "ref_trace_clear", "name": name, "removed": if existed { 1 } else { 0 }, "op_ms": ms(t0) }), png_bytes: None })
+            }
+        }
+        "ref_trace_view" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?.clone();
+            let cal = RefCalibration::from_scene(&img, &state.scene);
+            let filter: Option<Vec<String>> = cmd.get("names").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+            let list: Vec<&crate::scene::RefTrace> = state.scene.ref_traces.values().filter(|t| {
+                filter.as_ref().map(|f| f.iter().any(|n| n == &t.name)).unwrap_or(true)
+            }).collect();
+            let active = cmd.get("active").and_then(|v| v.as_str());
+            let crop = cmd.get("crop").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() < 4 { None } else {
+                    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32, a[3].as_f64()? as f32])
+                }
+            });
+            let (w, h, dim_warn) = clamp_dims_preserve_aspect(u1(cmd.get("width"), 680) as u32, u1(cmd.get("height"), 680) as u32, 240, 1400, 1400);
+            let (png, mut meta) = ref_trace_render(&img, &cal, &list, active, crop, w, h, s1(cmd.get("bg"), "photo"))?;
+            if let Some(p) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let resolved = resolve_write_path(state, p, false)?;
+                std::fs::write(&resolved, &png).map_err(|e| e.to_string())?;
+                meta["saved_image"] = json!(resolved.display().to_string());
+            }
+            if let Some(wm) = dim_warn { meta["warnings"] = json!([wm]); }
+            meta["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: meta, png_bytes: Some(png) })
+        }
+        "ref_trace_to_3d" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?.clone();
+            let cal = RefCalibration::from_scene(&img, &state.scene);
+            let name = s1(cmd.get("name"), "");
+            let tr = state.scene.ref_traces.get(name).ok_or_else(|| format!("trace '{name}' not found"))?.clone();
+            let kind = s1(cmd.get("kind"), "loft_sym");
+            let z_ratio = f1(cmd.get("z_ratio"), 0.88);
+            let z_pos = f1(cmd.get("z"), 0.0);
+            let rings_n = u1(cmd.get("rings"), 8) as usize;
+            let center_on_trace = b1(cmd.get("center_on_trace"), true);
+            let mut info = ref_trace_to_3d_data(&tr, &img, &cal, kind, z_ratio, z_pos, rings_n, center_on_trace)?;
+            if !tr.verified {
+                info["warning"] = json!(format!("trace '{name}' is unverified (verified=false)"));
+            }
+            if b1(cmd.get("build"), false) {
+                let part_name = s1(cmd.get("part"), name).to_string();
+                if state.scene.parts.get(&part_name).map(|p| p.locked).unwrap_or(false) {
+                    return Err(format!("part '{part_name}' is locked"));
+                }
+                let color = color_arg(cmd.get("color"), [0.85, 0.71, 0.60]);
+                let flat = b1(cmd.get("flat"), true);
+                let mut mesh = match kind {
+                    "extrude" | "polygon" => {
+                        let poly_pts: Vec<[f32; 2]> = info["polygon"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| {
+                            let a = v.as_array()?;
+                            Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32])
+                        }).collect();
+                        let depth = f1(cmd.get("depth"), 0.04);
+                        let bevel = f1(cmd.get("bevel"), 0.008);
+                        let mut m = make_extrude(&poly_pts, depth, bevel, color);
+                        let cw = info["center_world"].as_array().unwrap();
+                        m.transform(Vec3::new(cw[0].as_f64().unwrap() as f32, cw[1].as_f64().unwrap() as f32, z_pos), Vec3::ZERO, Vec3::ONE);
+                        m
+                    }
+                    "strand" | "curve" => {
+                        let rad = f1(cmd.get("radius"), 0.018);
+                        let spts: Vec<StrandPoint> = info["points"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| {
+                            let a = v.as_array()?;
+                            Some(StrandPoint {
+                                pos: [a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32],
+                                rx: rad, ry: rad * 0.65, twist_deg: 0.0,
+                            })
+                        }).collect();
+                        let samples = spts.len().max(8);
+                        make_strand_ext(&spts, samples, u1(cmd.get("sides"), 8) as usize, s1(cmd.get("profile"), "circle"), true, true, tr.closed, color, None)
+                    }
+                    _ => {
+                        let rings: Vec<[f32; 8]> = info["suggested_loft_rings"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| {
+                            let a = v.as_array()?;
+                            Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32, a[3].as_f64()? as f32, a[4].as_f64()? as f32, f1(cmd.get("flat_front"), 0.0), 0.0, 0.0])
+                        }).collect();
+                        make_param_loft(&rings, u1(cmd.get("sides"), 16) as usize, true, true, color)
+                    }
+                };
+                mesh.flat_shading = flat;
+                state.push_undo(&format!("ref_trace_to_3d:{part_name}"));
+                let verts = mesh.positions.len();
+                let tris = mesh.indices.len();
+                state.scene.parts.insert(part_name.clone(), Part::new(part_name.clone(), mesh, "trace"));
+                info["built_part"] = json!(part_name);
+                info["verts"] = json!(verts);
+                info["tris"] = json!(tris);
+            }
+            info["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: info, png_bytes: None })
+        }
+        "fit_to_ref" | "fit_part_to_ref" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded")?.clone();
+            let part_name = cmd.get("part").or_else(|| cmd.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+            let crop_arr = cmd.get("ref_crop").or_else(|| cmd.get("crop")).and_then(|v| v.as_array()).ok_or("fit_to_ref requires ref_crop [x0,y0,x1,y1]")?;
+            if crop_arr.len() < 4 { return Err("ref_crop needs 4 numbers".into()); }
+            let crop = [
+                crop_arr[0].as_f64().unwrap_or(0.0) as f32,
+                crop_arr[1].as_f64().unwrap_or(0.0) as f32,
+                crop_arr[2].as_f64().unwrap_or(1.0) as f32,
+                crop_arr[3].as_f64().unwrap_or(1.0) as f32,
+            ];
+            let col = cmd.get("color").and_then(|v| v.as_str());
+            let tol = f1(cmd.get("tolerance"), 42.0);
+            let strength = f1(cmd.get("strength"), 1.0);
+            let sym_x = b1(cmd.get("sym_x"), true);
+            let scale_z = b1(cmd.get("scale_z"), true);
+            let mut work_mesh = {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+                chk.mesh.clone()
+            };
+            let mut info = fit_part_to_ref(&mut work_mesh, &img, crop, col, tol, strength, sym_x, scale_z)?;
+            state.push_undo(&format!("fit_to_ref:{part_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            p.mesh = work_mesh;
+            p.lattice = None;
+            info["part"] = json!(part_name);
+            info["op_ms"] = json!(ms(t0));
+            attach_optional_render(state, cmd, info, false, true)
+        }
+
+        "ref_contour" | "contour" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded; call ref_set first")?;
+            let crop_arr = cmd.get("crop").and_then(|v| v.as_array()).ok_or("ref_contour requires crop [x0,y0,x1,y1]")?;
+            if crop_arr.len() < 4 { return Err("crop needs 4 numbers".into()); }
+            let crop = [
+                crop_arr[0].as_f64().unwrap_or(0.0) as f32,
+                crop_arr[1].as_f64().unwrap_or(0.0) as f32,
+                crop_arr[2].as_f64().unwrap_or(1.0) as f32,
+                crop_arr[3].as_f64().unwrap_or(1.0) as f32,
+            ];
+            let target_rgb = cmd.get("color").and_then(|v| v.as_str()).map(|s| {
+                let c = parse_color(s);
+                [(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8]
+            });
+            let tol = f1(cmd.get("tolerance"), 42.0);
+            let samples = u1(cmd.get("samples"), 24) as usize;
+            let map_box = cmd.get("map_box").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() < 4 { None } else {
+                    Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32, a[3].as_f64()? as f32])
+                }
+            });
+            Ok(ExecResult { json: ref_contour(img, crop, target_rgb, tol, samples, map_box), png_bytes: None })
+        }
+        "ref_pick" | "pick_color" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded; call ref_set first")?;
+            let x = cmd.get("x").and_then(|v| v.as_f64()).ok_or("ref_pick requires numeric x")? as f32;
+            let y = cmd.get("y").and_then(|v| v.as_f64()).ok_or("ref_pick requires numeric y")? as f32;
+            if x < 0.0 || y < 0.0 || x >= img.width as f32 || y >= img.height as f32 {
+                return Err(format!(
+                    "ref_pick coordinates ({x}, {y}) out of image bounds ({}x{}; valid x: 0..{}, y: 0..{} or normalized 0..1)",
+                    img.width, img.height, img.width.saturating_sub(1), img.height.saturating_sub(1)
+                ));
+            }
+            let x1 = cmd.get("x1").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let y1 = cmd.get("y1").and_then(|v| v.as_f64()).map(|v| v as f32);
+            if let (Some(bx1), Some(by1)) = (x1, y1) {
+                if bx1 < 0.0 || by1 < 0.0 || bx1 >= img.width as f32 || by1 >= img.height as f32 {
+                    return Err(format!("ref_pick box corner ({bx1}, {by1}) out of image bounds ({}x{})", img.width, img.height));
+                }
+            }
+            let radius = u1(cmd.get("radius"), 3) as u32;
+            Ok(ExecResult { json: ref_pick(img, x, y, x1, y1, radius), png_bytes: None })
+        }
+        "ref_palette" | "palette" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded; call ref_set first")?;
+            let count = u1(cmd.get("count"), 12) as usize;
+            Ok(ExecResult { json: ref_palette(img, count), png_bytes: None })
+        }
+        "ref_measure" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded; call ref_set first")?;
+            let crop = if let Some(a) = cmd.get("crop").and_then(|v| v.as_array()) {
+                if a.len() < 4 { return Err("crop requires 4 numbers [x0, y0, x1, y1]".into()); }
+                let raw_c = [
+                    a[0].as_f64().ok_or("crop entries must be numbers")? as f32,
+                    a[1].as_f64().ok_or("crop entries must be numbers")? as f32,
+                    a[2].as_f64().ok_or("crop entries must be numbers")? as f32,
+                    a[3].as_f64().ok_or("crop entries must be numbers")? as f32,
+                ];
+                Some(validate_crop_rect(raw_c, img.width, img.height)?)
+            } else {
+                None
+            };
+            Ok(ExecResult { json: ref_measure(img, crop), png_bytes: None })
+        }
+        "ref_grid" | "ref_crop" => {
+            let img = state.ref_image.as_ref().ok_or("no reference image loaded; call ref_set first")?;
+            let crop = if let Some(a) = cmd.get("crop").and_then(|v| v.as_array()) {
+                if a.len() < 4 { return Err("crop requires 4 numbers [x0, y0, x1, y1]".into()); }
+                let raw_c = [
+                    a[0].as_f64().ok_or("crop entries must be numbers")? as f32,
+                    a[1].as_f64().ok_or("crop entries must be numbers")? as f32,
+                    a[2].as_f64().ok_or("crop entries must be numbers")? as f32,
+                    a[3].as_f64().ok_or("crop entries must be numbers")? as f32,
+                ];
+                Some(validate_crop_rect(raw_c, img.width, img.height)?)
+            } else {
+                None
+            };
+            let divs = u1(cmd.get("divisions"), if action == "ref_crop" { 8 } else { 10 }) as u32;
+            let (w, h, dim_warn) = clamp_dims_preserve_aspect(u1(cmd.get("width"), 640) as u32, u1(cmd.get("height"), 760) as u32, 200, 1600, 1600);
+            let show_pal = b1(cmd.get("palette"), action == "ref_grid");
+            let (png, mut meta) = ref_grid_render(img, crop, divs, w, h, show_pal)?;
+            if let Some(out_path) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let resolved = resolve_write_path(state, out_path, false)?;
+                std::fs::write(&resolved, &png).map_err(|e| e.to_string())?;
+                meta["saved_image"] = json!(resolved.display().to_string());
+            }
+            if let Some(wm) = dim_warn { meta["warnings"] = json!([wm]); }
+            if b1(cmd.get("include_base64"), false) {
+                meta["image_base64"] = json!(base64_encode(&png));
+            }
+            meta["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: meta, png_bytes: Some(png) })
+        }
+
+        // ==================== SANDBOXED EMBEDDED PYTHON-STYLE SCRIPT RUNTIME ====================
+        "script" | "eval" | "py" => {
+            let raw_code = s1(cmd.get("code"), "");
+            if raw_code.is_empty() { return Err("script requires 'code' string".into()); }
+            let use_prelude = !b1(cmd.get("no_prelude"), false) && !state.scene.script_prelude.is_empty();
+            let (full_code, prelude_lines) = if use_prelude {
+                // Exact number of newline characters preceding `raw_code` in `format!("{prelude}\n{raw_code}")`
+                let pl = state.scene.script_prelude.bytes().filter(|&b| b == b'\n').count() + 1;
+                (format!("{}\n{}", state.scene.script_prelude, raw_code), pl)
+            } else {
+                (raw_code.to_string(), 0)
+            };
+            let sb = py_sandbox::run_script(state, &full_code, prelude_lines)?;
+            let mut resp = json!({
+                "ok": true,
+                "cmd": "script",
+                "stdout": sb.stdout,
+                "steps": sb.steps,
+                "engine_calls": sb.calls,
+                "summary": state.scene.summary_json(),
+                "op_ms": ms(t0),
+            });
+            if let Some(png) = sb.last_png {
+                if let Some(out_path) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let resolved = resolve_write_path(state, out_path, false)?;
+                    std::fs::write(&resolved, &png).map_err(|e| e.to_string())?;
+                    resp["saved_image"] = json!(resolved.display().to_string());
+                }
+                return Ok(ExecResult { json: resp, png_bytes: Some(png) });
+            }
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+
+        // ==================== RENDER / INSPECT / DIFF / REF COMPARE / PART COMPARE ====================
+        "render" | "inspect" | "diff" | "ref_compare" | "part_compare" => {
+            if (action == "ref_compare" || action == "part_compare") && state.ref_image.is_none() {
+                return Err("no reference image loaded; call ref_set first".into());
+            }
+            let mut local_cmd = cmd.clone();
+            if action == "diff" {
+                local_cmd["mode"] = json!("diff");
+            }
+            if action == "ref_compare" {
+                local_cmd["ref_compare"] = json!(true);
+                local_cmd["sheet"] = json!(false);
+            }
+            if action == "part_compare" {
+                local_cmd["part_compare"] = json!(true);
+                local_cmd["sheet"] = json!(false);
+            }
+            let ex_groups: Vec<String> = local_cmd.get("exclude_groups").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+            let ex_parts: Vec<String> = local_cmd.get("exclude_parts").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+            if (!ex_groups.is_empty() || !ex_parts.is_empty()) && local_cmd.get("parts").is_none() {
+                let keep: Vec<String> = state.scene.parts.iter()
+                    .filter(|(n, p)| p.visible && !ex_parts.iter().any(|e| e == *n) && !ex_groups.iter().any(|g| g == &p.group))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                local_cmd["parts"] = json!(keep);
+            }
+            let verbose = b1(local_cmd.get("verbose"), false);
+            let mut resp = json!({
+                "ok": true,
+                "cmd": action,
+                "part_count": state.scene.parts.len(),
+                "total_tris": state.scene.total_tris(),
+                "op_ms": ms(t0),
+            });
+            if verbose {
+                resp["stats"] = state.scene.stats_json();
+            }
+            let default_sheet = b1(local_cmd.get("sheet"), action != "ref_compare" && action != "part_compare");
+            attach_optional_render(state, &local_cmd, resp, true, default_sheet)
+        }
+
+        // ==================== v7.0 PBR MATERIALS, AAA MODELING, MORPHS, RIGGING & ANIMATION ====================
+        "set_material" | "material" | "mat" => {
+            let part_s = s1(cmd.get("part"), "");
+            let grp = s1(cmd.get("group"), "");
+            let parts_arr: Option<Vec<String>> = cmd.get("parts").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+            let wildcard = part_s == "all" || part_s == "*" || !grp.is_empty();
+            let mut targets: Vec<String> = Vec::new();
+            if let Some(list) = parts_arr {
+                for n in list {
+                    let chk = state.scene.parts.get(&n).ok_or_else(|| format!("part '{n}' not found"))?;
+                    if chk.locked { return Err(format!("part '{n}' is locked")); }
+                    targets.push(n);
+                }
+            } else if part_s == "all" || part_s == "*" {
+                targets = state.scene.parts.iter().filter(|(_, p)| !p.locked).map(|(n, _)| n.clone()).collect();
+            } else if !part_s.is_empty() {
+                let chk = state.scene.parts.get(part_s).ok_or_else(|| format!("part '{part_s}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_s}' is locked")); }
+                targets.push(part_s.to_string());
+            } else if !grp.is_empty() {
+                targets = state.scene.parts.iter().filter(|(_, p)| p.group == grp && !p.locked).map(|(n, _)| n.clone()).collect();
+            }
+            if targets.is_empty() {
+                if wildcard {
+                    return Ok(ExecResult { json: json!({ "ok": true, "cmd": "set_material", "affected": 0, "op_ms": ms(t0) }), png_bytes: None });
+                }
+                return Err("set_material requires part, parts[], group, or 'all'".into());
+            }
+            let preset_opt = cmd.get("preset").or_else(|| cmd.get("type")).and_then(|v| v.as_str());
+            if let Some(pr) = preset_opt {
+                if !crate::scene::Material::is_valid_preset(pr) {
+                    return Err(format!(
+                        "unknown material preset '{pr}'; valid presets include: matte, metal, iron, steel, silver, chrome, gold, brass, bronze, copper, brushed_metal, car_paint, carbon_fiber, fabric, fur, leather, skin, realistic_skin, hair, plastic, porcelain, rubber, wood, stone, rock, concrete, asphalt, brick, foliage, glass, water, gem, eye, emissive"
+                    ));
+                }
+            }
+            let explicit_col = if cmd.get("color").is_some() {
+                Some(color_arg_strict(cmd.get("color"), [0.8, 0.8, 0.8], "color")?)
+            } else {
+                None
+            };
+            if let Some(bt) = cmd.get("bump_type").and_then(|x| x.as_str()) {
+                if !is_valid_bump_type(bt) {
+                    return Err(format!("unknown bump_type '{bt}'; valid: none, rock, stone, bark, wood, wood_grain, concrete, asphalt, brick, scales, leather, leather_grain, fabric, fabric_weave, skin_pores, water_ripples, carbon_fiber, brushed_metal"));
+                }
+            }
+            let use_preset_col = b1(cmd.get("use_preset_color"), false);
+            state.push_undo(&format!("set_material:{}", targets.len()));
+            let mut applied_sample = crate::scene::Material::default();
+            for tn in &targets {
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                if let Some(c) = explicit_col {
+                    p.mesh.set_color(c);
+                } else if use_preset_col {
+                    if let Some(pr) = preset_opt {
+                        if let Some(pc) = crate::scene::Material::preset_default_color(pr) {
+                            p.mesh.set_color(pc);
+                        }
+                    }
+                }
+                let mut m = if let Some(pr) = preset_opt {
+                    let mut pm = crate::scene::Material::from_preset(pr);
+                    // B5: When preset is emissive/glow/neon and no explicit `emissive` color was passed, inherit part's vertex color!
+                    if matches!(pr.trim().to_ascii_lowercase().as_str(), "emissive" | "glow" | "neon") && cmd.get("emissive").is_none() && !p.mesh.colors.is_empty() {
+                        let mut avg = [0.0f32; 3];
+                        for c in &p.mesh.colors { avg[0] += c[0]; avg[1] += c[1]; avg[2] += c[2]; }
+                        let inv = 1.0 / p.mesh.colors.len() as f32;
+                        avg[0] *= inv; avg[1] *= inv; avg[2] *= inv;
+                        if avg[0].max(avg[1]).max(avg[2]) > 0.04 {
+                            pm.emissive = avg;
+                        }
+                    }
+                    pm
+                } else {
+                    p.material.clone()
+                };
+                if let Some(v) = cmd.get("metallic").and_then(|x| x.as_f64()) { m.metallic = (v as f32).clamp(0.0, 1.0); }
+                if let Some(v) = cmd.get("roughness").and_then(|x| x.as_f64()) { m.roughness = (v as f32).clamp(0.02, 1.0); }
+                if let Some(v) = cmd.get("opacity").and_then(|x| x.as_f64()) { m.opacity = (v as f32).clamp(0.02, 1.0); }
+                if let Some(v) = cmd.get("ior").and_then(|x| x.as_f64()) { m.ior = (v as f32).clamp(1.0, 2.6); }
+                if let Some(v) = cmd.get("clearcoat").and_then(|x| x.as_f64()) { m.clearcoat = (v as f32).clamp(0.0, 1.0); }
+                if let Some(v) = cmd.get("clearcoat_roughness").and_then(|x| x.as_f64()) { m.clearcoat_roughness = (v as f32).clamp(0.02, 0.9); }
+                if let Some(v) = cmd.get("subsurface").and_then(|x| x.as_f64()) { m.subsurface = (v as f32).clamp(0.0, 1.0); }
+                if let Some(v) = cmd.get("sheen").and_then(|x| x.as_f64()) { m.sheen = (v as f32).clamp(0.0, 1.0); }
+                if let Some(v) = cmd.get("emissive_strength").and_then(|x| x.as_f64()) { m.emissive_strength = (v as f32).max(0.0); }
+                if let Some(ev) = cmd.get("emissive") {
+                    if let Some(arr) = ev.as_array() {
+                        if arr.len() >= 3 {
+                            let r = arr[0].as_f64().unwrap_or(1.0) as f32;
+                            let g = arr[1].as_f64().unwrap_or(1.0) as f32;
+                            let b = arr[2].as_f64().unwrap_or(1.0) as f32;
+                            let mx = r.max(g).max(b);
+                            if mx > 16.0 {
+                                // 0..255 sRGB triplet
+                                m.emissive = [(r / 255.0).clamp(0.0, 1.0), (g / 255.0).clamp(0.0, 1.0), (b / 255.0).clamp(0.0, 1.0)];
+                            } else if mx > 1.0 {
+                                // HDR linear intensity array e.g. [4.0, 2.0, 0.0] -> split into unit color + emissive_strength!
+                                m.emissive = [(r / mx).clamp(0.0, 1.0), (g / mx).clamp(0.0, 1.0), (b / mx).clamp(0.0, 1.0)];
+                                if cmd.get("emissive_strength").is_none() {
+                                    m.emissive_strength = mx;
+                                }
+                            } else {
+                                m.emissive = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+                            }
+                        }
+                    } else {
+                        m.emissive = color_arg(Some(ev), [1.0, 1.0, 1.0]);
+                    }
+                    if cmd.get("emissive_strength").is_none() && m.emissive_strength <= 0.0 {
+                        m.emissive_strength = 1.5;
+                    }
+                }
+                if let Some(bt) = cmd.get("bump_type").and_then(|x| x.as_str()) {
+                    if !is_valid_bump_type(bt) {
+                        return Err(format!("unknown bump_type '{bt}'; valid: none, rock, stone, bark, wood, wood_grain, concrete, asphalt, brick, scales, leather, leather_grain, fabric, fabric_weave, skin_pores, water_ripples, carbon_fiber, brushed_metal"));
+                    }
+                    m.bump_type = if bt.eq_ignore_ascii_case("none") { String::new() } else { bt.to_ascii_lowercase() };
+                    if !m.bump_type.is_empty() && cmd.get("bump_strength").is_none() && m.bump_strength <= 1e-4 {
+                        m.bump_strength = 0.28;
+                    }
+                }
+                if let Some(v) = cmd.get("bump_scale").and_then(|x| x.as_f64()) { m.bump_scale = (v as f32).max(0.1); }
+                if let Some(v) = cmd.get("bump_strength").and_then(|x| x.as_f64()) { m.bump_strength = (v as f32).clamp(0.0, 1.5); }
+                if let Some(v) = cmd.get("roughness_var").and_then(|x| x.as_f64()) { m.roughness_var = (v as f32).clamp(0.0, 0.5); }
+                if let Some(ds) = cmd.get("double_sided").and_then(|x| x.as_bool()) { m.double_sided = ds; }
+                applied_sample = m.clone();
+                p.material = m;
+            }
+            let mut warnings: Vec<String> = Vec::new();
+            let mut check_clamp = |k: &str, lo: f64, hi: f64| {
+                if let Some(v) = cmd.get(k).and_then(|x| x.as_f64()) {
+                    if v < lo || v > hi {
+                        warnings.push(format!("{k} clamped from {v} to {} (limit {lo}..{hi})", v.clamp(lo, hi)));
+                    }
+                }
+            };
+            check_clamp("metallic", 0.0, 1.0);
+            check_clamp("roughness", 0.02, 1.0);
+            check_clamp("opacity", 0.02, 1.0);
+            check_clamp("ior", 1.0, 2.6);
+            check_clamp("clearcoat", 0.0, 1.0);
+            check_clamp("clearcoat_roughness", 0.02, 0.9);
+            check_clamp("subsurface", 0.0, 1.0);
+            check_clamp("sheen", 0.0, 1.0);
+            check_clamp("bump_strength", 0.0, 1.5);
+            check_clamp("roughness_var", 0.0, 0.5);
+            let resp = json!({
+                "ok": true, "cmd": "set_material", "affected": targets.len(),
+                "material": applied_sample, "warnings": warnings, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        "boolean" | "csg" => {
+            let a_name = s1(cmd.get("part").or_else(|| cmd.get("a")), "");
+            let b_name = s1(cmd.get("other").or_else(|| cmd.get("b")).or_else(|| cmd.get("target")), "");
+            if a_name.is_empty() || b_name.is_empty() {
+                return Err("boolean requires both 'part' and 'other'".into());
+            }
+            if a_name == b_name {
+                return Err(format!("boolean requires two distinct parts (part and other cannot both be '{a_name}')"));
+            }
+            let op = s1(cmd.get("op"), "subtract");
+            if !is_valid_boolean_op(op) {
+                return Err(format!("unknown boolean op '{op}'; valid: union, subtract, intersect"));
+            }
+            let to_name = s1(cmd.get("to").or_else(|| cmd.get("out_part")), a_name).to_string();
+            let req_res = pos_usize_arg(cmd.get("res"), 48, "res")?;
+            let res = req_res.clamp(24, 192);
+            let mut warnings: Vec<String> = Vec::new();
+            if req_res < 24 || req_res > 192 {
+                warnings.push(format!("boolean res clamped from {req_res} to {res} (limit 24..192)"));
+            }
+            let smooth_k = f1(cmd.get("smooth_k").or_else(|| cmd.get("blend")), 0.0);
+            if smooth_k < 0.0 {
+                return Err(format!("invalid boolean smooth_k {smooth_k}: must be >= 0"));
+            }
+            let keep_dense = b1(cmd.get("keep_dense"), false);
+            let explicit_dec = cmd.get("decimate_tris").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let decimate_tris = match explicit_dec {
+                Some(0) => None, // explicit 0 disables auto decimation
+                Some(n) => Some(n),
+                None if keep_dense => None,
+                None => Some(usize::MAX), // sentinel: auto planar-safe simplify when raw voxel mesh > 4000 tris
+            };
+            let keep_other = b1(cmd.get("keep_other").or_else(|| cmd.get("keep")), false);
+
+            let pa = state.scene.parts.get(a_name).ok_or_else(|| format!("part '{a_name}' not found"))?.clone();
+            let pb = state.scene.parts.get(b_name).ok_or_else(|| format!("other part '{b_name}' not found"))?.clone();
+            if pa.locked && to_name == a_name { return Err(format!("part '{a_name}' is locked")); }
+            if pb.locked && !keep_other && b_name != to_name { return Err(format!("other part '{b_name}' is locked")); }
+            if let Some(dst) = state.scene.parts.get(&to_name) {
+                if dst.locked { return Err(format!("destination part '{to_name}' is locked")); }
+            }
+
+            let flat_out = b1(cmd.get("flat"), pa.mesh.flat_shading);
+            // Always preserve source part's skin weights (even when outputting to a new part name!)
+            let skin_snap = snapshot_part_skin(state, a_name);
+            let rigid_bone_a = state.scene.rig.as_ref().and_then(|r| r.part_bindings.get(a_name).cloned());
+            let mut out_mesh = crate::modeling::boolean_meshes(&pa.mesh, &pb.mesh, op, res, smooth_k, decimate_tris, flat_out)?;
+            if cmd.get("color").is_some() { out_mesh.set_color(color_arg_strict(cmd.get("color"), [0.8, 0.8, 0.8], "color")?); }
+            restore_part_skin(&mut out_mesh, skin_snap);
+
+            state.push_undo(&format!("boolean:{op}:{to_name}"));
+            let mut new_part = Part::new(&to_name, out_mesh, "boolean");
+            new_part.material = pa.material.clone();
+            new_part.group = s1(cmd.get("group"), &pa.group).to_string();
+            let (nv, nt) = (new_part.mesh.positions.len(), new_part.mesh.indices.len());
+            state.scene.parts.insert(to_name.clone(), new_part);
+            if to_name != a_name {
+                if let (Some(bn), Some(rig)) = (rigid_bone_a, &mut state.scene.rig) {
+                    rig.part_bindings.insert(to_name.clone(), bn);
+                }
+            }
+            if !keep_other && b_name != to_name {
+                state.scene.parts.remove(b_name);
+                if let Some(ref mut rig) = state.scene.rig {
+                    rig.part_bindings.remove(b_name);
+                    rig.floating_parts.retain(|n| n != b_name);
+                }
+            }
+            let resp = json!({ "ok": true, "cmd": "boolean", "op": op, "part": to_name, "verts": nv, "tris": nt, "warnings": warnings, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "bevel" => {
+            let name = s1(cmd.get("part"), "");
+            let width = f1(cmd.get("width").or_else(|| cmd.get("amount")), 0.015);
+            if !width.is_finite() || width <= 0.0 {
+                return Err(format!("invalid bevel width {width}: must be > 0"));
+            }
+            let req_segs = pos_usize_arg(cmd.get("segments").or_else(|| cmd.get("segs")), 2, "segments")?;
+            let segments = req_segs.min(4);
+            let mut warnings: Vec<String> = Vec::new();
+            if req_segs > 4 {
+                warnings.push(format!("bevel segments clamped from {req_segs} to {segments} (limit 1..4)"));
+            }
+            let angle_deg = f1(cmd.get("angle_deg").or_else(|| cmd.get("angle")), 32.0);
+            let clamp_overlap = b1(cmd.get("clamp_overlap"), true);
+            {
+                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+                const MAX_OP_TRIS: usize = 600_000;
+                let est = chk.mesh.indices.len().saturating_mul(1 + segments * 2);
+                if est > MAX_OP_TRIS {
+                    return Err(format!(
+                        "bevel(segments={segments}) on '{name}' ({} tris) could exceed ~{est} triangles (safety limit {MAX_OP_TRIS}); decimate first or reduce segments",
+                        chk.mesh.indices.len()
+                    ));
+                }
+            }
+            let skin_snap = snapshot_part_skin(state, name);
+            let mut src = state.scene.parts.get(name).unwrap().mesh.clone();
+            let had_uvs = !src.uvs.is_empty();
+            let had_morphs = !src.morph_targets.is_empty();
+            let mut info = crate::modeling::bevel_mesh(&mut src, width, segments, angle_deg, clamp_overlap)?;
+            restore_part_skin(&mut src, skin_snap);
+            if (had_uvs && src.uvs.is_empty()) || (had_morphs && src.morph_targets.is_empty()) {
+                warnings.push("bevel changed mesh topology and cleared UVs/morph targets; re-run uv_unwrap / morph_save if needed".into());
+            }
+            state.push_undo(&format!("bevel:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            p.mesh = src;
+            p.lattice = None;
+            p.handles.clear();
+            info["part"] = json!(name);
+            info["warnings"] = json!(warnings);
+            info["op_ms"] = json!(ms(t0));
+            attach_optional_render(state, cmd, info, false, true)
+        }
+        "shell" | "solidify" => {
+            let name = s1(cmd.get("part"), "");
+            let thickness = f1(cmd.get("thickness"), 0.02);
+            if !thickness.is_finite() || thickness.abs() < 1e-6 {
+                return Err(format!("invalid shell thickness {thickness}: must be non-zero"));
+            }
+            let offset = f1(cmd.get("offset"), 0.0);
+            {
+                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            let skin_snap = snapshot_part_skin(state, name);
+            let src = state.scene.parts.get(name).unwrap().mesh.clone();
+            let had_uvs = !src.uvs.is_empty();
+            let had_morphs = !src.morph_targets.is_empty();
+            let open_edges = crate::modeling::count_open_edges(&src);
+            let mut out_mesh = crate::modeling::shell_mesh(&src, thickness, offset)?;
+            restore_part_skin(&mut out_mesh, skin_snap);
+            state.push_undo(&format!("shell:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            p.mesh = out_mesh;
+            p.lattice = None;
+            p.handles.clear();
+            let mut warnings: Vec<String> = Vec::new();
+            if open_edges == 0 {
+                warnings.push(format!("part '{name}' is already a closed solid (0 open edges); shell created an internal hollow cavity"));
+            }
+            if (had_uvs && p.mesh.uvs.is_empty()) || (had_morphs && p.mesh.morph_targets.is_empty()) {
+                warnings.push("shell changed mesh topology and cleared UVs/morph targets; re-run uv_unwrap / morph_save if needed".into());
+            }
+            let resp = json!({
+                "ok": true, "cmd": "shell", "part": name,
+                "verts": p.mesh.positions.len(), "tris": p.mesh.indices.len(),
+                "warnings": warnings, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "inset_extrude" | "inset" | "extrude_faces" => {
+            let name = s1(cmd.get("part"), "");
+            let face_ids: Option<Vec<usize>> = cmd.get("faces").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect());
+            let dir_filter = cmd.get("dir").or_else(|| cmd.get("normal_dir")).map(|v| Vec3::from_arr(f3(Some(v), [0.0, 1.0, 0.0])));
+            let angle_deg = f1(cmd.get("angle_deg").or_else(|| cmd.get("angle")), 35.0);
+            let center_filter = cmd.get("center").or_else(|| cmd.get("pos")).map(|v| Vec3::from_arr(f3(Some(v), [0.0; 3])));
+            let radius_filter = cmd.get("radius").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let inset = f1(cmd.get("inset"), 0.15);
+            if !inset.is_finite() || inset < 0.0 || inset >= 1.0 {
+                return Err(format!("invalid inset {inset}: must be in [0.0, 1.0)"));
+            }
+            let extrude = f1(cmd.get("extrude").or_else(|| cmd.get("depth")), 0.04);
+            let individual = b1(cmd.get("individual"), false);
+            {
+                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            let skin_snap = snapshot_part_skin(state, name);
+            let src = state.scene.parts.get(name).unwrap().mesh.clone();
+            let (mut out_mesh, sel_cnt) = crate::modeling::inset_extrude_faces(
+                &src, face_ids.as_deref(), dir_filter, angle_deg, center_filter, radius_filter, inset, extrude, individual
+            )?;
+            restore_part_skin(&mut out_mesh, skin_snap);
+            state.push_undo(&format!("inset_extrude:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            p.mesh = out_mesh;
+            p.lattice = None;
+            p.handles.clear();
+            let resp = json!({
+                "ok": true, "cmd": "inset_extrude", "part": name,
+                "selected_faces": sel_cnt, "verts": p.mesh.positions.len(), "tris": p.mesh.indices.len(),
+                "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "array" => {
+            let name = s1(cmd.get("part"), "");
+            let to_name = s1(cmd.get("to"), name).to_string();
+            let req_count = pos_usize_arg(cmd.get("count"), 4, "count")?;
+            let count = req_count.clamp(1, 256);
+            let mut warnings: Vec<String> = Vec::new();
+            if req_count > 256 {
+                warnings.push(format!("array count clamped from {req_count} to {count} (limit 1..256)"));
+            }
+            let offset = Vec3::from_arr(f3_strict(cmd.get("offset"), [0.0, 0.0, 0.0], "offset", false)?);
+            let rotate_deg = f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?;
+            let radial_axis = if cmd.get("radial_axis").is_some() && !cmd.get("radial_axis").unwrap().is_null() {
+                Some(parse_axis_strict(cmd.get("radial_axis"), 'y', "radial_axis")?)
+            } else {
+                None
+            };
+            let radial_center = Vec3::from_arr(f3_strict(cmd.get("radial_center").or_else(|| cmd.get("center")), [0.0, 0.0, 0.0], "radial_center", false)?);
+            let radial_angle_deg = f1(cmd.get("radial_angle_deg").or_else(|| cmd.get("angle_deg")), 360.0);
+            if radial_axis.is_some() && radial_angle_deg.abs() < 1e-6 {
+                return Err("invalid radial_angle_deg 0: must be non-zero for radial array".into());
+            }
+            let src_part = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?.clone();
+            if src_part.locked && to_name == name { return Err(format!("part '{name}' is locked")); }
+            if let Some(dst) = state.scene.parts.get(&to_name) {
+                if dst.locked { return Err(format!("destination part '{to_name}' is locked")); }
+            }
+            const MAX_OP_TRIS: usize = 600_000;
+            let est_tris = src_part.mesh.indices.len().saturating_mul(count);
+            if est_tris > MAX_OP_TRIS {
+                return Err(format!(
+                    "array(count={count}) on '{name}' ({} tris) would produce {est_tris} triangles (safety limit {MAX_OP_TRIS}); reduce count or decimate first",
+                    src_part.mesh.indices.len()
+                ));
+            }
+            let out_mesh = crate::modeling::array_mesh(&src_part.mesh, count, offset, rotate_deg, radial_axis, radial_center, radial_angle_deg)?;
+            state.push_undo(&format!("array:{to_name}"));
+            let mut np = src_part;
+            np.name = to_name.clone();
+            np.mesh = out_mesh;
+            np.locked = false;
+            np.lattice = None;
+            np.handles.clear();
+            let (nv, nt) = (np.mesh.positions.len(), np.mesh.indices.len());
+            state.scene.parts.insert(to_name.clone(), np);
+            let resp = json!({ "ok": true, "cmd": "array", "part": to_name, "count": count, "verts": nv, "tris": nt, "warnings": warnings, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "uv_unwrap" => {
+            let part_s = s1(cmd.get("part"), "all");
+            let mode = s1(cmd.get("mode"), "box");
+            if !is_valid_uv_mode(mode) {
+                return Err(format!("unknown uv_unwrap mode '{mode}'; valid: box, triplanar, spherical, cylindrical, planar, top, front"));
+            }
+            let scale = f1(cmd.get("scale"), 1.0);
+            let targets: Vec<String> = if part_s == "all" || part_s == "*" {
+                state.scene.parts.iter().filter(|(_, p)| !p.locked).map(|(n, _)| n.clone()).collect()
+            } else if let Some(chk) = state.scene.parts.get(part_s) {
+                if chk.locked { return Err(format!("part '{part_s}' is locked")); }
+                vec![part_s.to_string()]
+            } else {
+                return Err(format!("part '{part_s}' not found"));
+            };
+            state.push_undo(&format!("uv_unwrap:{part_s}"));
+            let mut uv_verts = 0usize;
+            for tn in &targets {
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                crate::modeling::uv_unwrap_mesh(&mut p.mesh, mode, scale);
+                uv_verts += p.mesh.uvs.len();
+            }
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "uv_unwrap", "mode": mode, "parts": targets.len(), "uv_verts": uv_verts, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "paint_wear" | "cavity_wear" => {
+            let part_s = s1(cmd.get("part"), "all");
+            let cavity_col = color_arg(cmd.get("cavity_color"), [0.06, 0.05, 0.05]);
+            let cavity_str = f1(cmd.get("cavity_strength"), 0.38);
+            let edge_col = color_arg(cmd.get("edge_color"), [0.82, 0.84, 0.86]);
+            let edge_str = f1(cmd.get("edge_strength"), 0.28);
+            let targets: Vec<String> = if part_s == "all" || part_s == "*" {
+                state.scene.parts.iter().filter(|(_, p)| !p.locked).map(|(n, _)| n.clone()).collect()
+            } else if let Some(chk) = state.scene.parts.get(part_s) {
+                if chk.locked { return Err(format!("part '{part_s}' is locked")); }
+                vec![part_s.to_string()]
+            } else {
+                return Err(format!("part '{part_s}' not found"));
+            };
+            state.push_undo(&format!("paint_wear:{part_s}"));
+            let mut affected = 0usize;
+            for tn in &targets {
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                affected += crate::modeling::paint_cavity_wear(&mut p.mesh, cavity_col, cavity_str, edge_col, edge_str);
+            }
+            let resp = json!({ "ok": true, "cmd": "paint_wear", "parts": targets.len(), "affected_verts": affected, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        "displace_detail" => {
+            let name = s1(cmd.get("part"), "");
+            let detail_type = s1(cmd.get("detail_type").or_else(|| cmd.get("kind")), "rock");
+            if !is_valid_detail_type(detail_type) {
+                return Err(format!(
+                    "unknown detail_type '{detail_type}'; valid: rock, stone, bark, wood, wood_grain, concrete, asphalt, brick, scales, leather, leather_grain, fabric, fabric_weave, skin_pores, water_ripples, carbon_fiber, brushed_metal"
+                ));
+            }
+            let scale = f1(cmd.get("scale"), 12.0);
+            let strength = f1(cmd.get("strength"), 0.012);
+            let seed = u1(cmd.get("seed"), 1);
+            {
+                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
+                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            }
+            state.push_undo(&format!("displace_detail:{name}"));
+            let p = state.scene.parts.get_mut(name).unwrap();
+            let nv = crate::modeling::displace_detail(&mut p.mesh, detail_type, scale, strength, seed);
+            p.lattice = None;
+            let resp = json!({ "ok": true, "cmd": "displace_detail", "part": name, "detail_type": detail_type, "verts": nv, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "place_on" | "snap_to_surface" => {
+            let part_name = s1(cmd.get("part"), "");
+            let target_name = s1(cmd.get("target"), "");
+            let target_mesh = state.scene.parts.get(target_name).ok_or_else(|| format!("target '{target_name}' not found"))?.mesh.clone();
+            {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+            }
+            let point = cmd.get("point").or_else(|| cmd.get("pos")).map(|v| Vec3::from_arr(f3(Some(v), [0.0; 3])));
+            let ray_from = cmd.get("ray_from").map(|v| Vec3::from_arr(f3(Some(v), [0.0; 3])));
+            let ray_dir = cmd.get("ray_dir").or_else(|| cmd.get("dir")).map(|v| Vec3::from_arr(f3(Some(v), [0.0, -1.0, 0.0])));
+            let align_normal = b1(cmd.get("align_normal"), true);
+            let up_axis = s1(cmd.get("up_axis"), "y").chars().next().unwrap_or('y');
+            let sink = f1(cmd.get("sink"), 0.0);
+            let offset = f1(cmd.get("surface_offset").or_else(|| cmd.get("offset")), 0.0);
+            let scale = f1(cmd.get("scale"), 1.0);
+            let spin_deg = f1(cmd.get("spin_deg").or_else(|| cmd.get("spin")), 0.0);
+
+            let mut test_mesh = state.scene.parts.get(part_name).unwrap().mesh.clone();
+            let (hit_pos, hit_n) = crate::modeling::place_part_on_target(
+                &mut test_mesh, &target_mesh, point, ray_from, ray_dir, align_normal, up_axis, sink, offset, scale, spin_deg
+            )?;
+            state.push_undo(&format!("place_on:{part_name}->{target_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            p.mesh = test_mesh;
+            p.lattice = None;
+            let resp = json!({
+                "ok": true, "cmd": "place_on", "part": part_name, "target": target_name,
+                "hit_pos": hit_pos.to_arr(), "hit_normal": hit_n.to_arr(), "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "scatter_on" => {
+            let tmpl_name = s1(cmd.get("part").or_else(|| cmd.get("template")), "");
+            let target_name = s1(cmd.get("target"), "");
+            let prefix = s1(cmd.get("prefix"), tmpl_name);
+            let req_count = pos_usize_arg(cmd.get("count"), 12, "count")?;
+            let count = req_count.min(500);
+            let mut warnings: Vec<String> = Vec::new();
+            if req_count > 500 {
+                warnings.push(format!("scatter_on count clamped from {req_count} to {count} (limit 1..500)"));
+            }
+            let seed = u1(cmd.get("seed"), 1);
+            let min_dist = f1(cmd.get("min_dist"), 0.05);
+            let scale_range = cmd.get("scale_range").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() >= 2 { Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32]) } else { None }
+            }).unwrap_or([0.85, 1.15]);
+            let yaw_jitter = f1(cmd.get("yaw_jitter_deg"), 180.0);
+            let align_normal = b1(cmd.get("align_normal"), true);
+            let up_axis = parse_axis_strict(cmd.get("up_axis"), 'y', "up_axis")?;
+            let normal_min_y = f1(cmd.get("normal_min_y"), 0.35);
+            let sink = f1(cmd.get("sink"), 0.0);
+            let offset = f1(cmd.get("surface_offset").or_else(|| cmd.get("offset")), 0.0);
+            let group = s1(cmd.get("group"), "");
+
+            let tmpl = state.scene.parts.get(tmpl_name).ok_or_else(|| format!("template part '{tmpl_name}' not found"))?.clone();
+            let target_mesh = state.scene.parts.get(target_name).ok_or_else(|| format!("target '{target_name}' not found"))?.mesh.clone();
+            let spawned = crate::modeling::scatter_on_target(
+                &tmpl, &target_mesh, prefix, count, seed, min_dist, scale_range, yaw_jitter,
+                align_normal, up_axis, normal_min_y, sink, offset, group
+            )?;
+            let created_names: Vec<String> = spawned.iter().map(|p| p.name.clone()).collect();
+            for cn in &created_names {
+                if state.scene.parts.get(cn).map(|p| p.locked).unwrap_or(false) {
+                    return Err(format!("part '{cn}' is locked"));
+                }
+            }
+            state.push_undo(&format!("scatter_on:{prefix}"));
+            for sp in spawned {
+                state.scene.parts.insert(sp.name.clone(), sp);
+            }
+            let resp = json!({
+                "ok": true, "cmd": "scatter_on", "target": target_name,
+                "created": created_names.len(), "parts": created_names, "warnings": warnings, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "morph_save" => {
+            let part_name = s1(cmd.get("part"), "");
+            let morph_name = s1(cmd.get("name"), "").to_string();
+            if morph_name.is_empty() { return Err("morph_save requires non-empty 'name'".into()); }
+            let target_part = cmd.get("target_part").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let base_snap = cmd.get("base_snapshot").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let restore_base = b1(cmd.get("restore_base"), true);
+
+            let cur_part = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?.clone();
+            if cur_part.locked { return Err(format!("part '{part_name}' is locked")); }
+            let nv = cur_part.mesh.positions.len();
+            let (base_positions, deltas) = if let Some(tp) = target_part {
+                let target = state.scene.parts.get(tp).ok_or_else(|| format!("target_part '{tp}' not found"))?;
+                if target.mesh.positions.len() != nv {
+                    return Err(format!("vertex count mismatch: '{part_name}' has {nv}, '{tp}' has {}", target.mesh.positions.len()));
+                }
+                let d: Vec<[f32; 3]> = (0..nv).map(|i| (target.mesh.positions[i] - cur_part.mesh.positions[i]).to_arr()).collect();
+                (None, d)
+            } else if let Some(sn) = base_snap {
+                let snap = state.snapshots.get(sn).ok_or_else(|| format!("snapshot '{sn}' not found"))?;
+                let bp = snap.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found in snapshot '{sn}'"))?;
+                if bp.mesh.positions.len() != nv {
+                    return Err(format!("vertex count mismatch with snapshot '{sn}': current={nv}, base={}", bp.mesh.positions.len()));
+                }
+                let d: Vec<[f32; 3]> = (0..nv).map(|i| (cur_part.mesh.positions[i] - bp.mesh.positions[i]).to_arr()).collect();
+                (if restore_base { Some(bp.mesh.positions.clone()) } else { None }, d)
+            } else {
+                return Err("morph_save requires target_part or base_snapshot".into());
+            };
+            let max_d = deltas.iter().map(|d| (d[0]*d[0] + d[1]*d[1] + d[2]*d[2]).sqrt()).fold(0.0f32, f32::max);
+            state.push_undo(&format!("morph_save:{part_name}:{morph_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            if let Some(bp) = base_positions {
+                p.mesh.positions = bp;
+                p.mesh.compute_normals();
+            }
+            p.mesh.morph_targets.insert(morph_name.clone(), deltas);
+            p.mesh.morph_weights.entry(morph_name.clone()).or_insert(0.0);
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "morph_save", "part": part_name, "morph": morph_name, "max_delta_m": max_d, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "morph_set" => {
+            let part_name = s1(cmd.get("part"), "");
+            let mut updates: Vec<(String, f32)> = Vec::new();
+            {
+                let p = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if p.locked { return Err(format!("part '{part_name}' is locked")); }
+                if let Some(obj) = cmd.get("weights").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if !p.mesh.morph_targets.contains_key(k) {
+                            return Err(format!("morph target '{k}' not found on part '{part_name}'"));
+                        }
+                        updates.push((k.clone(), v.as_f64().unwrap_or(0.0) as f32));
+                    }
+                } else {
+                    let mname = s1(cmd.get("name"), "");
+                    if !p.mesh.morph_targets.contains_key(mname) {
+                        return Err(format!("morph target '{mname}' not found on part '{part_name}'"));
+                    }
+                    updates.push((mname.to_string(), f1(cmd.get("weight"), 1.0)));
+                }
+            }
+            state.push_undo(&format!("morph_set:{part_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            for (k, w) in updates {
+                p.mesh.morph_weights.insert(k, w);
+            }
+            let weights_clone = p.mesh.morph_weights.clone();
+            let resp = json!({ "ok": true, "cmd": "morph_set", "part": part_name, "weights": weights_clone, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        "morph_list" => {
+            let part_name = s1(cmd.get("part"), "");
+            let p = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+            let names: Vec<String> = p.mesh.morph_targets.keys().cloned().collect();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "morph_list", "part": part_name, "morphs": names, "weights": p.mesh.morph_weights, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "rig_template" | "rig_init" => {
+            let preset = s1(cmd.get("preset").or_else(|| cmd.get("kind")), "humanoid");
+            if !is_valid_rig_preset(preset) {
+                return Err(format!("unknown rig_template preset '{preset}'; valid: humanoid, chibi, biped, quadruped, humanoid_fingers, chibi_fingers"));
+            }
+            let auto_fit = b1(cmd.get("auto_fit"), true);
+            let floor_y = cmd.get("floor_y").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let fingers = b1(cmd.get("fingers").or_else(|| cmd.get("hands")), false)
+                || preset.to_ascii_lowercase().contains("finger");
+            let rig = crate::rig::build_rig_template(&state.scene, preset, auto_fit, floor_y, fingers);
+            let bone_names: Vec<String> = rig.bones.iter().map(|b| b.name.clone()).collect();
+            let floating_cnt = rig.floating_parts.len();
+            let excluded_non_env = crate::rig::non_env_excluded_parts(&state.scene, &rig.floating_parts);
+            let mut warnings: Vec<String> = Vec::new();
+            if !excluded_non_env.is_empty() {
+                let sample: Vec<&str> = excluded_non_env.iter().take(12).map(|s| s.as_str()).collect();
+                warnings.push(format!(
+                    "{} non-environment part(s) excluded from auto-fit as disconnected ({:?}); bind manually if part of the character",
+                    excluded_non_env.len(), sample
+                ));
+            }
+            if let Some(ow) = crate::rig::detect_orientation_warning(&state.scene, &rig) {
+                warnings.push(ow);
+            }
+            state.push_undo(&format!("rig_template:{preset}"));
+            state.scene.rig = Some(rig);
+            state.scene.active_pose.clear();
+            let resp = json!({
+                "ok": true, "cmd": "rig_template", "preset": preset, "fingers": fingers,
+                "bone_count": bone_names.len(), "floating_parts_count": floating_cnt,
+                "excluded_non_env_count": excluded_non_env.len(), "warnings": warnings,
+                "bones": bone_names, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        "rig_transform" => {
+            if state.scene.rig.is_none() { return Err("no rig in scene; call rig_template first".into()); }
+            let t = Vec3::from_arr(f3_strict(cmd.get("translate").or_else(|| cmd.get("offset")), [0.0; 3], "translate", false)?);
+            let r = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0; 3], "rot", false)?);
+            let s = Vec3::from_arr(f3_strict(cmd.get("scale"), [1.0; 3], "scale", true)?);
+            check_nonzero_scale(s)?;
+            let pivot = if let Some(pv) = cmd.get("pivot") {
+                Vec3::from_arr(f3_strict(Some(pv), [0.0; 3], "pivot", false)?)
+            } else {
+                let rig = state.scene.rig.as_ref().unwrap();
+                let mut bb = crate::math::Aabb::empty();
+                for b in &rig.bones { bb.expand(Vec3::from_arr(b.head)); bb.expand(Vec3::from_arr(b.tail)); }
+                if bb.is_valid() { bb.center() } else { Vec3::ZERO }
+            };
+            state.push_undo("rig_transform");
+            let rig = state.scene.rig.as_mut().unwrap();
+            crate::rig::transform_rig(rig, pivot, t, r, s);
+            let bone_count = rig.bones.len();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "rig_transform", "bone_count": bone_count, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "rig_add_bone" => {
+            let name = s1(cmd.get("name"), "").to_string();
+            if name.is_empty() { return Err("rig_add_bone requires bone 'name'".into()); }
+            let parent = cmd.get("parent").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+            let head = f3(cmd.get("head"), [0.0, 0.0, 0.0]);
+            let tail = f3(cmd.get("tail"), [head[0], head[1] + 0.2, head[2]]);
+            let roll_deg = f1(cmd.get("roll_deg"), 0.0);
+            // Validate parent existence AND reject self/cyclic parenting BEFORE mutating scene or undo stack!
+            if let Some(ref pn) = parent {
+                if pn == &name {
+                    return Err(format!("bone '{name}' cannot parent to itself"));
+                }
+                let existing_bones = state.scene.rig.as_ref().map(|r| r.bones.as_slice()).unwrap_or(&[]);
+                if !existing_bones.iter().any(|b| &b.name == pn) {
+                    return Err(format!("parent bone '{pn}' not found"));
+                }
+                let mut cur = Some(pn.as_str());
+                let mut hops = 0usize;
+                while let Some(cname) = cur {
+                    if cname == name {
+                        return Err(format!("cyclic bone hierarchy detected: '{pn}' descends from '{name}'"));
+                    }
+                    hops += 1;
+                    if hops > existing_bones.len() + 2 { break; }
+                    cur = existing_bones.iter().find(|b| b.name == cname).and_then(|b| b.parent.as_deref());
+                }
+            }
+            state.push_undo(&format!("rig_add_bone:{name}"));
+            let rig = state.scene.rig.get_or_insert_with(Default::default);
+            if let Some(existing) = rig.bones.iter_mut().find(|b| b.name == name) {
+                existing.parent = parent;
+                existing.head = head;
+                existing.tail = tail;
+                existing.roll_deg = roll_deg;
+            } else {
+                rig.bones.push(crate::scene::Bone { name: name.clone(), parent, head, tail, roll_deg });
+            }
+            let cnt = rig.bones.len();
+            let resp = json!({ "ok": true, "cmd": "rig_add_bone", "bone": name, "bone_count": cnt, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        "rig_remove_bone" => {
+            let name = s1(cmd.get("name").or_else(|| cmd.get("bone")), "");
+            let rem_idx = state.scene.rig.as_ref()
+                .and_then(|r| r.bones.iter().position(|b| b.name == name))
+                .ok_or_else(|| format!("bone '{name}' not found"))?;
+            state.push_undo(&format!("rig_remove_bone:{name}"));
+            let mut rigidly_unbound: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let fallback_idx: Option<u16>;
+            let remaining_bones: usize;
+            {
+                let rig = state.scene.rig.as_mut().unwrap();
+                let removed_parent = rig.bones[rem_idx].parent.clone();
+                for (pn, bn) in &rig.part_bindings {
+                    if bn == name { rigidly_unbound.insert(pn.clone()); }
+                }
+                rig.bones.remove(rem_idx);
+                for b in &mut rig.bones {
+                    if b.parent.as_deref() == Some(name) {
+                        b.parent = removed_parent.clone();
+                    }
+                }
+                rig.part_bindings.retain(|_, bn| bn != name);
+                fallback_idx = removed_parent.as_deref()
+                    .and_then(|pn| rig.bones.iter().position(|b| b.name == pn))
+                    .map(|i| i as u16);
+                remaining_bones = rig.bones.len();
+            }
+            // Remap ALL per-vertex skin_joints across every mesh so bone indices stay 100% valid & in-bounds!
+            let rem_u16 = rem_idx as u16;
+            for (pname, part) in &mut state.scene.parts {
+                let m = &mut part.mesh;
+                if remaining_bones == 0 || rigidly_unbound.contains(pname) {
+                    m.skin_joints.clear();
+                    m.skin_weights.clear();
+                    continue;
+                }
+                if m.skin_joints.len() == m.positions.len() && m.skin_weights.len() == m.positions.len() {
+                    for vi in 0..m.skin_joints.len() {
+                        let js = &mut m.skin_joints[vi];
+                        let ws = &mut m.skin_weights[vi];
+                        for k in 0..4 {
+                            if js[k] == rem_u16 {
+                                if let Some(fb) = fallback_idx {
+                                    js[k] = fb;
+                                } else {
+                                    js[k] = 0;
+                                    ws[k] = 0.0;
+                                }
+                            } else if js[k] > rem_u16 {
+                                js[k] -= 1;
+                            }
+                        }
+                        // Deduplicate merged fallback slots & renormalize weights
+                        let mut acc: Vec<(u16, f32)> = Vec::with_capacity(4);
+                        for k in 0..4 {
+                            if ws[k] > 1e-6 && (js[k] as usize) < remaining_bones {
+                                if let Some(e) = acc.iter_mut().find(|(j, _)| *j == js[k]) {
+                                    e.1 += ws[k];
+                                } else {
+                                    acc.push((js[k], ws[k]));
+                                }
+                            }
+                        }
+                        let mut sum = 0.0f32;
+                        *js = [0; 4];
+                        *ws = [0.0; 4];
+                        for (slot, &(j, w)) in acc.iter().take(4).enumerate() {
+                            js[slot] = j;
+                            ws[slot] = w;
+                            sum += w;
+                        }
+                        if sum > 1e-6 {
+                            for w in ws.iter_mut() { *w /= sum; }
+                        } else {
+                            js[0] = fallback_idx.unwrap_or(0);
+                            ws[0] = 1.0;
+                        }
+                    }
+                }
+            }
+            state.scene.active_pose.remove(name);
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "rig_remove_bone", "removed": name, "remaining_bones": remaining_bones, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "rig_list" => {
+            let clips: Vec<String> = state.scene.animations.keys().cloned().collect();
+            let Some(ref rig) = state.scene.rig else {
+                return Ok(ExecResult {
+                    json: json!({
+                        "ok": true, "cmd": "rig_list", "has_rig": false,
+                        "bone_count": 0, "bones": [],
+                        "part_bindings": {}, "floating_parts": [],
+                        "skinned_parts": [], "active_pose_bones": 0,
+                        "animations": clips, "op_ms": ms(t0)
+                    }),
+                    png_bytes: None,
+                });
+            };
+            let skinned: Vec<String> = state.scene.parts.iter()
+                .filter(|(n, p)| {
+                    !rig.part_bindings.contains_key(*n)
+                        && !p.mesh.skin_joints.is_empty()
+                        && p.mesh.skin_joints.len() == p.mesh.positions.len()
+                })
+                .map(|(n, _)| n.clone())
+                .collect();
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "rig_list", "has_rig": true,
+                    "bone_count": rig.bones.len(), "bones": rig.bones,
+                    "part_bindings": rig.part_bindings,
+                    "floating_parts": rig.floating_parts,
+                    "skinned_parts": skinned,
+                    "active_pose_bones": state.scene.active_pose.len(),
+                    "animations": clips,
+                    "op_ms": ms(t0),
+                }),
+                png_bytes: None,
+            })
+        }
+        "rig_bind_part" => {
+            let bone = s1(cmd.get("bone"), "");
+            let part_s = s1(cmd.get("part"), "");
+            let grp = s1(cmd.get("group"), "");
+            let parts_arr: Option<Vec<String>> = cmd.get("parts").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+            if !bone.is_empty() {
+                let bone_ok = state.scene.rig.as_ref().map(|r| r.bones.iter().any(|b| b.name == bone)).unwrap_or(false);
+                if !bone_ok { return Err(format!("bone '{bone}' not found in rig")); }
+            }
+            let targets: Vec<String> = if let Some(list) = parts_arr {
+                let mut v = Vec::new();
+                for n in list {
+                    let chk = state.scene.parts.get(&n).ok_or_else(|| format!("part '{n}' not found"))?;
+                    if chk.locked { return Err(format!("part '{n}' is locked")); }
+                    v.push(n);
+                }
+                v
+            } else if !part_s.is_empty() {
+                let chk = state.scene.parts.get(part_s).ok_or_else(|| format!("part '{part_s}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_s}' is locked")); }
+                vec![part_s.to_string()]
+            } else if !grp.is_empty() {
+                state.scene.parts.iter().filter(|(_, p)| p.group == grp && !p.locked).map(|(n, _)| n.clone()).collect()
+            } else {
+                return Err("rig_bind_part requires part, parts[], or group".into());
+            };
+            state.push_undo(&format!("rig_bind_part:{bone}"));
+            let mut bound = 0usize;
+            for tn in &targets {
+                crate::rig::bind_part_rigid(&mut state.scene, tn, bone)?;
+                bound += 1;
+            }
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "rig_bind_part", "bone": bone, "bound_parts": bound, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "rig_auto_bind" => {
+            let only_unbound = b1(cmd.get("only_unbound"), false);
+            let overwrite = cmd.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(!only_unbound);
+            let mode = s1(cmd.get("mode"), "rigid");
+            let joint_blend = f1(cmd.get("joint_blend").or_else(|| cmd.get("joint_radius")), 0.14);
+            let include_base = b1(cmd.get("include_base"), false);
+            let floating: Vec<String> = cmd.get("floating_parts").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            if state.scene.rig.is_none() { return Err("no rig initialized; call rig_template first".into()); }
+            let mut work_scene = state.scene.clone();
+            if !floating.is_empty() {
+                if let Some(ref mut r) = work_scene.rig {
+                    r.floating_parts = floating;
+                }
+            }
+            let mut report = crate::rig::auto_bind_parts(&mut work_scene, mode, joint_blend, include_base, overwrite)?;
+            state.push_undo("rig_auto_bind");
+            state.scene = work_scene;
+            report["op_ms"] = json!(ms(t0));
+            attach_optional_render(state, cmd, report, false, false)
+        }
+        "rig_skin_part" => {
+            let part_name = s1(cmd.get("part"), "");
+            let mode = s1(cmd.get("mode"), "joints");
+            let joint_radius = f1(cmd.get("joint_blend").or_else(|| cmd.get("joint_radius")), 0.18);
+            let restrict: Option<Vec<String>> = cmd.get("bones").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+            let rig_clone = state.scene.rig.clone().ok_or("no rig initialized")?;
+            let mut work_mesh = {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+                chk.mesh.clone()
+            };
+            let skinned_verts = crate::rig::skin_mesh_to_bones(&mut work_mesh, &rig_clone, restrict.as_deref(), mode, joint_radius)?;
+            state.push_undo(&format!("rig_skin_part:{part_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            p.mesh = work_mesh;
+            if let Some(ref mut r) = state.scene.rig {
+                r.part_bindings.remove(part_name);
+            }
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "rig_skin_part", "part": part_name, "mode": mode, "skinned_verts": skinned_verts, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "rig_set_weights" => {
+            let part_name = s1(cmd.get("part"), "");
+            let bone_name = s1(cmd.get("bone"), "");
+            let weight = f1(cmd.get("weight"), 1.0).clamp(0.0, 1.0);
+            let bone_idx = state.scene.rig.as_ref()
+                .and_then(|r| r.bones.iter().position(|b| b.name == bone_name))
+                .ok_or_else(|| format!("bone '{bone_name}' not found"))? as u16;
+            {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+            }
+            state.push_undo(&format!("rig_set_weights:{part_name}:{bone_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            let nv = p.mesh.positions.len();
+            if p.mesh.skin_joints.len() != nv {
+                p.mesh.skin_joints = vec![[bone_idx, 0, 0, 0]; nv];
+                p.mesh.skin_weights = vec![[1.0, 0.0, 0.0, 0.0]; nv];
+            }
+            let mut indices: Vec<usize> = Vec::new();
+            if let Some(arr) = cmd.get("verts").and_then(|v| v.as_array()) {
+                for v in arr {
+                    if let Some(i) = v.as_u64() {
+                        if (i as usize) < nv { indices.push(i as usize); }
+                    }
+                }
+            } else if let Some(c_arr) = cmd.get("center").or_else(|| cmd.get("pos")) {
+                let c = Vec3::from_arr(f3(Some(c_arr), [0.0; 3]));
+                let r = f1(cmd.get("radius"), 0.25).max(1e-4);
+                for i in 0..nv {
+                    if p.mesh.positions[i].dist(c) <= r { indices.push(i); }
+                }
+            } else {
+                indices = (0..nv).collect();
+            }
+            for &vi in &indices {
+                let js = &mut p.mesh.skin_joints[vi];
+                let ws = &mut p.mesh.skin_weights[vi];
+                if let Some(slot) = js.iter().position(|&j| j == bone_idx) {
+                    ws[slot] = weight;
+                } else {
+                    let min_slot = (0..4).min_by(|&a, &b| ws[a].partial_cmp(&ws[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(3);
+                    js[min_slot] = bone_idx;
+                    ws[min_slot] = weight;
+                }
+                let sum: f32 = ws.iter().sum();
+                if sum > 1e-6 {
+                    for w in ws.iter_mut() { *w /= sum; }
+                } else {
+                    *js = [bone_idx, 0, 0, 0];
+                    *ws = [1.0, 0.0, 0.0, 0.0];
+                }
+            }
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "rig_set_weights", "part": part_name, "bone": bone_name, "verts_updated": indices.len(), "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "pose_set" => {
+            let clear_pose = b1(cmd.get("clear"), false);
+            // Validate ALL requested bone names exist in rig BEFORE pushing undo or mutating active_pose!
+            let mut batch_updates: Vec<(String, Option<[f32; 3]>, Option<[f32; 3]>, Option<[f32; 3]>)> = Vec::new();
+            {
+                let rig = state.scene.rig.as_ref().ok_or("no rig initialized; call rig_template first")?;
+                let has_bone = |bn: &str| rig.bones.iter().any(|b| b.name == bn);
+                if let Some(obj) = cmd.get("poses").and_then(|v| v.as_object()) {
+                    for (bname, pv) in obj {
+                        if !has_bone(bname) {
+                            return Err(format!("bone '{bname}' not found in rig"));
+                        }
+                        let r = pv.get("rot_deg").or_else(|| pv.get("rot")).map(|v| f3(Some(v), [0.0; 3]));
+                        let p = pv.get("pos").map(|v| f3(Some(v), [0.0; 3]));
+                        let s = pv.get("scale").map(|v| f3(Some(v), [1.0; 3]));
+                        batch_updates.push((bname.clone(), r, p, s));
+                    }
+                } else {
+                    let bname = s1(cmd.get("bone"), "");
+                    if bname.is_empty() { return Err("pose_set requires 'bone' or 'poses' map".into()); }
+                    if !has_bone(bname) {
+                        return Err(format!("bone '{bname}' not found in rig"));
+                    }
+                    let r = cmd.get("rot_deg").or_else(|| cmd.get("rot")).map(|v| f3(Some(v), [0.0; 3]));
+                    let p = cmd.get("pos").map(|v| f3(Some(v), [0.0; 3]));
+                    let s = cmd.get("scale").map(|v| f3(Some(v), [1.0; 3]));
+                    batch_updates.push((bname.to_string(), r, p, s));
+                }
+            }
+            state.push_undo("pose_set");
+            if clear_pose {
+                state.scene.active_pose.clear();
+            }
+            let updated = batch_updates.len();
+            for (bname, r, p, s) in batch_updates {
+                let entry = state.scene.active_pose.entry(bname).or_insert_with(|| crate::scene::BonePose {
+                    rot_deg: [0.0; 3], rot_quat: None, pos: [0.0; 3], scale: [1.0; 3],
+                });
+                if let Some(rv) = r { entry.rot_deg = rv; entry.rot_quat = None; }
+                if let Some(pv) = p { entry.pos = pv; }
+                if let Some(sv) = s { entry.scale = sv; }
+            }
+            let resp = json!({ "ok": true, "cmd": "pose_set", "updated_bones": updated, "active_pose_bones": state.scene.active_pose.len(), "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        "pose_reset" => {
+            state.push_undo("pose_reset");
+            state.scene.active_pose.clear();
+            let resp = json!({ "ok": true, "cmd": "pose_reset", "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        "anim_create" => {
+            let name = s1(cmd.get("name"), "clip").to_string();
+            let duration = f1(cmd.get("duration"), 1.0).max(0.05);
+            let fps = f1(cmd.get("fps"), 24.0).clamp(6.0, 120.0);
+            let looping = b1(cmd.get("looping"), true);
+            state.push_undo(&format!("anim_create:{name}"));
+            state.scene.animations.insert(name.clone(), crate::scene::AnimClip {
+                name: name.clone(), duration, fps, looping, keyframes: Vec::new()
+            });
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "anim_create", "clip": name, "duration": duration, "fps": fps, "looping": looping, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "anim_keyframe" => {
+            let clip_name = s1(cmd.get("clip").or_else(|| cmd.get("name")), "");
+            let clip_dur = state.scene.animations.get(clip_name)
+                .ok_or_else(|| format!("animation clip '{clip_name}' not found"))?.duration;
+            let extend = b1(cmd.get("extend"), false);
+            let rig_bones: Vec<String> = state.scene.rig.as_ref()
+                .map(|r| r.bones.iter().map(|b| b.name.clone()).collect())
+                .unwrap_or_default();
+            let validate_kf = |bone: &str, time: f32| -> Result<(), String> {
+                if bone.is_empty() { return Err("anim_keyframe requires non-empty 'bone'".into()); }
+                if !rig_bones.is_empty() && !rig_bones.iter().any(|b| b == bone) {
+                    return Err(format!("bone '{bone}' not found in rig (valid: {:?})", rig_bones));
+                }
+                if !time.is_finite() || time < 0.0 {
+                    return Err(format!("anim_keyframe time {time} must be >= 0.0"));
+                }
+                if !extend && time > clip_dur + 1e-4 {
+                    return Err(format!("anim_keyframe time {time} exceeds clip '{clip_name}' duration {clip_dur} (pass extend=true to lengthen clip)"));
+                }
+                Ok(())
+            };
+            // Upfront validation before mutating undo stack or clip!
+            let mut parsed_kfs: Vec<crate::scene::Keyframe> = Vec::new();
+            if let Some(arr) = cmd.get("keyframes").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let bone = s1(item.get("bone"), "").to_string();
+                    let time = f1(item.get("time"), 0.0);
+                    validate_kf(&bone, time)?;
+                    let rot_deg = f3_strict(item.get("rot_deg").or_else(|| item.get("rot")), [0.0; 3], "rot_deg", false)?;
+                    let pos = if item.get("pos").is_some() { Some(f3_strict(item.get("pos"), [0.0; 3], "pos", false)?) } else { None };
+                    let scale = if item.get("scale").is_some() { Some(f3_strict(item.get("scale"), [1.0; 3], "scale", true)?) } else { None };
+                    parsed_kfs.push(crate::scene::Keyframe { time, bone, rot_deg, pos, scale });
+                }
+            } else {
+                let bone = s1(cmd.get("bone"), "").to_string();
+                let time = f1(cmd.get("time"), 0.0);
+                validate_kf(&bone, time)?;
+                let rot_deg = f3_strict(cmd.get("rot_deg").or_else(|| cmd.get("rot")), [0.0; 3], "rot_deg", false)?;
+                let pos = if cmd.get("pos").is_some() { Some(f3_strict(cmd.get("pos"), [0.0; 3], "pos", false)?) } else { None };
+                let scale = if cmd.get("scale").is_some() { Some(f3_strict(cmd.get("scale"), [1.0; 3], "scale", true)?) } else { None };
+                parsed_kfs.push(crate::scene::Keyframe { time, bone, rot_deg, pos, scale });
+            }
+            state.push_undo(&format!("anim_keyframe:{clip_name}"));
+            let clip = state.scene.animations.get_mut(clip_name).unwrap();
+            let added = parsed_kfs.len();
+            for kf in parsed_kfs {
+                if extend && kf.time > clip.duration {
+                    clip.duration = kf.time;
+                }
+                clip.keyframes.retain(|k| !(k.bone == kf.bone && (k.time - kf.time).abs() < 1e-4));
+                clip.keyframes.push(kf);
+            }
+            let total_kf = clip.keyframes.len();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "anim_keyframe", "clip": clip_name, "added": added, "total_keyframes": total_kf, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "anim_preset" => {
+            let preset = s1(cmd.get("preset").or_else(|| cmd.get("kind")), "walk");
+            if !matches!(preset.to_ascii_lowercase().as_str(), "idle" | "walk" | "run" | "jump" | "wave" | "attack" | "celebrate") {
+                return Err(format!("unknown anim_preset '{preset}'; valid presets: idle, walk, run, jump, wave, attack, celebrate"));
+            }
+            let clip_name = s1(cmd.get("name"), preset);
+            let duration_opt = cmd.get("duration").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let stride = f1(cmd.get("stride"), 1.0);
+            let arm_swing = f1(cmd.get("arm_swing"), 1.0);
+            let bounce = f1(cmd.get("bounce").or_else(|| cmd.get("height")), 1.0);
+            let lean_deg = f1(cmd.get("lean"), 0.0);
+            let fps = f1(cmd.get("fps"), 24.0).clamp(6.0, 120.0);
+            let rig = state.scene.rig.as_ref().ok_or("no rig initialized; call rig_template first")?;
+            let clip = crate::rig::build_anim_preset(rig, Some(&state.scene), clip_name, preset, duration_opt, stride, arm_swing, bounce, lean_deg, fps);
+            let kf_cnt = clip.keyframes.len();
+            let dur = clip.duration;
+            let looping = clip.looping;
+            state.push_undo(&format!("anim_preset:{clip_name}"));
+            state.scene.animations.insert(clip.name.clone(), clip);
+            let resp = json!({
+                "ok": true, "cmd": "anim_preset", "clip": clip_name, "preset": preset,
+                "duration": dur, "looping": looping, "keyframes": kf_cnt, "op_ms": ms(t0)
+            });
+            Ok(ExecResult { json: resp, png_bytes: None })
+        }
+        "anim_list" => {
+            let list: Vec<Value> = state.scene.animations.values().map(|c| {
+                json!({ "name": c.name, "duration": c.duration, "fps": c.fps, "looping": c.looping, "keyframes": c.keyframes.len() })
+            }).collect();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "anim_list", "count": list.len(), "clips": list, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "anim_delete" => {
+            let name = s1(cmd.get("clip").or_else(|| cmd.get("name")), "");
+            if !state.scene.animations.contains_key(name) {
+                return Err(format!("animation clip '{name}' not found"));
+            }
+            state.push_undo(&format!("anim_delete:{name}"));
+            state.scene.animations.remove(name);
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "anim_delete", "removed": name, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "anim_diagnose" => {
+            let clip_name = s1(cmd.get("clip").or_else(|| cmd.get("name")), "");
+            let clip = state.scene.animations.get(clip_name).ok_or_else(|| format!("animation clip '{clip_name}' not found"))?;
+            let floor_y = f1(cmd.get("floor_y"), crate::rig::default_char_floor_y(&state.scene));
+            let (diags, _) = crate::rig::diagnose_animation(&state.scene, clip, floor_y);
+            let err_cnt = diags.iter().filter(|d| d["severity"] == "error").count();
+            let warn_cnt = diags.iter().filter(|d| d["severity"] == "warn").count();
+            let has_err = err_cnt > 0;
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "anim_diagnose", "clip": clip_name,
+                    "floor_y": floor_y, "pass": !has_err, "has_errors": has_err,
+                    "error_count": err_cnt, "warning_count": warn_cnt,
+                    "diagnostics": diags, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "anim_sheet" => {
+            let clip_name = s1(cmd.get("clip").or_else(|| cmd.get("name")), "");
+            let clip = state.scene.animations.get(clip_name).ok_or_else(|| format!("animation clip '{clip_name}' not found"))?.clone();
+            let req_frames = u1(cmd.get("frames"), 8) as usize;
+            let frames = req_frames.clamp(4, 16);
+            let mut warnings: Vec<String> = Vec::new();
+            if req_frames < 4 || req_frames > 16 {
+                warnings.push(format!("anim_sheet frames clamped from {req_frames} to {frames} (limit 4..16)"));
+            }
+            let view = s1(cmd.get("view"), "hero");
+            if !is_valid_view(view) {
+                return Err(format!("unknown view '{view}'; valid: hero, front, back, left, right, top, bottom, angle, side, custom, ref"));
+            }
+            let yaw = cmd.get("yaw").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let pitch = cmd.get("pitch").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let mode_s = s1(cmd.get("mode"), "shaded");
+            if !is_valid_render_mode(mode_s) {
+                return Err(format!("unknown render mode '{mode_s}'"));
+            }
+            let mode = RenderMode::from_str(mode_s);
+            let show_skeleton = b1(cmd.get("skeleton"), false);
+            let floor_y = f1(cmd.get("floor_y"), crate::rig::default_char_floor_y(&state.scene));
+            let pw = u1(cmd.get("width"), 260) as u32;
+            let ph = u1(cmd.get("height"), 260) as u32;
+            let (png, mut meta) = crate::rig::render_anim_sheet(
+                &state.scene, &clip, frames, view, yaw, pitch, mode, show_skeleton, floor_y, pw, ph
+            )?;
+            if let Some(out_path) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let resolved = resolve_write_path(state, out_path, false)?;
+                std::fs::write(&resolved, &png).map_err(|e| e.to_string())?;
+                meta["saved_image"] = json!(resolved.display().to_string());
+            }
+            if !warnings.is_empty() {
+                meta["warnings"] = json!(warnings);
+            }
+            meta["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: meta, png_bytes: Some(png) })
+        }
+        "anim_video" | "turntable" => {
+            let turntable = action == "turntable" || b1(cmd.get("turntable"), false);
+            let clip_name = s1(cmd.get("clip").or_else(|| cmd.get("name")), "");
+            let clip_opt = if !clip_name.is_empty() {
+                Some(state.scene.animations.get(clip_name).ok_or_else(|| format!("animation clip '{clip_name}' not found"))?.clone())
+            } else {
+                None
+            };
+            let mut warnings: Vec<String> = Vec::new();
+            let raw_fps = if let Some(v) = cmd.get("fps").filter(|v| !v.is_null()) {
+                let f = v.as_f64().ok_or("anim_video 'fps' must be a positive number")?;
+                if !f.is_finite() || f <= 0.0 {
+                    return Err(format!("anim_video 'fps' must be positive (got {f})"));
+                }
+                f.round() as u32
+            } else {
+                clip_opt.as_ref().map(|c| c.fps.round() as u32).unwrap_or(24)
+            };
+            let fps = raw_fps.clamp(4, 60);
+            if raw_fps < 4 || raw_fps > 60 {
+                warnings.push(format!("anim_video fps clamped from {raw_fps} to {fps} (limit 4..60)"));
+            }
+            let raw_speed = if let Some(v) = cmd.get("speed").filter(|v| !v.is_null()) {
+                let s = v.as_f64().ok_or("anim_video 'speed' must be a positive number")? as f32;
+                if !s.is_finite() || s <= 0.0 {
+                    return Err(format!("anim_video 'speed' must be positive (got {s})"));
+                }
+                s
+            } else {
+                1.0
+            };
+            let speed = raw_speed.clamp(0.1, 4.0);
+            if raw_speed < 0.1 || raw_speed > 4.0 {
+                warnings.push(format!("anim_video speed clamped from {raw_speed} to {speed} (limit 0.1..4.0)"));
+            }
+            let default_frames = clip_opt.as_ref().map(|c| (c.duration * fps as f32).round() as i64).unwrap_or(36).clamp(12, 96);
+            let req_frames_i = if let Some(v) = cmd.get("frames").filter(|v| !v.is_null()) {
+                let n = v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))
+                    .ok_or("anim_video 'frames' must be a positive integer")?;
+                if n <= 0 {
+                    return Err(format!("anim_video 'frames' must be positive (got {n})"));
+                }
+                n
+            } else {
+                default_frames
+            };
+            let frames = (req_frames_i as usize).clamp(2, 240);
+            if req_frames_i < 2 || req_frames_i > 240 {
+                warnings.push(format!("anim_video frames clamped from {req_frames_i} to {frames} (limit 2..240)"));
+            }
+            let view = s1(cmd.get("view"), "hero");
+            if !is_valid_view(view) {
+                return Err(format!("unknown view '{view}'; valid: hero, front, back, left, right, top, bottom, angle, side, custom, ref"));
+            }
+            let yaw = cmd.get("yaw").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let pitch = cmd.get("pitch").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let mode_s = s1(cmd.get("mode"), "shaded");
+            if !is_valid_render_mode(mode_s) {
+                return Err(format!("unknown render mode '{mode_s}'"));
+            }
+            let mode = RenderMode::from_str(mode_s);
+            let lighting = s1(cmd.get("lighting"), "studio");
+            if !is_valid_lighting(lighting) {
+                return Err(format!("unknown lighting preset '{lighting}'"));
+            }
+            let show_skeleton = b1(cmd.get("skeleton"), false);
+            let ao_rays = u1(cmd.get("ao_rays"), 8) as u32;
+            let raw_w = u1(cmd.get("width"), 480) as u32;
+            let raw_h = u1(cmd.get("height"), 480) as u32;
+            let raw_qp = u1(cmd.get("qp"), 22) as i32;
+            let w = raw_w.clamp(128, 1280);
+            let h = raw_h.clamp(128, 1280);
+            let qp = raw_qp.clamp(12, 42);
+            if raw_w < 128 || raw_w > 1280 || raw_h < 128 || raw_h > 1280 {
+                warnings.push(format!("anim_video dimensions clamped from {raw_w}x{raw_h} to {w}x{h} (limit 128..1280)"));
+            }
+            if raw_qp < 12 || raw_qp > 42 {
+                warnings.push(format!("anim_video qp clamped from {raw_qp} to {qp} (limit 12..42)"));
+            }
+            let default_out = if !clip_name.is_empty() { format!("{}.mp4", sanitize(clip_name)) } else { "turntable.mp4".to_string() };
+            let raw_out = s1(cmd.get("out").or_else(|| cmd.get("path")), &default_out);
+            let resolved = resolve_write_path(state, raw_out, false)?;
+            let ext_l = resolved.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !matches!(ext_l.as_str(), "mp4" | "gif") {
+                return Err(format!("unsupported video output extension '.{ext_l}'; supported formats: .mp4 (H.264), .gif"));
+            }
+            if ext_l == "mp4" && ((w % 2 != 0) || (h % 2 != 0)) {
+                let ew = (w + 1) & !1;
+                let eh = (h + 1) & !1;
+                warnings.push(format!("H.264 MP4 requires even dimensions: rounded {w}x{h} to {ew}x{eh}"));
+            }
+            let mut info = crate::video::render_anim_video(
+                &state.scene, clip_opt.as_ref(), turntable, frames, fps, speed, view, yaw, pitch,
+                mode, lighting, show_skeleton, ao_rays, w, h, qp, &resolved
+            )?;
+            if !warnings.is_empty() {
+                info["warnings"] = json!(warnings);
+            }
+            Ok(ExecResult { json: info, png_bytes: None })
+        }
+
+        // ==================== EXPORT (.glb / .obj / .stl) ====================
+        "export" => {
+            let path_str = s1(cmd.get("path"), "");
+            if path_str.is_empty() { return Err("export requires path".into()); }
+            let path = resolve_write_path(state, path_str, false)?;
+            let fmt = s1(cmd.get("format"), "").to_ascii_lowercase();
+            let ext = if !fmt.is_empty() {
+                fmt
+            } else {
+                path.extension().and_then(|s| s.to_str()).unwrap_or("glb").to_ascii_lowercase()
+            };
+            let bake_pose = b1(cmd.get("bake_pose"), false);
+            let mut warnings: Vec<String> = Vec::new();
+            let has_active_pose = !state.scene.active_pose.is_empty();
+            let has_active_morphs = state.scene.parts.values().any(|p| p.mesh.morph_weights.values().any(|&w| w.abs() > 1e-6));
+            match ext.as_str() {
+                "obj" => export_obj(&path, &state.scene)?,
+                "stl" => export_stl(&path, &state.scene)?,
+                "glb" => {
+                    if bake_pose && (has_active_pose || has_active_morphs) {
+                        let mut posed = crate::rig::evaluate_scene_deforms(&state.scene).unwrap_or_else(|| state.scene.clone());
+                        // Strip rig/skins/animations AND morph targets/weights from the baked copy so downstream glTF
+                        // engines NEVER double-apply already-baked skeletal poses OR active morph targets!
+                        posed.rig = None;
+                        posed.active_pose.clear();
+                        posed.animations.clear();
+                        for part in posed.parts.values_mut() {
+                            part.mesh.skin_joints.clear();
+                            part.mesh.skin_weights.clear();
+                            part.mesh.morph_targets.clear();
+                            part.mesh.morph_weights.clear();
+                        }
+                        export_glb(&path, &posed)?;
+                    } else {
+                        if has_active_pose {
+                            warnings.push("scene has an active pose; glTF/GLB exports rest-pose geometry with rig and animation clips (pass bake_pose=true or export .obj to freeze posed vertices)".into());
+                        }
+                        export_glb(&path, &state.scene)?;
+                    }
+                }
+                other => return Err(format!("unsupported export format '{other}' (expected glb, obj, or stl)")),
+            }
+            let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true,
+                    "cmd": "export",
+                    "format": ext,
+                    "path": path.display().to_string(),
+                    "bytes": size_bytes,
+                    "verts": state.scene.total_verts(),
+                    "tris": state.scene.total_tris(),
+                    "warnings": warnings,
+                    "op_ms": ms(t0),
+                }),
+                png_bytes: None,
+            })
+        }
+
+        _ => Err(format!("unknown command: {action}")),
+    }
+}
+
+fn ms(t0: Instant) -> f64 {
+    (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0
+}
+
+fn round3(v: f32) -> f32 {
+    (v * 1000.0).round() / 1000.0
+}

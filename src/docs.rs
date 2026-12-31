@@ -1,0 +1,353 @@
+use serde_json::{Value, json};
+
+/// Compact startup instructions (< 1,100 chars — fits well inside Claude Code's 4,096-char Contract Zone).
+pub const MCP_INSTRUCTIONS: &str = "karv 3D modeling, sculpting, PBR, rigging & animation studio (stylized low-poly to photorealistic AAA assets & full dioramas).
+
+Coordinates: right-handed Y-up, meters, +Z faces camera, +X=viewer right, -X=viewer left, Y=0 ground, yaw>0 orbits toward +X.
+Batch modeling runs fastest via karv_script (`import karv`; isolated Python 3, 512MB/120s, atomic rollback on error).
+Relative paths in save/export/out resolve inside projects_dir under MCP.
+
+Progressive docs (call on demand instead of guessing parameters):
+- karv_docs(topic='index') -> list topics (workflow, modeling, hardsurface, sculpt, materials, lighting, reference, rigging, animation, morphs, export, script)
+- karv_docs(topic='<name>') -> focused guide + examples for that area
+- karv_docs(query='<keyword>') or karv_docs(cmd='<command>') -> exact parameter schemas
+- Inside Python scripts: karv.docs(topic=..., query=..., cmd=...) or karv.schema(cmd).";
+
+/// Full guide text (returned by `karv guide` / `docs(topic="workflow")`).
+pub const GUIDE_TEXT: &str = "karv 3D modeling, sculpting, PBR, rigging & animation studio (CLI + HTTP daemon + MCP + sandboxed Python 3).
+Supports any fidelity: stylized low-poly, high-res organic characters, hard-surface vehicles/weapons/architecture, and full game-ready dioramas.
+
+Coordinates: right-handed Y-up, meters, +Z faces camera, +X=viewer right, -X=viewer left, Y=0 ground, yaw>0 orbits toward +X.
+new keeps loaded ref image (clear_ref=true to drop) and saved script prelude (clear_prelude=true to clear), while resetting scene parts, calibration, camera, and traces.
+
+Reference-Guided Workflow:
+1. new(name) -> ref_set(path) -> plan_set(stages=[...])
+2. ref_measure() + ref_palette(count=16) + ref_grid(divisions=10)
+3. ref_calibrate(height=2.0) -> ref_analyze(width=640, height=640)
+4. ref_solve_camera(ground_ellipse | pairs | part_pairs | auto) + ref_unproject(x, y, plane_z|plane_y|plane_x|depth|part)
+5. ref_ruler / ref_trace_seed -> ref_trace_set / ref_trace_edit -> ref_trace_to_3d(build=true)
+6. Build & refine per part -> part_compare / ref_compare(align='camera'|'bbox') -> approve_part / lock_part
+7. Materials & lighting -> set_material + paint_fill + paint_wear + uv_unwrap -> inspect(mode='studio', lighting=...)
+8. Morphs, Rigging & Animation -> morph_save/set -> rig_template + rig_bind_part/rig_auto_bind/rig_skin_part -> anim_preset/anim_keyframe -> anim_sheet (visual 8-12 frame strip + diagnostics)
+9. Export -> export(path='.glb'|'.obj'|'.stl')
+
+Call docs(topic=...) for focused guides: workflow, modeling, hardsurface, sculpt, materials, lighting, reference, rigging, animation, morphs, export, script.
+Call docs(query='...') or schema(filter='cmd') for exact command parameters.";
+
+const TOPIC_DOCS: &[(&str, &str)] = &[
+    ("workflow", GUIDE_TEXT),
+    ("modeling", "Organic & Procedural Mesh Modeling:
+- Primitives: add_part(name, kind='icosphere'|'box'|'cylinder'|'cone'|'torus'|'strand'|'lathe'|'extrude'|'hollow_frame'|'gem'|'loft').
+  box: size=full extents [w,h,d], half=half-extents. icosphere: radius, subdiv(0=20f, 1=80f, 2=320f, 3=1280f).
+- Loft: loft(name, rings=[[y,rx,rz,cx?,cz?,flat_front?,twist_deg?,sq?],...] OR rings=[[[x,y,z],...],...], sides=16, flat=bool).
+- Shortcuts: tube(name, points, radius), ribbon(name, points, width, thickness), spike(name, base, tip, r_base, r_tip, bend?), mirror_part(part, to?, axis='x').
+- SDF Clay: clay_init -> clay_add(op='smooth_union'|'subtract'|..., shape='sphere'|'ellipsoid'|'capsule'|'rbox'|'tube'|'plane', blend, mirror_x) -> clay_build(res=32..160, flat=bool).
+- Surface Placement & Dioramas: place_on(part, target, point|ray_from+ray_dir, align_normal=true, sink=0.0) snaps onto exact BVH normal; scatter_on(part, target, prefix, count<=500, min_dist, scale_range) scatters props/foliage/rocks.
+- Check seating: measure_gap(part, target) -> min_gap_m, penetrating_ratio, status ('flush'|'floating_gap'|'deep_clip').
+- Shading: shade(part|'all', flat=false) enables smooth vertex normals in BOTH shaded and studio PBR modes."),
+
+    ("hardsurface", "Hard-Surface & Architectural Modeling (Vehicles, Weapons, Buildings, Props):
+- boolean(part, other, op='union'|'subtract'|'intersect', res=48..160, smooth_k=0.0, decimate_tris?, keep_dense=false, keep_other=false): solid 3D CSG preserving colors with auto planar-safe simplification.
+- bevel(part, width=0.015, segments=1..4, angle_deg=32, clamp_overlap=true): smooth quadratic fillets on sharp edges for photorealistic catchlights.
+- shell(part, thickness=0.02, offset=-1..+1): solidifies thin panels/fenders/clothing/glass with stitched boundary rims.
+- inset_extrude(part, faces[]? | dir+angle_deg+center+radius, inset=0.15, extrude=0.04, individual=false): recessed windows, doors, grilles, vents, armor seams.
+- subdivide(part, levels=1..4, smooth=true, crease_angle_deg=35): Loop subdivision preserving sharp creases, face_colors, and skin weights.
+- array(part, to?, count=1..256, offset?, rotate_deg?, radial_axis?, radial_center?, radial_angle_deg=360): bolts, wheel spokes, stairs, windows, colonnades.
+- extrude(name, polygon=[[x,y],...], depth, bevel) + hollow_frame(name, width, height, thickness, depth, sides)."),
+
+    ("sculpt", "Sculpting, Painting, Deformers & Micro-Detail:
+- sculpt(part, brush='grab'|'inflate'|'deflate'|'smooth'|'flatten'|'pinch'|'crease'|'stroke'|'noise'|'paint'|'paint_fill'|'paint_faces'|'bend'|'twist'|'taper'|'squash'|'shear', pos, radius, delta/amount/strength, sym='x'|'y'|'z', falloff).
+- paint / paint_fill / paint_faces(part|parts[]|'all', color, color2?, mix_mode='random'|'noise'|'height'|'radial'|'normal'|'checker', jitter, faces[]?, pos+radius?, box_min/max?, normal_dir?).
+- displace_detail(part, detail_type='rock'|'concrete'|'skin_pores'|'fabric_weave'|'leather_grain'|'wood_grain'|'brushed_metal'|'carbon_fiber'|'asphalt'|'brick'|'water_ripples'|'scales', scale, strength, seed): geometric 3D micro-displacement.
+- Lattice FFD: lattice_init(part, nx, ny, nz) -> inspect(lattice=true) -> lattice_move(part, id, delta, sym_x) -> lattice_bake.
+- Surface Handles: handles_init(part, count) -> inspect(handles=true) -> handle_move(part, id, along_normal|delta, radius).
+- Conform/Wrap: conform(part, target, mode='decal'|'project'|'closest', surface_offset) / wrap_band(name, target, y, height, thickness).
+- Direct vertex edit: move_verts(part, ids[], delta, sym_x)."),
+
+    ("materials", "AAA PBR Materials, Painting & Weathering:
+- set_material(part|parts[]|group|'all', preset=..., metallic, roughness, roughness_var, clearcoat, clearcoat_roughness, subsurface, sheen, opacity, ior, emissive, emissive_strength, bump_type, bump_scale, bump_strength, double_sided).
+  Presets: matte, metal, steel, chrome, gold, brass, brushed_metal, car_paint, metallic_paint, carbon_fiber, fabric, fur, leather, skin, realistic_skin, hair, plastic, porcelain, rubber, tire, wood, stone, concrete, asphalt, wet_asphalt, brick, foliage, glass, water, gem, eye, emissive.
+  bump_type (real-time 3D raytraced micro-normals + auto-baked into .glb normal/roughness PNG textures!): none, skin_pores, fabric_weave, leather_grain, wood_grain, brushed_metal, concrete, rock, carbon_fiber, asphalt, brick, water_ripples, scales.
+- paint_fill(part|parts[]|'all', color, color2, mix_mode='random'|'noise'|'height'|'radial'|'normal'|'checker', jitter=0.015..0.035, faces[]?, box_min/max?, normal_dir?).
+- paint_wear(part|'all', cavity_color, cavity_strength, edge_color, edge_strength): automatic curvature-based edge-wear + crevice grime/AO.
+- uv_unwrap(part|'all', mode='box'|'planar'|'cylindrical'|'spherical', scale=1.0): generates TEXCOORD_0."),
+
+    ("lighting", "Inspection, PBR Studio Raytracer & Cinematic Lighting:
+- inspect(mode='shaded'|'studio'|'clay'|'flat'|'wire'|'normal'|'depth'|'zones'|'diff', sheet=bool, view='hero'|'front'|'back'|'left'|'right'|'top'|'angle'|'ref', yaw?, pitch?, fov_deg?, zoom_part?, zoom_box?, only_part?, parts[]?, exclude_groups[]?, skeleton=bool, width, height, out?).
+- Studio PBR raytracer (works on both single views AND sheet=true 6-panel turnarounds): real cross-part AO, soft shadows, GGX + dual-lobe clearcoat, 1-bounce BVH reflections (chrome/car paint), multi-interface Snell refraction (glass/water), footprint-filtered 3D procedural bump, SSS wrap, sheen, emissive, ACES tone mapping.
+- lighting presets: 'studio' (default Cycles softbox), 'daylight'/'miami' (coastal sun + azure sky), 'sunset' (golden hour), 'night_neon' (dark cyan+magenta neon rim + glowing emissives), 'dramatic' (high-contrast dark hero showcase).
+- Resolution: up to 2048x2048 inline, or up to 4096x4096 when saving to disk via out. Aspect-preserving clamps emit warnings."),
+
+    ("reference", "Reference Image Measurement, Camera Solving & Comparison:
+- ref_set(path) -> ref_measure() + ref_palette(count=16) + ref_grid(divisions=10) + ref_pick(x, y).
+- ref_calibrate(height=2.0) -> ref_analyze() [4-panel: grid|edges|normals|depth] -> ref_ruler(p0, p1 | spans, bg='photo'|'quad').
+- ref_solve_camera(pairs[[u,v,x,y,z]] | part_pairs[[u,v,part]] | ground_ellipse[cx,cy,rx,ry] | auto silhouette fit) saves scene.ref_camera.
+- ref_unproject(x, y, plane_z|plane_y|plane_x|depth|part) converts reference pixels to 3D world coords.
+- Vector traces: ref_trace_seed -> ref_trace_set / ref_trace_edit(move, delete, insert, verified=true) -> ref_trace_view -> ref_trace_to_3d(kind='loft_sym'|'extrude'|'strand', build=true).
+- Compare: part_compare(only_part|parts[], ref_crop?) and ref_compare(align='camera'|'bbox', mask?, shadow_reject=true) -> silhouette IoU + regional IoU + color_score."),
+
+    ("rigging", "Two-Tier Game-Ready Skeletal Rigging:
+- rig_template(preset='humanoid'|'chibi'|'biped'|'quadruped'|'humanoid_fingers'|'chibi_fingers', auto_fit=true, fingers=false, floor_y?) creates skeleton fitted to the character's primary body cluster (auto-excludes ground slabs & floating side props, works at any character scale, measures real arm/leg stance; fingers=true adds 20 articulated finger bones on L/R hands).
+- TIP: Always give parts descriptive names or groups (head, torso, boots, goggles, island) for 100% deterministic auto-binding and pedestal separation. Rig uses anatomical standard left/right (+X = _L character left, -X = _R character right; matches Blender/Mixamo/Unity).
+- Custom bones: rig_add_bone(name, parent?, head[x,y,z], tail[x,y,z]), rig_remove_bone(name), rig_list().
+- Tier 1 (Rigid per-part binding — ideal for hair, goggles, eyes, boots, props, armor):
+  rig_bind_part(part|parts[]|group, bone) OR rig_auto_bind(mode='rigid'|'auto', only_unbound=false, floating_parts[]?).
+- Tier 2 (Smooth skinning focused at joints — shoulder/elbow/hip/knee/neck/waist for continuous meshes):
+  rig_skin_part(part, mode='joints'|'smooth', joint_radius=0.18, bones[]?) + surgical rig_set_weights(part, bone, verts[]|center+radius, weight).
+- Verify visually: inspect(skeleton=true) draws posed bones & joints on top of mesh (works in shaded & studio).
+- Posing: pose_set(bone, rot_deg, pos?, scale? | poses:{...}), pose_reset()."),
+
+    ("animation", "Animation Cycles, Visual Contact Sheets & Automated 3D QA:
+- Ready parametric cycles: anim_preset(preset='idle'|'walk'|'run'|'jump'|'wave'|'attack'|'celebrate', name?, duration?, stride=1.0, arm_swing=1.0, bounce=1.0, lean=0.0, fps=24).
+- Custom clips: anim_create(name, duration, fps=24, looping=true) -> anim_keyframe(clip, time, bone, rot_deg, pos?, scale? | keyframes:[...]). Manage via anim_list() / anim_delete(clip).
+- Visual Contact Sheet (never animate blind!): anim_sheet(clip, frames=8..12, view='hero'|'right', yaw?, pitch?, mode='shaded'|'studio', skeleton=bool, floor_y?, width=260, height=260, out?) renders all frames in ONE PNG with timestamps, red error badges, and full diagnostics.
+- Fast Video Export (100% self-contained compressed H.264 Constrained Baseline MP4 or GIF89a, zero external ffmpeg): anim_video(clip?, turntable=bool, frames=24, fps=24, speed=1.0, qp=22, mode='shaded'|'studio', lighting='studio', skeleton=bool, width=480, height=480, out='walk.mp4'|'walk.gif') plays clips at real-time speed (looping clips repeat automatically!) and returns path + MCP resource_link.
+- Automated QA (anim_diagnose / anim_sheet): checks FLOOR_PENETRATION (exact frame, part & cm depth), FLOATING_CYCLE, LOOP_SEAM_POP, EXTREME_JOINT_ANGLE, KNEE_HYPEREXTENSION, MESH_SELF_CLIP."),
+
+    ("morphs", "Morph Targets / Blendshapes (Facial Expressions, Damage, Muscle Flex):
+- Workflow A (snapshot): snapshot('rest') -> sculpt/move_verts expression on part -> morph_save(part, name='smile', base_snapshot='rest', restore_base=true).
+- Workflow B (target part): morph_save(part, name='smile', target_part='head_smile').
+- Activate: morph_set(part, name='smile', weight=0.8) or morph_set(part, weights={'smile':0.8, 'blink':0.5}).
+- Inspect: morph_list(part). Active weights render automatically in shaded/studio AND export to glTF 2.0 primitives[0].targets + weights."),
+
+    ("export", "Game-Engine Export (.glb / .obj / .stl):
+- export(path='model.glb'|'model.obj'|'model.stl', format?, bake_pose=false).
+- Active poses: by default `.glb` exports rest-pose geometry with the skeletal rig and animations (warning if a pose is active). Pass `bake_pose=true` to freeze the current active pose into static `.glb` geometry (rig stripped to prevent double-transform).
+- glTF 2.0 (.glb) exports:
+  * Deduplicated PBR materials (baseColorFactor, metallic, roughness, alphaMode BLEND, emissiveFactor) + Khronos extensions (KHR_materials_clearcoat, KHR_materials_sheen, KHR_materials_ior, KHR_materials_emissive_strength).
+  * Automatically baked seamless 256x256 PNG normalTexture + metallicRoughnessTexture embedded in BIN buffer whenever bump_type or roughness_var is used, plus TEXCOORD_0.
+  * Morph targets (primitives[0].targets + weights + targetNames).
+  * Full skeletal rig (bone nodes — prefixed `bone_<name>` when a bone name collides with a mesh part name — skins[0] inverseBindMatrices, JOINTS_0 UNSIGNED_SHORT, WEIGHTS_0 FLOAT for both smooth-skinned and rigidly bound parts) and animations[] (LINEAR quaternion rotation + translation + scale)."),
+
+    ("script", "In-Process Python 3 Scripting (`karv_script` / `karv run file.py` / `karv eval`):
+- `import karv` exposes every command as `karv.<cmd>(...)` plus `karv.exec({...})`, `karv.docs(...)`, `karv.schema(cmd)`.
+- Use set_prelude(code) / get_prelude() to persist reusable Python helper functions across calls (skip with no_prelude=true).
+- Isolated sandbox (no OS/file/net access; reflection builtins like dir()/vars() are omitted — use karv.schema()/karv.docs() for introspection). Limits: 512 MB RAM, 256 recursion depth, 250k `karv.*` engine calls, 120s turn. Atomic scene rollback on any error."),
+];
+
+/// Progressive-disclosure documentation lookup & search (returns compact targeted results).
+pub fn query_docs(topic: Option<&str>, query: Option<&str>, cmd: Option<&str>) -> Value {
+    let schemas = schema_json();
+    let smap = schemas.as_object().unwrap();
+
+    if let Some(c) = cmd.filter(|s| !s.is_empty()) {
+        let key = c.trim();
+        if let Some(v) = smap.get(key) {
+            return json!({ "ok": true, "cmd": "docs", "command": key, "schema": v });
+        }
+        // Fallback substring match on command name & topics (consistent shape with docs --query)
+        let q = key.to_ascii_lowercase();
+        let mut hits = serde_json::Map::new();
+        for (k, v) in smap {
+            if k.to_ascii_lowercase().contains(&q) {
+                hits.insert(k.clone(), v.clone());
+            }
+        }
+        let topic_hits: Vec<String> = TOPIC_DOCS.iter()
+            .filter(|&&(tn, _)| tn.to_ascii_lowercase().contains(&q))
+            .map(|&(tn, _)| tn.to_string())
+            .collect();
+        if hits.is_empty() && topic_hits.is_empty() {
+            return json!({
+                "ok": false,
+                "cmd": "docs",
+                "error": format!("unknown command '{key}'"),
+                "query": key,
+                "matching_topics": topic_hits,
+                "matching_commands": hits
+            });
+        }
+        return json!({
+            "ok": true,
+            "cmd": "docs",
+            "query": key,
+            "matching_topics": topic_hits,
+            "matching_commands": hits
+        });
+    }
+
+    if let Some(q_raw) = query.filter(|s| !s.is_empty()) {
+        let q = q_raw.trim().to_ascii_lowercase();
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        let mut cmd_hits = serde_json::Map::new();
+        for (k, v) in smap {
+            let hay = format!("{} {}", k, v.as_str().unwrap_or("")).to_ascii_lowercase();
+            if terms.iter().all(|t| hay.contains(t)) {
+                cmd_hits.insert(k.clone(), v.clone());
+            }
+        }
+        let mut topic_hits: Vec<String> = Vec::new();
+        for &(tn, body) in TOPIC_DOCS {
+            let hay = format!("{tn} {body}").to_ascii_lowercase();
+            if terms.iter().all(|t| hay.contains(t)) {
+                topic_hits.push(tn.to_string());
+            }
+        }
+        return json!({
+            "ok": true,
+            "cmd": "docs",
+            "query": q_raw,
+            "matching_topics": topic_hits,
+            "matching_commands": cmd_hits,
+            "hint": "Call docs(topic='<name>') for full topic guide."
+        });
+    }
+
+    let t = topic.unwrap_or("index").trim().to_ascii_lowercase();
+    if t.is_empty() || t == "index" || t == "list" || t == "topics" {
+        let topics: Vec<&str> = TOPIC_DOCS.iter().map(|&(k, _)| k).collect();
+        return json!({
+            "ok": true,
+            "cmd": "docs",
+            "topics": topics,
+            "command_count": smap.len(),
+            "usage": "Call docs(topic='<topic>') for focused guide, docs(query='<keyword>') to search, or docs(cmd='<name>') for exact parameters."
+        });
+    }
+    for &(tn, body) in TOPIC_DOCS {
+        if tn == t {
+            return json!({ "ok": true, "cmd": "docs", "topic": tn, "doc": body });
+        }
+    }
+    // Check if user passed a command name into `topic`
+    if let Some(v) = smap.get(&t) {
+        return json!({ "ok": true, "cmd": "docs", "command": t, "schema": v });
+    }
+    let topics: Vec<&str> = TOPIC_DOCS.iter().map(|&(k, _)| k).collect();
+    json!({ "ok": false, "error": format!("unknown topic '{t}'"), "available_topics": topics })
+}
+
+pub fn schema_json() -> Value {
+    let entries: &[(&str, &str)] = &[
+        ("docs", "topic?('index'|'workflow'|'modeling'|'hardsurface'|'sculpt'|'materials'|'lighting'|'reference'|'rigging'|'animation'|'morphs'|'export'|'script'), query?, cmd? -> progressive-disclosure docs & search"),
+        ("guide", "no args -> workflow, coordinates, overview"),
+        ("schema", "filter? (aliases: cmd, command, name) -> parameter schema map or single entry"),
+        ("set_prelude", "code, append(false) -> save persistent Python helper prelude prepended to subsequent script runs"),
+        ("get_prelude", "no args -> returns current saved Python prelude"),
+        ("new", "name (positional or --name), clear_ref(false), clear_prelude(false)"),
+        ("open", "path (.karv.json) -> loads scene"),
+        ("save", "path? -> writes .karv.json (relative paths resolve inside projects_dir under MCP)"),
+        ("list_projects", "no args -> projects[] in projects_dir"),
+        ("stats", "no args -> scene stats, bbox, part counts, undo_depth, redo_depth, snapshots[]"),
+        ("undo", "steps(1) -> restores previous undo snapshot"),
+        ("redo", "steps(1) -> reapplies undone state"),
+        ("snapshot", "name -> saves named in-memory checkpoint"),
+        ("restore", "name -> restores named checkpoint"),
+        ("snapshots", "no args -> saved checkpoint names[]"),
+        ("list_parts", "no args -> {ok, count, parts: [{name, group, verts, tris, approved, min, max}]}"),
+        ("delete", "part (rejected if locked)"),
+        ("rename", "part, to, overwrite(false) (rejected if locked)"),
+        ("visible", "part, visible(bool)"),
+        ("shade", "part ('all'|'*'|name), flat(bool) | smooth(bool) | mode('flat'|'smooth')"),
+        ("lock_part", "part, lock(true|false) -> locks/unlocks part"),
+        ("group_visible", "group, visible(bool), solo(bool)"),
+        ("solo_group", "group"),
+        ("bake_ao", "part('all'|name), strength(0.03), radius?"),
+        ("approve_part", "part, iou?, advance(true), lock(false)"),
+        ("stage_status", "no args -> current_stage, stages[], approved_parts{}"),
+        ("plan_set", "stages[]"),
+        ("measure_gap", "part, target -> BVH-accelerated min_gap_m, p10_gap_m, max_gap_m, penetrating_ratio, status (alias: contact)"),
+        ("contact", "part, target -> alias for measure_gap: BVH-accelerated min_gap_m, p10_gap_m, max_gap_m, penetrating_ratio, status"),
+        ("clay_init", "part"),
+        ("clay_add", "part, id, shape(sphere|ellipsoid|capsule|rbox|cylinder|torus|tube|plane), op(smooth_union|union|smooth_subtract|subtract|smooth_intersect|intersect|keep_above|keep_below), center/pos/point, radii, half(half-extents), size(full-extents), radius, major, minor/thickness, bevel, rot/rotate_deg, a, b, r_a, r_b, normal, points[[x,y,z,r]], blend, mirror_x, color, noise_amp, noise_freq, build?, res?"),
+        ("clay_remove", "part, id"),
+        ("clay_build", "part, res(12..192), project_iters(2), smooth_iters(0), decimate_tris?, flat(true)"),
+        ("add_part", "name, kind(icosphere|box|cylinder|cone|torus|strand|lathe|extrude|hollow_frame|gem|loft), pos, rot, scale, size, half, radius, major/radius & minor/thickness (torus), r_bot, r_top, height, width, depth, bevel, thickness, sides, segs, subdiv, rings, points, profile, polygon, cap_bottom, cap_top, samples, closed, flat_front, twist_deg, up_hint, group, flat, color, mirror_x"),
+        ("loft", "name, rings[[y,rx,rz,cx?,cz?,flat_front?,twist_deg?,sq?]] OR rings[[[x,y,z],...]], sides(16), cap_bottom(true), cap_top(true), color, group, flat(true)"),
+        ("extrude", "name, polygon|points[[x,y],...], depth(0.06), bevel(0.01), pos, rot, color, group, flat(true)"),
+        ("lathe", "name, profile[[r,y],...], sides(16), cap_bottom(true), cap_top(true), pos, rot, color, group, flat(true)"),
+        ("hollow_frame", "name, width, height, thickness, depth, sides(4|8), pos, rot, color, group, flat(true)"),
+        ("gem", "name, radius, height, sides(8), rings(2), pos, rot, color, group, flat(true)"),
+        ("tube", "name, points[[x,y,z]|[x,y,z,r]|[x,y,z,rx,ry,twist?]], radius(0.025), rx?, ry?, sides(8), samples?, profile('circle'), closed(false), cap_start, cap_end, up_hint?, color, group, flat(true), mirror_x(false)"),
+        ("ribbon", "name, points[[x,y,z]|[x,y,z,w,t,twist?]], width(0.05), thickness(0.012), samples?, twist_deg(0), closed(false), up_hint?, color, group, flat(true), mirror_x(false)"),
+        ("spike", "name, base[x,y,z], tip[x,y,z], r_base(0.045), r_mid?, r_tip(0.002), width?, thickness?, mid[x,y,z]?, bend[dx,dy,dz]?, samples(6), sides(5), profile('blade'), twist_deg(0), up_hint?, color, group, flat(true), mirror_x(false)"),
+        ("mirror_part", "part, to?(auto _L<->_R or _mirror), axis('x'|'y'|'z'), color?, group?, overwrite(true)"),
+        ("set_material", "part|parts[]|group|'all', preset?(matte|metal|steel|chrome|gold|brass|brushed_metal|car_paint|metallic_paint|carbon_fiber|fabric|fur|leather|skin|realistic_skin|hair|plastic|porcelain|rubber|tire|wood|stone|concrete|asphalt|wet_asphalt|brick|foliage|glass|water|gem|eye|emissive), color?, use_preset_color?(false), metallic?, roughness?, roughness_var?, clearcoat?, clearcoat_roughness?, subsurface?, sheen?, opacity?, ior?, emissive?, emissive_strength?, bump_type?(none|skin_pores|fabric_weave|leather_grain|wood_grain|brushed_metal|concrete|rock|carbon_fiber|asphalt|brick|water_ripples|scales), bump_scale?, bump_strength?, double_sided? (note: gold/brass/chrome adjust PBR response; pass use_preset_color=true or color to tint albedo)"),
+        ("boolean", "part (or a), other (or b), op('union'|'subtract'|'intersect'), to? (keeps source part when to != part), res(48), smooth_k(0.0), decimate_tris?, keep_dense(false), keep_other(false), flat?, color?, group?"),
+        ("bevel", "part, width(0.015), segments(2; 1..4), angle_deg(32.0), clamp_overlap(true)"),
+        ("shell", "part, thickness(0.02), offset(0.0; -1 inward..+1 outward) -> solidifies thin panels with stitched rim"),
+        ("inset_extrude", "part, faces[]? | (dir[x,y,z]?, angle_deg(35), center?, radius?), inset(0.15), extrude(0.04), individual(false)"),
+        ("array", "part, to?, count(4; 1..256), offset[dx,dy,dz]?, rotate_deg[rx,ry,rz]?, radial_axis('x'|'y'|'z')?, radial_center[x,y,z]?, radial_angle_deg(360)"),
+        ("uv_unwrap", "part|'all', mode('box'|'planar'|'cylindrical'|'spherical'), scale(1.0) -> generates TEXCOORD_0"),
+        ("paint_wear", "part|'all', cavity_color('#100d0d'), cavity_strength(0.38), edge_color('#d1d6db'), edge_strength(0.28) -> curvature edge-wear & crevice grime"),
+        ("displace_detail", "part, detail_type(skin_pores|fabric_weave|leather_grain|wood_grain|brushed_metal|concrete|rock|carbon_fiber|asphalt|brick|water_ripples|scales), scale(12.0), strength(0.012), seed(1)"),
+        ("place_on", "part, target, point[x,y,z]? | (ray_from[x,y,z]+ray_dir[x,y,z]), align_normal(true), up_axis('y'), sink(0.0), offset(0.0), scale(1.0), spin_deg(0.0)"),
+        ("scatter_on", "part(template), target, prefix?, count(12; 1..500), seed(1), min_dist(0.05), scale_range[0.85,1.15], yaw_jitter_deg(180), align_normal(true), up_axis('y'), normal_min_y(0.35), sink(0.0), offset(0.0), group?"),
+        ("morph_save", "part, name, target_part? | base_snapshot?, restore_base(true) -> stores named blendshape delta"),
+        ("morph_set", "part, name+weight(typical 0..1; overshoot/negative allowed) OR weights:{'name':w}"),
+        ("morph_list", "part -> morph target names and current weights"),
+        ("rig_template", "preset('humanoid'|'chibi'|'biped'|'quadruped'|'humanoid_fingers'|'chibi_fingers'), auto_fit(true), fingers(false), floor_y? -> creates skeleton fitted to primary body cluster (fingers=true adds 5-finger articulated hands)"),
+        ("rig_add_bone", "name, parent?, head[x,y,z], tail[x,y,z], roll_deg(0.0)"),
+        ("rig_remove_bone", "name"),
+        ("rig_list", "no args -> bones[], part_bindings{}, skinned_parts[], animations[]"),
+        ("rig_transform", "translate?, rotate_deg?, scale?, pivot? -> move/rotate/scale all rig bones together"),
+        ("rig_bind_part", "part|parts[]|group, bone('' to unbind) -> rigid per-part attachment"),
+        ("rig_auto_bind", "mode('rigid'|'auto'), joint_blend(0.14), include_base(false), only_unbound(false), floating_parts[]? -> semantic + spatial auto-binding"),
+        ("rig_skin_part", "part, mode('joints'|'smooth'), joint_radius(0.18), bones[]? -> smooth skinning weights (JOINTS_0/WEIGHTS_0)"),
+        ("rig_set_weights", "part, bone, verts[]? | (center+radius), weight(1.0)"),
+        ("pose_set", "bone+rot_deg/pos/scale OR poses:{'bone':{'rot_deg':[...]}}, clear(false)"),
+        ("pose_reset", "no args -> clears active pose back to rest"),
+        ("anim_create", "name, duration(1.0), fps(24.0), looping(true)"),
+        ("anim_keyframe", "clip, time, bone, rot_deg[rx,ry,rz], pos?, scale? OR keyframes:[...]"),
+        ("anim_preset", "preset('idle'|'walk'|'run'|'jump'|'wave'|'attack'|'celebrate'), name?, duration?, stride?, arm_swing?, bounce?, lean?, height?, fps(24)"),
+        ("anim_list", "no args -> clips[]"),
+        ("anim_delete", "clip"),
+        ("anim_diagnose", "clip, floor_y? -> checks FLOOR_PENETRATION, FLOATING_CYCLE, LOOP_SEAM_POP, EXTREME_JOINT_ANGLE, KNEE_HYPEREXTENSION, MESH_SELF_CLIP"),
+        ("anim_sheet", "clip, frames(8; 4..16), view('hero'|'right'|...), yaw?, pitch?, mode('shaded'|'studio'), skeleton(false), floor_y?, width(260), height(260), out? -> multi-frame PNG + diagnostics"),
+        ("anim_video", "clip? | turntable(false), frames(2..240; default 24), fps(24), speed(1.0), qp(22), view('hero'), yaw?, pitch?, mode('shaded'|'studio'), lighting('studio'), skeleton(false), ao_rays(8), width(480), height(480), out('clip.mp4'|'clip.gif') -> real-time compressed pure-Rust faststart H.264 MP4 or GIF89a + MCP resource_link"),
+        ("turntable", "out('turntable.mp4'|'.gif'), frames(36), fps(24), mode('shaded'|'studio'), lighting, yaw?, pitch?, width(480), height(480) -> 360-degree orbit video"),
+        ("duplicate", "part, to, offset[dx,dy,dz]?, rot?, scale?, mirror_x?, mirror_y?, mirror_z?, color?, group?, overwrite(false)"),
+        ("merge", "into, parts[], keep(false), weld(0.0)"),
+        ("mirror", "part, axis('x'|'y'|'z')"),
+        ("symmetrize", "part, axis('x'|'y'|'z')"),
+        ("transform", "part, translate|delta|offset[dx,dy,dz], rotate_deg|rot[rx,ry,rz], scale[sx,sy,sz]|scalar"),
+        ("recolor", "part, color"),
+        ("subdivide", "part, levels(1), smooth(true), crease_angle_deg? (preserves sharp creases + face_colors + skin weights)"),
+        ("decimate", "part, target_tris(200)"),
+        ("move_verts", "part, ids[], delta[dx,dy,dz], sym_x(bool)"),
+        ("conform", "part, target, mode(decal|project|closest), dir([0,0,-1]), surface_offset|offset(scalar), strength(1.0)"),
+        ("conform_group", "parts[], target, dir([0,0,-1]), surface_offset|offset(scalar), layer_step"),
+        ("wrap_band", "name, target, y, height, thickness, sides, surface_offset|offset(scalar), tilt_x_deg, color"),
+        ("group_transform", "group|parts[], translate, rot, scale, pivot"),
+        ("lattice_init", "part, nx(3), ny(3), nz(3)"),
+        ("lattice_move", "part, id+delta[dx,dy,dz] OR moves:[{id,delta}], sym_x(bool)"),
+        ("lattice_bake", "part"),
+        ("handles_init", "part, count(12)"),
+        ("handles_list", "part"),
+        ("handle_move", "part, id, along_normal|delta[dx,dy,dz], radius, sym?, falloff?"),
+        ("sculpt", "part, brush(grab|inflate|deflate|smooth|flatten|pinch|crease|stroke|noise|paint|paint_fill|paint_faces|bend|twist|taper|squash|shear), pos, radius, delta, amount, strength, angle_deg, axis, iters, points, sym(x|y|z), falloff (stroke/crease: +strength carves inward, -strength raises outward)"),
+        ("paint_fill", "part|parts[]|'all', color, color2, mix_mode(random|noise|height|radial|normal|checker), jitter, hue_jitter, sat_jitter, noise_freq, seed, strength, faces[], per_face?, pos+radius, box_min+box_max, normal_dir+min_dot+max_dot"),
+        ("ref_set", "path -> loads PNG/JPEG reference"),
+        ("ref_pick", "x, y, [x1, y1], radius -> hex, rgb, suggested_color2_dark/light, suggested_jitter"),
+        ("ref_grid", "out?, crop[x0,y0,x1,y1]?, divisions(10), width, height, palette(bool)"),
+        ("ref_crop", "crop[x0,y0,x1,y1], out?, divisions(8), width, height"),
+        ("ref_palette", "count(12) -> chroma-aware diverse foreground colors[]"),
+        ("ref_measure", "crop? -> unified shadow-rejected fg_bbox_norm, fg_bbox_px, aspect_w_over_h, horizontal_slices[]"),
+        ("ref_contour", "crop[x0,y0,x1,y1], color?, tolerance(42), samples(24), map_box?"),
+        ("ref_calibrate", "height(2.0 meters), crop?, center_x?, unit_height?, unit_y?, reset?"),
+        ("ref_solve_camera", "pairs | part_pairs | ground_ellipse | ellipse_ratio | manual(yaw, pitch, dist, target) | auto silhouette fit(auto=true|fit_silhouette=true); optional fov_deg, ortho, fix_fov, mask, shadow_reject, apply(true), reset(false)"),
+        ("ref_unproject", "x, y (or u, v, or points) + plane_z|plane_y|plane_x|depth|part('scene'|part_name) -> 3D world [x,y,z]"),
+        ("ref_ruler", "p0, p1, label? OR spans([[x0,y0,x1,y1,label?],...] or [{p0,p1,label?}]), bg(photo|edges|normals|depth|split|quad), out?, crop?, width, height"),
+        ("ref_point", "x, y -> world [x, y]"),
+        ("ref_measure_feature", "crop, color?, tolerance(42), slices(8) -> bbox, center, radii, suggested_loft_rings[]"),
+        ("ref_analyze", "out?, crop?, width, height -> 4-panel [grid | edges | normals | depth]"),
+        ("ref_trace_seed", "name, crop, color?, tolerance(42), samples(12), closed(true), bg, out?"),
+        ("ref_trace_set", "name, points, closed(false), line_color?, verified(false), bg, crop?, width, height, out?"),
+        ("ref_trace_edit", "name, move({'0':[x,y]} | {'index':i,'point':[x,y]} | [[i,x,y],...]), insert([[i,x,y],...] | {'index':i,'point':[x,y]}), delete([i,...]), verified?, closed?, bg, crop?, width, height, out?"),
+        ("ref_trace_view", "names[]?, active?, bg, crop?, width, height, out?"),
+        ("ref_trace_to_3d", "name, kind(loft_sym|extrude|strand), z_ratio(0.88), z(0), rings(8), center_on_trace(true), build(false), part?, depth?, bevel?, radius?, profile?, sides?, flat_front?, flat?, color?"),
+        ("fit_to_ref", "part, ref_crop, color?, tolerance(42), strength(1.0), sym_x(true), scale_z(true)"),
+        ("part_compare", "only_part|parts[], ref_crop, mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, width, height"),
+        ("ref_compare", "align('auto'|'camera'|'bbox'), mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, exclude_groups[]?, exclude_parts[]?, parts[]?, width, height"),
+        ("inspect", "out?, sheet, view(hero|front|back|left|right|top|angle|ref), use_ref_camera(false), fov_deg?, zoom_part, zoom_box[6], only_part, parts[], exclude_groups[], exclude_parts[], mode(shaded|studio|clay|flat|wire|normal|depth|zones|diff), lighting(studio|daylight|miami|sunset|night_neon|dramatic), ao_rays(4..32), skeleton(false), wire, bbox, grid, rulers, handles, lattice, faces, verts, ssaa, width(<=4096 w/ out, <=2048 inline), height, verbose(false)"),
+        ("diff", "snapshot?|baseline?, out?, width, height -> before/after displacement heatmap vs last op or named snapshot"),
+        ("batch", "commands[], atomic(true), render?, sheet?, mode?, out?"),
+        ("script", "code, no_prelude(false), render?, out? (isolated Python 3 sandbox; `import karv`; 512MB, 250k karv.* calls, 120s; rolls back on error)"),
+        ("export", "path (.glb|.obj|.stl), format?, bake_pose(false) (GLB exports rest-pose + rig/skins/animations by default; bake_pose=true freezes active pose into static geometry; also exports PBR + clearcoat/sheen/IOR/emissive + baked normal/roughness maps + UVs + morph targets)"),
+    ];
+    let mut map = serde_json::Map::with_capacity(entries.len());
+    for &(k, v) in entries {
+        map.insert(k.to_string(), json!(v));
+    }
+    Value::Object(map)
+}

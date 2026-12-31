@@ -1,0 +1,13 @@
+{
+  "name": "karv",
+  "displayName": "Karv 3D",
+  "version": "1.0.0",
+  "description": "Self-contained real-time 3D sculpting, hard-surface CAD, PBR materials/lighting, skeletal rigging, morph targets, H.264 MP4/GIF animation, 1:1 reference matching, and glTF 2.0 (.glb/.obj/.stl) export.",
+  "repository": "https://github.com/italoalmeida0/karv",
+  "author": "Italo Almeida",
+  "suggestedPrompts": [
+    "Model a stylized sci-fi robot with PBR materials, a 20-bone rig, and a waving animation exported to .glb and .mp4",
+    "Sculpt a 1:1 3D character matching this reference image using camera calibration and visual QA",
+    "Create a hard-surface game prop with booleans, bevels, metallic wear, and a dramatic studio turntable"
+  ]
+}

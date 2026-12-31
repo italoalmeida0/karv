@@ -1,0 +1,29 @@
+[package]
+name = "karv"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+authors = ["Italo Almeida"]
+description = "Self-contained, real-time 3D sculpting, PBR, rigging & animation studio for AI agents (CLI + MCP + sandboxed Python 3)"
+repository = "https://github.com/italoalmeida0/karv"
+readme = "README.md"
+keywords = ["3d", "sculpting", "mcp", "pbr", "gltf"]
+categories = ["graphics", "command-line-utilities", "rendering"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+png = "0.18"
+zune-jpeg = "0.5"
+monty = "1.8.0-beta.4"
+monty-types = "1.8.0-beta.4"
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package."*"]
+opt-level = 3
+codegen-units = 16
