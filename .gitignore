@@ -6,6 +6,7 @@
 *.stl
 *.mp4
 *.gif
+!docs/assets/*.gif
 .DS_Store
 Thumbs.db
 __pycache__/
