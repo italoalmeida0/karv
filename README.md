@@ -10,15 +10,92 @@ Single binary. Zero GPU, Blender, Python, or FFmpeg dependencies. Runs in millis
 
 ---
 
-<p align="center">
-  <img src="docs/assets/explorer_bot_studio.png" alt="Karv PBR Studio render" width="38%" />
-  <img src="docs/assets/explorer_bot_rig.png" alt="Karv 6-view turnaround with 20-bone skeleton overlay" width="58%" />
-</p>
-<p align="center">
-  <img src="docs/assets/explorer_bot_wave.png" alt="Karv 8-frame animation contact sheet with automated QA" width="96%" />
-</p>
+## Made 100% by AI Agents with Karv
 
-> All renders above were generated headlessly by [`examples/explorer_bot.py`](examples/explorer_bot.py) using Karv's pure-Rust CPU raytracer, skeleton overlay, and animation QA contact sheet — in under 1 second.
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/assets/helmet_hero.png" alt="Valkyrie MK-IV Orbital Helmet — PBR Dramatic" width="100%" /><br/>
+      <b>Valkyrie MK-IV</b> — Hard-Surface PBR<br/>
+      <sub>292 parts · 78.7k tris · <code>1.2 s</code> build · <a href="examples/orbital_helmet.py">script</a></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/island_hero.png" alt="Aetheria Floating Island Diorama — PBR Sunset" width="100%" /><br/>
+      <b>Aetheria</b> — Stylized Floating Diorama<br/>
+      <sub>522 parts · 122.8k tris · <code>3.8 s</code> build · <a href="examples/floating_island.py">script</a></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/aviator_hero.png" alt="Aviator — 1:1 Reference Character + Rig + Animation" width="100%" /><br/>
+      <b>Aviator</b> — 1:1 Character + Rig & Walk<br/>
+      <sub>297 parts · 22.7k tris · 20 bones · 4 clips</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/assets/helmet_turntable.gif" alt="Valkyrie MK-IV 360° PBR Turntable" width="100%" /><br/>
+      <sub>360° PBR Dramatic Turntable</sub>
+    </td>
+    <td align="center">
+      <img src="docs/assets/island_turntable.gif" alt="Aetheria 360° PBR Sunset Turntable" width="100%" /><br/>
+      <sub>360° PBR Sunset Turntable</sub>
+    </td>
+    <td align="center">
+      <img src="docs/assets/aviator_walk.gif" alt="Aviator Walk Cycle in PBR Studio" width="100%" /><br/>
+      <sub>Rigged Walk Cycle (PBR Studio)</sub>
+    </td>
+  </tr>
+</table>
+
+> Every image and animated GIF above was rendered headlessly by Karv's pure-Rust CPU raytracer and GIF/H.264 encoder — zero GPU, zero Blender, zero external Python or FFmpeg.
+
+### Close-Ups, Lighting, Rigging & Automated Animation QA
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/assets/helmet_alt.png" alt="Valkyrie MK-IV Rear 3/4 Night Neon" width="100%" /><br/>
+      <sub><code>night_neon</code> PBR · corrugated hoses &amp; telemetry</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/island_closeup.png" alt="Aetheria Tower, Trees &amp; Waterfall Close-up" width="100%" /><br/>
+      <sub>Glazed pagoda roof, branching foliage, ferns &amp; water</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/aviator_closeup.png" alt="Aviator Face, Goggles &amp; Helmet Close-up" width="100%" /><br/>
+      <sub>1:1 reference-calibrated character &amp; floating helmet</sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/aviator_rig.png" alt="6-View Turnaround with 20-Bone Skeleton Overlay" width="100%" /><br/>
+      <sub>6-view orthographic + hero turnaround with 20-bone skeleton overlay</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/aviator_anim_sheet.png" alt="8-Frame Walk Contact Sheet with Automated QA" width="100%" /><br/>
+      <sub>8-frame animation contact sheet with automated <code>anim_diagnose</code> QA (<code>[OK]</code>, 0 warnings)</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><b>More orthographic &amp; turnaround diagnostic sheets</b></summary>
+<br/>
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/helmet_wire_sheet.png" alt="Valkyrie MK-IV 6-view turnaround" width="100%" /><br/>
+      <sub>Valkyrie MK-IV — 6-view CAD turnaround</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/island_sheet.png" alt="Aetheria 6-view turnaround" width="100%" /><br/>
+      <sub>Aetheria — 6-view diorama turnaround</sub>
+    </td>
+  </tr>
+</table>
+</details>
 
 ---
 
@@ -30,7 +107,7 @@ Karv gives AI agents an **iterative, visual sculpting workflow** designed from t
 
 - **Visual feedback on every step:** Multi-view orthographic sheets, PBR raytraced studio previews, wireframe/normal/depth/zone passes, before/after displacement heatmaps, skeleton overlays, and 8–12 frame animation contact sheets returned inline via MCP.
 - **Craftsmanship, not guesswork:** Reference-image vision suite (`ref_measure`, `ref_palette`, `ref_grid`, `ref_calibrate`, `ref_solve_camera`, `ref_unproject`, `ref_ruler`, `ref_trace_*`, `ref_compare`, `part_compare`) so agents measure proportions mathematically instead of eyeballing.
-- **Self-contained & blazingly fast:** Written in pure Rust with an embedded sandboxed Python 3 engine (`import karv`) supporting 10–500 batched geometry/material/rigging calls in ~20 ms with automatic atomic rollback on error.
+- **Self-contained & blazingly fast:** Written in pure Rust with an embedded sandboxed Python 3 engine (`import karv`) executing hundreds of batched modeling/material/rigging calls in milliseconds to ~2 seconds with automatic atomic rollback on error.
 - **Game-ready output:** Exports glTF 2.0 (`.glb`) with PBR textures/roughness/metallic/emissive, UVs, skeletons, skin weights, morph targets, and animations — plus `.obj`, `.stl`, `.gif`, and self-contained H.264 `.mp4` video.
 
 ---
@@ -42,8 +119,8 @@ Karv gives AI agents an **iterative, visual sculpting workflow** designed from t
 | **Organic & Procedural Modeling** | Primitives, explicit-ring `loft`, `lathe`, `extrude`, `tube`, `ribbon`, `spike`, `strand`, `hollow_frame`, `gem`, `conform`, `place_on`, `mirror_x`, groups, solo/lock/approve stages |
 | **Sculpting & SDF Clay** | Real-time brushes (`grab`, `inflate`, `deflate`, `smooth`, `flatten`, `crease`, `pinch`, `clay`, `noise`), metaball SDF `clay_*` with QEM decimation, FFD `lattice_*`, deformable `handles_*`, `morph_*` targets |
 | **Hard-Surface CAD** | Voxel/mesh `boolean` (`union`, `subtract`, `intersect`), `bevel`, `shell`, `inset_extrude`, linear/radial `array`, creased `subdivide`, `remesh`, `decimate` |
-| **PBR Materials & Painting** | Presets (`metal`, `gold`, `glass`, `water`, `car_paint`, `fabric`, `leather`, `skin`, `wood`, `brick`, `rock`, `emissive`, etc.), procedural bump maps, `paint_fill` (solid/jitter/noise/height/checker), `paint_wear`, `uv_unwrap` |
-| **CPU Raytracer & Diagnostics** | Interactive `shaded` rasterizer + raytraced `studio` renderer with 6 lighting presets (`studio`, `daylight`, `miami`, `sunset`, `night_neon`, `dramatic`), soft AO/shadows, reflections, refractions, skeleton overlays, and diff heatmaps |
+| **PBR Materials & Painting** | Presets (`metal`, `brushed_metal`, `gold`, `chrome`, `carbon_fiber`, `glass`, `water`, `car_paint`, `fabric`, `leather`, `skin`, `wood`, `brick`, `rock`, `emissive`, etc.), procedural bump maps, `paint_fill` (solid/jitter/noise/height/checker), `paint_wear`, `uv_unwrap` |
+| **CPU Raytracer & Diagnostics** | Interactive `shaded` rasterizer + raytraced `studio` renderer with 6 lighting presets (`studio`, `daylight`, `miami`, `sunset`, `night_neon`, `dramatic`), SSAA, 32-ray soft AO/shadows, reflections, refractions, skeleton overlays, and diff heatmaps |
 | **Skeletal Rigging** | Auto-fitted templates (`humanoid`, `humanoid_fingers`, `chibi`, `chibi_fingers`, `biped`, `quadruped`), custom bones, rigid per-part binding (`rig_auto_bind`, `rig_bind_part`), and joint-focused smooth skinning (`rig_skin_part`, `rig_set_weights`) |
 | **Animation & Video QA** | Parametric presets (`idle`, `walk`, `run`, `jump`, `wave`, `attack`, `celebrate`), custom keyframes, 8–12 frame `anim_sheet`, automated `anim_diagnose` (floor clipping, detached parts, inverted bends), and pure-Rust H.264 `.mp4` / `.gif` + `turntable` export |
 | **1:1 Reference Matching** | Reference grid, color picker, foreground palette extraction, silhouette ratio measurement, radial contour tracing, camera solving (`ground_ellipse`, `pairs`, `part_pairs`, `auto`), pixel-to-3D unprojection, IoU comparison |
@@ -63,13 +140,20 @@ cargo build --release --locked
 ./target/release/karv bench
 ```
 
-### 2. Run the showcase script (no system Python required!)
+### 2. Run the showcase scripts (no system Python required!)
 
 ```bash
+# Hard-surface orbital helmet (292 parts, 78.7k tris, ~1.2 s)
+karv run examples/orbital_helmet.py --local
+
+# Stylized floating island diorama (522 parts, 122.8k tris, ~3.8 s)
+karv run examples/floating_island.py --local
+
+# Minimal quick-start rigged bot (32 parts, ~45 ms)
 karv run examples/explorer_bot.py --local
 ```
 
-### 3. Run in Docker (Linux, ~40 MB image)
+### 3. Run in Docker (Linux, ~36 MB image)
 
 ```bash
 # Build the multi-stage image
@@ -79,8 +163,8 @@ docker build -t karv .
 docker run --rm karv --version
 docker run --rm karv bench
 
-# Run a Python script & write renders/GLB to your host folder
-docker run --rm -v "$(pwd):/workspace" karv run /workspace/examples/explorer_bot.py --local
+# Run a showcase script & write scenes/renders/GLB to your host folder
+docker run --rm -v "$(pwd):/workspace" karv run /workspace/examples/orbital_helmet.py --local
 
 # Run as an MCP server over stdio
 docker run --rm -i -v "$(pwd):/workspace" karv mcp
@@ -104,7 +188,7 @@ Add Karv to your MCP configuration:
 }
 ```
 
-A ready-to-use plugin bundle (including [`plugin/SKILL.md`](plugin/skills/karv/SKILL.md)) is provided in [`plugin/`](plugin/).
+A ready-to-use plugin bundle (including [`plugin/skills/karv/SKILL.md`](plugin/skills/karv/SKILL.md)) is provided in [`plugin/`](plugin/).
 
 ---
 
