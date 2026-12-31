@@ -14,29 +14,29 @@ use crate::modeling::eval_procedural_height_filtered;
 use crate::scene::{EmbeddedTexture, Material, SceneData};
 
 #[derive(Clone, Debug)]
-struct RtMat {
-    metallic: f32,
-    roughness: f32,
-    emissive: [f32; 3],
-    emissive_strength: f32,
-    opacity: f32,
-    ior: f32,
-    clearcoat: f32,
-    clearcoat_roughness: f32,
-    subsurface: f32,
-    sheen: f32,
-    bump_type: String,
-    bump_scale: f32,
-    bump_strength: f32,
-    roughness_var: f32,
-    double_sided: bool,
-    albedo_tex: Option<u16>,
-    mr_tex: Option<u16>,
-    normal_tex: Option<u16>,
-    emissive_tex: Option<u16>,
+pub(crate) struct RtMat {
+    pub(crate) metallic: f32,
+    pub(crate) roughness: f32,
+    pub(crate) emissive: [f32; 3],
+    pub(crate) emissive_strength: f32,
+    pub(crate) opacity: f32,
+    pub(crate) ior: f32,
+    pub(crate) clearcoat: f32,
+    pub(crate) clearcoat_roughness: f32,
+    pub(crate) subsurface: f32,
+    pub(crate) sheen: f32,
+    pub(crate) bump_type: String,
+    pub(crate) bump_scale: f32,
+    pub(crate) bump_strength: f32,
+    pub(crate) roughness_var: f32,
+    pub(crate) double_sided: bool,
+    pub(crate) albedo_tex: Option<u16>,
+    pub(crate) mr_tex: Option<u16>,
+    pub(crate) normal_tex: Option<u16>,
+    pub(crate) emissive_tex: Option<u16>,
     /// 0 = OPAQUE, 1 = MASK, 2 = BLEND
-    alpha_mode: u8,
-    alpha_cutoff: f32,
+    pub(crate) alpha_mode: u8,
+    pub(crate) alpha_cutoff: f32,
 }
 
 impl RtMat {
@@ -72,11 +72,21 @@ impl RtMat {
     }
 }
 
+/// Hot triangle geometry (40 bytes) — ONLY struct touched in the BVH inner loop!
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct RtTri {
+struct TriGeom {
     a: Vec3,
     e1: Vec3,
     e2: Vec3,
+    mat_idx: u16,
+    /// bit 0: has alpha mask/blend texture, bit 1: shadow-transparent glass
+    flags: u16,
+}
+
+/// Cold shading attributes — ONLY loaded ONCE for the single winning closest hit!
+#[derive(Clone, Copy)]
+struct TriShade {
     normal: Vec3,
     na: Vec3,
     nb: Vec3,
@@ -92,7 +102,12 @@ struct RtTri {
     tangent_sign: f32,
     has_uv: bool,
     has_tangent: bool,
-    mat_idx: u16,
+}
+
+#[derive(Clone, Copy)]
+struct BuildTri {
+    geom: TriGeom,
+    shade: TriShade,
     center: Vec3,
     bbox: Aabb,
 }
@@ -113,24 +128,40 @@ pub struct RtHit {
     pub edge_world_dist: f32,
 }
 
-struct BvhNode {
-    bbox: Aabb,
-    left: usize,
-    right: usize,
-    start: usize,
-    count: usize,
+/// 32-byte cache-line-aligned flat BVH node (2 nodes per 64B L1 cache line!).
+/// Interior nodes (`count == 0`) store sibling children contiguously at `left_or_first` and `left_or_first + 1`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct FlatBvhNode {
+    bmin: [f32; 3],
+    left_or_first: u32,
+    bmax: [f32; 3],
+    count: u32,
+}
+
+impl FlatBvhNode {
+    #[inline(always)]
+    fn from_aabb(bb: Aabb, left_or_first: u32, count: u32) -> Self {
+        Self {
+            bmin: [bb.min.x, bb.min.y, bb.min.z],
+            left_or_first,
+            bmax: [bb.max.x, bb.max.y, bb.max.z],
+            count,
+        }
+    }
 }
 
 pub struct SceneBvh {
-    tris: Vec<RtTri>,
-    nodes: Vec<BvhNode>,
-    mats: Vec<RtMat>,
+    geoms: Vec<TriGeom>,
+    shades: Vec<TriShade>,
+    nodes: Vec<FlatBvhNode>,
+    pub(crate) mats: Vec<RtMat>,
     textures: Vec<EmbeddedTexture>,
 }
 
 impl SceneBvh {
     pub fn build(scene: &SceneData, only_part: Option<&str>, filter_parts: Option<&[String]>) -> Self {
-        let mut tris = Vec::new();
+        let mut build_tris: Vec<BuildTri> = Vec::new();
         let mut mats: Vec<RtMat> = Vec::new();
         let mut mat_map: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
         let mut textures: Vec<EmbeddedTexture> = Vec::new();
@@ -170,18 +201,28 @@ impl SceneBvh {
                 idx
             };
 
+            let mat_ref = &mats[mat_idx as usize];
+            let has_alpha_test = (mat_ref.alpha_mode == 1 || mat_ref.alpha_mode == 2) && mat_ref.albedo_tex.is_some();
+            // Align shadow transparency with pathtrace dielectric glass threshold (opacity < 0.88 for OPAQUE/refract)
+            // so built-in glass (0.40), water (0.36), and gem (0.74) presets do not cast pitch-black opaque shadows.
+            let is_shadow_trans = (mat_ref.alpha_mode == 0 && mat_ref.opacity < 0.88)
+                || (mat_ref.alpha_mode == 2 && mat_ref.albedo_tex.is_none() && mat_ref.opacity < 0.50);
+            let tri_flags: u16 = (if has_alpha_test { 1 } else { 0 }) | (if is_shadow_trans { 2 } else { 0 });
+
             let has_fc = m.face_colors.len() == m.indices.len();
             let has_vn = m.normals.len() == m.positions.len();
             let has_uv = m.uvs.len() == m.positions.len();
             let smooth = !m.flat_shading && has_vn;
+            build_tris.reserve(m.indices.len());
             for (ti, &[ia, ib, ic]) in m.indices.iter().enumerate() {
                 let a = m.positions[ia as usize];
                 let b = m.positions[ib as usize];
                 let c = m.positions[ic as usize];
+                if !a.is_finite() || !b.is_finite() || !c.is_finite() { continue; }
                 let e1 = b - a;
                 let e2 = c - a;
                 let cr = e1.cross(e2);
-                if cr.len_sq() < 1e-24 { continue; }
+                if !cr.is_finite() || cr.len_sq() < 1e-24 { continue; }
                 let normal = cr.norm();
                 let (na, nb, nc) = if smooth {
                     (
@@ -236,10 +277,13 @@ impl SceneBvh {
                 } else {
                     ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0], Vec3::X, 1.0, false)
                 };
-                tris.push(RtTri {
-                    a, e1, e2, normal, na, nb, nc, smooth, ca, cb, cc,
-                    uva, uvb, uvc, tangent, tangent_sign, has_uv, has_tangent,
-                    mat_idx,
+                let flags = if has_uv { tri_flags } else { tri_flags & !1 };
+                build_tris.push(BuildTri {
+                    geom: TriGeom { a, e1, e2, mat_idx, flags },
+                    shade: TriShade {
+                        normal, na, nb, nc, smooth, ca, cb, cc,
+                        uva, uvb, uvc, tangent, tangent_sign, has_uv, has_tangent,
+                    },
                     center: (a + b + c) * (1.0 / 3.0),
                     bbox: bb,
                 });
@@ -249,254 +293,536 @@ impl SceneBvh {
             let mut none_lookup = |_: &str| None;
             mats.push(RtMat::from_mat(&Material::default(), &mut none_lookup));
         }
-        let mut nodes = Vec::with_capacity(tris.len().max(1) * 2);
-        if !tris.is_empty() {
-            let n = tris.len();
-            Self::build_node(&mut tris, &mut nodes, 0, n);
+        let n = build_tris.len();
+        let mut nodes = Vec::with_capacity(n.max(1) * 2);
+        if n > 0 {
+            let mut root_bb = Aabb::empty();
+            for t in &build_tris {
+                root_bb = root_bb.union(&t.bbox);
+            }
+            nodes.push(FlatBvhNode::from_aabb(root_bb, 0, n as u32));
+            Self::subdivide_sah(&mut build_tris, &mut nodes, 0, 0, n, 0);
         }
-        Self { tris, nodes, mats, textures }
+        let mut geoms = Vec::with_capacity(n);
+        let mut shades = Vec::with_capacity(n);
+        for bt in build_tris {
+            geoms.push(bt.geom);
+            shades.push(bt.shade);
+        }
+        Self { geoms, shades, nodes, mats, textures }
     }
 
-    fn build_node(tris: &mut [RtTri], nodes: &mut Vec<BvhNode>, start: usize, count: usize) -> usize {
-        let mut bbox = Aabb::empty();
+    #[inline(always)]
+    fn aabb_half_area(bb: &Aabb) -> f32 {
+        if !bb.is_valid() { return 0.0; }
+        let s = bb.size();
+        s.x * s.y + s.y * s.z + s.z * s.x
+    }
+
+    /// Binned Surface Area Heuristic (8 bins × 3 axes) producing tight 32-byte nodes with contiguous sibling children!
+    /// Depth-capped (`<= 56`) with forced median split after depth 44 so traversal stack `[_; 64]` NEVER overflows.
+    fn subdivide_sah(tris: &mut [BuildTri], nodes: &mut Vec<FlatBvhNode>, node_idx: usize, start: usize, count: usize, depth: usize) {
+        if count <= 4 || depth >= 56 {
+            return;
+        }
+        let mut cbb = Aabb::empty();
         for t in &tris[start..start + count] {
-            bbox = bbox.union(&t.bbox);
+            cbb.expand(t.center);
         }
-        let node_idx = nodes.len();
-        nodes.push(BvhNode { bbox, left: 0, right: 0, start, count });
-        if count <= 6 {
-            return node_idx;
+        let csz = cbb.size();
+        let parent_area = Self::aabb_half_area(&Aabb {
+            min: Vec3::from_arr(nodes[node_idx].bmin),
+            max: Vec3::from_arr(nodes[node_idx].bmax),
+        }).max(1e-12);
+
+        const BINS: usize = 8;
+        let mut best_axis = 0usize;
+        let mut best_split_pos = 0.0f32;
+        let mut best_cost = f32::INFINITY;
+
+        if depth < 44 {
+            for axis in 0..3 {
+                let extent = match axis { 0 => csz.x, 1 => csz.y, _ => csz.z };
+                if extent < 1e-7 { continue; }
+                let cmin = match axis { 0 => cbb.min.x, 1 => cbb.min.y, _ => cbb.min.z };
+                let scale = BINS as f32 / extent;
+
+                let mut bin_bb = [Aabb::empty(); BINS];
+                let mut bin_cnt = [0u32; BINS];
+                for t in &tris[start..start + count] {
+                    let cv = match axis { 0 => t.center.x, 1 => t.center.y, _ => t.center.z };
+                    let bi = (((cv - cmin) * scale) as usize).min(BINS - 1);
+                    bin_cnt[bi] += 1;
+                    bin_bb[bi] = bin_bb[bi].union(&t.bbox);
+                }
+
+                let mut left_area = [0.0f32; BINS - 1];
+                let mut left_cnt = [0u32; BINS - 1];
+                let mut lb = Aabb::empty();
+                let mut lc = 0u32;
+                for i in 0..(BINS - 1) {
+                    lc += bin_cnt[i];
+                    lb = lb.union(&bin_bb[i]);
+                    left_cnt[i] = lc;
+                    left_area[i] = Self::aabb_half_area(&lb);
+                }
+
+                let mut rb = Aabb::empty();
+                let mut rc = 0u32;
+                for i in (0..(BINS - 1)).rev() {
+                    rc += bin_cnt[i + 1];
+                    rb = rb.union(&bin_bb[i + 1]);
+                    if left_cnt[i] == 0 || rc == 0 { continue; }
+                    let cost = 1.0 + (left_cnt[i] as f32 * left_area[i] + rc as f32 * Self::aabb_half_area(&rb)) / parent_area;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_axis = axis;
+                        best_split_pos = cmin + (i + 1) as f32 * (extent / BINS as f32);
+                    }
+                }
+            }
         }
-        let sz = bbox.size();
-        let axis = if sz.x >= sz.y && sz.x >= sz.z { 0 } else if sz.y >= sz.z { 1 } else { 2 };
-        let mid = count / 2;
-        tris[start..start + count].select_nth_unstable_by(mid, |a, b| {
-            let av = if axis == 0 { a.center.x } else if axis == 1 { a.center.y } else { a.center.z };
-            let bv = if axis == 0 { b.center.x } else if axis == 1 { b.center.y } else { b.center.z };
-            av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let left = Self::build_node(tris, nodes, start, mid);
-        let right = Self::build_node(tris, nodes, start + mid, count - mid);
-        nodes[node_idx].left = left;
-        nodes[node_idx].right = right;
+
+        let slice = &mut tris[start..start + count];
+        let mid = if best_cost.is_finite() {
+            let mut i = 0usize;
+            let mut j = count;
+            while i < j {
+                let cv = match best_axis { 0 => slice[i].center.x, 1 => slice[i].center.y, _ => slice[i].center.z };
+                if cv < best_split_pos {
+                    i += 1;
+                } else {
+                    j -= 1;
+                    slice.swap(i, j);
+                }
+            }
+            if i == 0 || i == count { count / 2 } else { i }
+        } else {
+            let axis = if csz.x >= csz.y && csz.x >= csz.z { 0 } else if csz.y >= csz.z { 1 } else { 2 };
+            let m = count / 2;
+            slice.select_nth_unstable_by(m, |a, b| {
+                let av = match axis { 0 => a.center.x, 1 => a.center.y, _ => a.center.z };
+                let bv = match axis { 0 => b.center.x, 1 => b.center.y, _ => b.center.z };
+                av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            m
+        };
+
+        if count <= 8 && best_cost >= count as f32 {
+            return;
+        }
+
+        let mut lbb = Aabb::empty();
+        for t in &tris[start..start + mid] { lbb = lbb.union(&t.bbox); }
+        let mut rbb = Aabb::empty();
+        for t in &tris[start + mid..start + count] { rbb = rbb.union(&t.bbox); }
+
+        let left_idx = nodes.len();
+        nodes.push(FlatBvhNode::from_aabb(lbb, start as u32, mid as u32));
+        nodes.push(FlatBvhNode::from_aabb(rbb, (start + mid) as u32, (count - mid) as u32));
+        nodes[node_idx].left_or_first = left_idx as u32;
         nodes[node_idx].count = 0;
-        node_idx
+
+        Self::subdivide_sah(tris, nodes, left_idx, start, mid, depth + 1);
+        Self::subdivide_sah(tris, nodes, left_idx + 1, start + mid, count - mid, depth + 1);
     }
 
-    #[inline]
-    fn ray_aabb(bb: &Aabb, orig: Vec3, inv_dir: Vec3, t_max: f32) -> bool {
-        let tx1 = (bb.min.x - orig.x) * inv_dir.x;
-        let tx2 = (bb.max.x - orig.x) * inv_dir.x;
-        let mut tmin = tx1.min(tx2);
-        let mut tmax = tx1.max(tx2);
-        let ty1 = (bb.min.y - orig.y) * inv_dir.y;
-        let ty2 = (bb.max.y - orig.y) * inv_dir.y;
-        tmin = tmin.max(ty1.min(ty2));
-        tmax = tmax.min(ty1.max(ty2));
-        let tz1 = (bb.min.z - orig.z) * inv_dir.z;
-        let tz2 = (bb.max.z - orig.z) * inv_dir.z;
-        tmin = tmin.max(tz1.min(tz2));
-        tmax = tmax.min(tz1.max(tz2));
-        tmax >= tmin.max(0.0) && tmin <= t_max
+    /// True IEEE-754 reciprocal direction (preserves `±inf` when `dir[a] == ±0.0` so axis-aligned rays
+    /// lying on an AABB face never collapse `0 * finite = 0` and drop subtrees).
+    #[inline(always)]
+    fn safe_inv_dir(dir: Vec3) -> Vec3 {
+        Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z)
     }
 
-    #[inline]
-    fn ray_tri(t: &RtTri, orig: Vec3, dir: Vec3, t_max: f32) -> Option<(f32, f32, f32)> {
-        let h = dir.cross(t.e2);
-        let a = t.e1.dot(h);
+    #[inline(always)]
+    fn slab_axis(o: f32, inv: f32, bmin: f32, bmax: f32) -> (f32, f32) {
+        let t1 = (bmin - o) * inv;
+        let t2 = (bmax - o) * inv;
+        if t1.is_nan() || t2.is_nan() {
+            // Occurs only when inv == ±inf (dir == 0) AND ray origin lies exactly on bmin or bmax
+            // (including flat coplanar AABBs): ray is on/inside this slab for all t!
+            (f32::NEG_INFINITY, f32::INFINITY)
+        } else {
+            (t1.min(t2), t1.max(t2))
+        }
+    }
+
+    #[inline(always)]
+    fn ray_aabb_dist<const EXACT_ZERO: bool>(bmin: &[f32; 3], bmax: &[f32; 3], orig: Vec3, inv_dir: Vec3, t_max: f32) -> f32 {
+        let (tmin, tmax) = if EXACT_ZERO {
+            let (x0, x1) = Self::slab_axis(orig.x, inv_dir.x, bmin[0], bmax[0]);
+            let (y0, y1) = Self::slab_axis(orig.y, inv_dir.y, bmin[1], bmax[1]);
+            let (z0, z1) = Self::slab_axis(orig.z, inv_dir.z, bmin[2], bmax[2]);
+            (x0.max(y0).max(z0), x1.min(y1).min(z1))
+        } else {
+            // Hot path (99.999% of rays, finite inv_dir): 100% branchless ARM64 fminnm/fmaxnm!
+            let tx1 = (bmin[0] - orig.x) * inv_dir.x;
+            let tx2 = (bmax[0] - orig.x) * inv_dir.x;
+            let ty1 = (bmin[1] - orig.y) * inv_dir.y;
+            let ty2 = (bmax[1] - orig.y) * inv_dir.y;
+            let tz1 = (bmin[2] - orig.z) * inv_dir.z;
+            let tz2 = (bmax[2] - orig.z) * inv_dir.z;
+            (
+                tx1.min(tx2).max(ty1.min(ty2)).max(tz1.min(tz2)),
+                tx1.max(tx2).min(ty1.max(ty2)).min(tz1.max(tz2)),
+            )
+        };
+
+        // Ize 2013 robust slab multiplier prevents missed edge hits on IEEE-754 rounding boundaries
+        if tmax * 1.00000024 >= tmin.max(0.0) && tmin <= t_max { tmin.max(0.0) } else { f32::INFINITY }
+    }
+
+    /// Fast early-exit scalar Möller-Trumbore on hot 40-byte `TriGeom` (rejects ~90% of tris in 6 flops!).
+    #[inline(always)]
+    fn ray_tri(g: &TriGeom, orig: Vec3, dir: Vec3, t_max: f32) -> Option<(f32, f32, f32)> {
+        let h = dir.cross(g.e2);
+        let a = g.e1.dot(h);
         if a.abs() < 1e-18 { return None; }
         let f = 1.0 / a;
-        let s = orig - t.a;
+        let s = orig - g.a;
         let u = f * s.dot(h);
-        if u < 0.0 || u > 1.0 { return None; }
-        let q = s.cross(t.e1);
+        if !(0.0..=1.0).contains(&u) { return None; }
+        let q = s.cross(g.e1);
         let v = f * dir.dot(q);
         if v < 0.0 || u + v > 1.0 { return None; }
-        let dist = f * t.e2.dot(q);
+        let dist = f * g.e2.dot(q);
         if dist > 1e-7 && dist < t_max { Some((dist, u, v)) } else { None }
     }
 
-    /// Any-hit occlusion query (skips highly transparent glass so shadows pass cleanly through windows!).
+    #[inline(always)]
+    pub(crate) fn mat(&self, idx: u16) -> &RtMat {
+        &self.mats[idx as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn apply_hit_bump(&self, hit: &RtHit, px_world: f32) -> (Vec3, f32) {
+        let mat = &self.mats[hit.mat_idx as usize];
+        if mat.bump_strength <= 1e-4 && mat.roughness_var <= 1e-4 {
+            return (hit.sn, hit.roughness);
+        }
+        apply_procedural_bump(hit.hp, hit.sn, mat, hit.roughness, px_world)
+    }
+
+    /// Ultra-fast path-tracer closest-hit query: identical to `trace()` but skips wire-overlay `edge_world_dist` (saves 4 sqrts/hit!).
+    #[inline]
+    pub(crate) fn trace_pt(&self, orig: Vec3, dir: Vec3, t_max: f32) -> Option<RtHit> {
+        self.trace_internal(orig, dir, t_max, false)
+    }
+
+    /// Zero-allocation stack-based any-hit shadow occlusion query (skips transparent glass!).
     pub fn occluded(&self, orig: Vec3, dir: Vec3, t_max: f32) -> bool {
         if self.nodes.is_empty() { return false; }
-        let inv = Vec3::new(
-            if dir.x.abs() > 1e-8 { 1.0 / dir.x } else if dir.x < 0.0 { -1e9 } else { 1e9 },
-            if dir.y.abs() > 1e-8 { 1.0 / dir.y } else if dir.y < 0.0 { -1e9 } else { 1e9 },
-            if dir.z.abs() > 1e-8 { 1.0 / dir.z } else if dir.z < 0.0 { -1e9 } else { 1e9 },
-        );
-        let mut stack: Vec<usize> = Vec::with_capacity(64);
-        stack.push(0);
-        while let Some(ni) = stack.pop() {
-            let n = &self.nodes[ni];
-            if !Self::ray_aabb(&n.bbox, orig, inv, t_max) { continue; }
+        let inv = Self::safe_inv_dir(dir);
+        if inv.x.is_finite() && inv.y.is_finite() && inv.z.is_finite() {
+            self.occluded_impl::<false>(orig, dir, inv, t_max)
+        } else {
+            self.occluded_impl::<true>(orig, dir, inv, t_max)
+        }
+    }
+
+    #[inline(always)]
+    fn occluded_impl<const EXACT_ZERO: bool>(&self, orig: Vec3, dir: Vec3, inv: Vec3, t_max: f32) -> bool {
+        let root = &self.nodes[0];
+        if Self::ray_aabb_dist::<EXACT_ZERO>(&root.bmin, &root.bmax, orig, inv, t_max).is_infinite() {
+            return false;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 0usize;
+        let mut cur = 0usize;
+        loop {
+            let n = &self.nodes[cur];
             if n.count > 0 {
-                for t in &self.tris[n.start..n.start + n.count] {
-                    let mat = &self.mats[t.mat_idx as usize];
-                    if mat.opacity < 0.35 && mat.alpha_mode == 0 {
+                let first = n.left_or_first as usize;
+                let end = first + n.count as usize;
+                for ti in first..end {
+                    let g = &self.geoms[ti];
+                    if (g.flags & 2) != 0 {
                         continue;
                     }
-                    if let Some((_, u, v)) = Self::ray_tri(t, orig, dir, t_max) {
-                        if (mat.alpha_mode == 1 || mat.alpha_mode == 2) && t.has_uv {
-                            if let Some(ti) = mat.albedo_tex {
+                    if let Some((_, u, v)) = Self::ray_tri(g, orig, dir, t_max) {
+                        if (g.flags & 1) != 0 {
+                            let mat = &self.mats[g.mat_idx as usize];
+                            if let Some(tex_i) = mat.albedo_tex {
+                                let sh = &self.shades[ti];
                                 let w = (1.0 - u - v).max(0.0);
-                                let uv0 = t.uva[0] * w + t.uvb[0] * u + t.uvc[0] * v;
-                                let uv1 = t.uva[1] * w + t.uvb[1] * u + t.uvc[1] * v;
-                                let a = self.textures[ti as usize].sample_bilinear(uv0, uv1)[3];
-                                if mat.alpha_mode == 1 && a < mat.alpha_cutoff {
-                                    continue;
-                                }
-                                if mat.alpha_mode == 2 && (mat.opacity * a) < 0.35 {
-                                    continue;
-                                }
+                                let uv0 = sh.uva[0] * w + sh.uvb[0] * u + sh.uvc[0] * v;
+                                let uv1 = sh.uva[1] * w + sh.uvb[1] * u + sh.uvc[1] * v;
+                                let a = self.textures[tex_i as usize].sample_bilinear(uv0, uv1)[3];
+                                if mat.alpha_mode == 1 && a < mat.alpha_cutoff { continue; }
+                                if mat.alpha_mode == 2 && (mat.opacity * a) < 0.35 { continue; }
                             }
-                        } else if mat.alpha_mode == 2 && mat.opacity < 0.35 {
-                            continue;
                         }
                         return true;
                     }
                 }
+                if sp == 0 { return false; }
+                sp -= 1;
+                cur = stack[sp] as usize;
             } else {
-                stack.push(n.left);
-                stack.push(n.right);
+                let l_idx = n.left_or_first as usize;
+                let r_idx = l_idx + 1;
+                let tl = Self::ray_aabb_dist::<EXACT_ZERO>(&self.nodes[l_idx].bmin, &self.nodes[l_idx].bmax, orig, inv, t_max);
+                let tr = Self::ray_aabb_dist::<EXACT_ZERO>(&self.nodes[r_idx].bmin, &self.nodes[r_idx].bmax, orig, inv, t_max);
+                let hl = tl.is_finite();
+                let hr = tr.is_finite();
+                if hl && hr {
+                    if tl <= tr {
+                        if sp < 64 { stack[sp] = r_idx as u32; sp += 1; }
+                        cur = l_idx;
+                    } else {
+                        if sp < 64 { stack[sp] = l_idx as u32; sp += 1; }
+                        cur = r_idx;
+                    }
+                } else if hl {
+                    cur = l_idx;
+                } else if hr {
+                    cur = r_idx;
+                } else {
+                    if sp == 0 { return false; }
+                    sp -= 1;
+                    cur = stack[sp] as usize;
+                }
             }
         }
-        false
     }
 
-    /// Closest-hit ray query returning full PBR-sampled `RtHit` (including albedo/MR/normal/emissive textures & alpha cutout).
+    /// Zero-allocation front-to-back ordered closest-hit ray query.
+    /// Touches ONLY hot 32B nodes + 40B `TriGeom` during traversal; unpacks cold `TriShade` + textures ONCE on winning hit!
     pub fn trace(&self, orig: Vec3, dir: Vec3, t_max: f32) -> Option<RtHit> {
+        self.trace_internal(orig, dir, t_max, true)
+    }
+
+    #[inline(always)]
+    fn trace_internal(&self, orig: Vec3, dir: Vec3, t_max: f32, compute_edge_dist: bool) -> Option<RtHit> {
         if self.nodes.is_empty() { return None; }
-        let inv = Vec3::new(
-            if dir.x.abs() > 1e-8 { 1.0 / dir.x } else if dir.x < 0.0 { -1e9 } else { 1e9 },
-            if dir.y.abs() > 1e-8 { 1.0 / dir.y } else if dir.y < 0.0 { -1e9 } else { 1e9 },
-            if dir.z.abs() > 1e-8 { 1.0 / dir.z } else if dir.z < 0.0 { -1e9 } else { 1e9 },
-        );
+        let inv = Self::safe_inv_dir(dir);
+        if inv.x.is_finite() && inv.y.is_finite() && inv.z.is_finite() {
+            self.trace_impl::<false>(orig, dir, inv, t_max, compute_edge_dist)
+        } else {
+            self.trace_impl::<true>(orig, dir, inv, t_max, compute_edge_dist)
+        }
+    }
+
+    #[inline(always)]
+    fn trace_impl<const EXACT_ZERO: bool>(&self, orig: Vec3, dir: Vec3, inv: Vec3, t_max: f32, compute_edge_dist: bool) -> Option<RtHit> {
+        let root = &self.nodes[0];
+        if Self::ray_aabb_dist::<EXACT_ZERO>(&root.bmin, &root.bmax, orig, inv, t_max).is_infinite() {
+            return None;
+        }
         let mut best_t = t_max;
-        let mut hit: Option<RtHit> = None;
-        let mut stack: Vec<usize> = Vec::with_capacity(64);
-        stack.push(0);
-        while let Some(ni) = stack.pop() {
-            let n = &self.nodes[ni];
-            if !Self::ray_aabb(&n.bbox, orig, inv, best_t) { continue; }
+        let mut best_ti: u32 = u32::MAX;
+        let mut best_u = 0.0f32;
+        let mut best_v = 0.0f32;
+        let mut best_alpha_rgba: [f32; 4] = [1.0; 4];
+        let mut best_has_albedo_sample = false;
+
+        let mut stack = [(0u32, 0.0f32); 64];
+        let mut sp = 0usize;
+        let mut cur = 0usize;
+        loop {
+            let n = &self.nodes[cur];
             if n.count > 0 {
-                for t in &self.tris[n.start..n.start + n.count] {
-                    if let Some((d, u, v)) = Self::ray_tri(t, orig, dir, best_t) {
-                        let mat = &self.mats[t.mat_idx as usize];
-                        let w = (1.0 - u - v).max(0.0);
-                        let uv = if t.has_uv {
-                            [
-                                t.uva[0] * w + t.uvb[0] * u + t.uvc[0] * v,
-                                t.uva[1] * w + t.uvb[1] * u + t.uvc[1] * v,
-                            ]
-                        } else {
-                            [0.0, 0.0]
-                        };
-                        let mut color = [
-                            t.ca[0] * w + t.cb[0] * u + t.cc[0] * v,
-                            t.ca[1] * w + t.cb[1] * u + t.cc[1] * v,
-                            t.ca[2] * w + t.cb[2] * u + t.cc[2] * v,
-                        ];
-                        let mut opacity = mat.opacity;
-                        if t.has_uv {
-                            if let Some(ti) = mat.albedo_tex {
-                                let s = self.textures[ti as usize].sample_bilinear(uv[0], uv[1]);
-                                if mat.alpha_mode == 1 && s[3] < mat.alpha_cutoff {
-                                    continue;
-                                }
-                                color[0] *= s[0];
-                                color[1] *= s[1];
-                                color[2] *= s[2];
-                                if mat.alpha_mode == 2 {
-                                    let eff = (opacity * s[3]).clamp(0.0, 1.0);
-                                    if eff < 0.01 {
-                                        continue;
-                                    }
-                                    opacity = eff;
-                                }
+                let first = n.left_or_first as usize;
+                let end = first + n.count as usize;
+                for ti in first..end {
+                    let g = &self.geoms[ti];
+                    if let Some((d, u, v)) = Self::ray_tri(g, orig, dir, best_t) {
+                        if (g.flags & 1) != 0 {
+                            let mat = &self.mats[g.mat_idx as usize];
+                            if let Some(tex_i) = mat.albedo_tex {
+                                let sh = &self.shades[ti];
+                                let w = (1.0 - u - v).max(0.0);
+                                let uv0 = sh.uva[0] * w + sh.uvb[0] * u + sh.uvc[0] * v;
+                                let uv1 = sh.uva[1] * w + sh.uvb[1] * u + sh.uvc[1] * v;
+                                let s = self.textures[tex_i as usize].sample_bilinear(uv0, uv1);
+                                if mat.alpha_mode == 1 && s[3] < mat.alpha_cutoff { continue; }
+                                if mat.alpha_mode == 2 && (mat.opacity * s[3]) < 0.01 { continue; }
+                                best_t = d;
+                                best_ti = ti as u32;
+                                best_u = u;
+                                best_v = v;
+                                best_alpha_rgba = s;
+                                best_has_albedo_sample = true;
+                                continue;
                             }
                         }
                         best_t = d;
-                        let mut metallic = mat.metallic;
-                        let mut roughness = mat.roughness;
-                        let mut emissive = if mat.emissive_tex.is_some() {
-                            // Never flood unmapped white emissive if UVs were stripped while emissive_tex remained set
-                            [0.0, 0.0, 0.0]
-                        } else {
-                            [
-                                mat.emissive[0] * mat.emissive_strength,
-                                mat.emissive[1] * mat.emissive_strength,
-                                mat.emissive[2] * mat.emissive_strength,
-                            ]
-                        };
-                        if t.has_uv {
-                            if let Some(ti) = mat.mr_tex {
-                                let s = self.textures[ti as usize].sample_bilinear(uv[0], uv[1]);
-                                roughness = (roughness * s[1]).clamp(0.03, 1.0);
-                                metallic = (metallic * s[2]).clamp(0.0, 1.0);
-                            }
-                            if let Some(ti) = mat.emissive_tex {
-                                let s = self.textures[ti as usize].sample_bilinear(uv[0], uv[1]);
-                                emissive = [
-                                    mat.emissive[0] * s[0] * mat.emissive_strength,
-                                    mat.emissive[1] * s[1] * mat.emissive_strength,
-                                    mat.emissive[2] * s[2] * mat.emissive_strength,
-                                ];
-                            }
-                        }
-                        // Exact perpendicular world-space distance from hit point to nearest triangle edge
-                        let a2 = t.e1.cross(t.e2).len();
-                        let d_ab = v * a2 / t.e1.len().max(1e-6);
-                        let d_ca = u * a2 / t.e2.len().max(1e-6);
-                        let d_bc = w * a2 / (t.e2 - t.e1).len().max(1e-6);
-                        let edge_world_dist = d_ab.min(d_ca).min(d_bc);
-                        let flipped = t.normal.dot(dir) > 0.0;
-                        let gn = if flipped { -t.normal } else { t.normal };
-                        let mut sn = if t.smooth {
-                            let interp = (t.na * w + t.nb * u + t.nc * v).norm_or(t.normal);
-                            let mut s = if flipped { -interp } else { interp };
-                            if s.dot(gn) < 0.05 { s = gn; }
-                            s
-                        } else {
-                            gn
-                        };
-                        if t.has_uv && t.has_tangent {
-                            if let Some(ti) = mat.normal_tex {
-                                let s = self.textures[ti as usize].sample_bilinear(uv[0], uv[1]);
-                                let nx = s[0] * 2.0 - 1.0;
-                                let ny = s[1] * 2.0 - 1.0;
-                                let nz = (s[2] * 2.0 - 1.0).max(0.05);
-                                let t_orth = (t.tangent - sn * sn.dot(t.tangent)).norm_or(Vec3::X);
-                                let sign = if flipped { -t.tangent_sign } else { t.tangent_sign };
-                                let b_orth = sn.cross(t_orth) * sign;
-                                // glTF 2.0 OpenGL normal map: +Y (green) points toward -V (-b_orth)
-                                let mapped = (t_orth * nx - b_orth * ny + sn * nz).norm_or(sn);
-                                if mapped.dot(gn) >= 0.05 {
-                                    sn = mapped;
-                                }
-                            }
-                        }
-                        hit = Some(RtHit {
-                            dist: d,
-                            hp: orig + dir * d,
-                            gn,
-                            sn,
-                            color,
-                            metallic,
-                            roughness,
-                            emissive,
-                            opacity,
-                            mat_idx: t.mat_idx,
-                            front_face: !flipped,
-                            edge_world_dist,
-                        });
+                        best_ti = ti as u32;
+                        best_u = u;
+                        best_v = v;
+                        best_has_albedo_sample = false;
+                    }
+                }
+                loop {
+                    if sp == 0 {
+                        if best_ti == u32::MAX { return None; }
+                        return Some(self.unpack_hit(best_ti as usize, best_t, best_u, best_v, best_has_albedo_sample, best_alpha_rgba, orig, dir, compute_edge_dist));
+                    }
+                    sp -= 1;
+                    let (ni, t_near) = stack[sp];
+                    if t_near < best_t {
+                        cur = ni as usize;
+                        break;
                     }
                 }
             } else {
-                stack.push(n.left);
-                stack.push(n.right);
+                let l_idx = n.left_or_first as usize;
+                let r_idx = l_idx + 1;
+                let tl = Self::ray_aabb_dist::<EXACT_ZERO>(&self.nodes[l_idx].bmin, &self.nodes[l_idx].bmax, orig, inv, best_t);
+                let tr = Self::ray_aabb_dist::<EXACT_ZERO>(&self.nodes[r_idx].bmin, &self.nodes[r_idx].bmax, orig, inv, best_t);
+                let hl = tl < best_t;
+                let hr = tr < best_t;
+                if hl && hr {
+                    if tl <= tr {
+                        if sp < 64 { stack[sp] = (r_idx as u32, tr); sp += 1; }
+                        cur = l_idx;
+                    } else {
+                        if sp < 64 { stack[sp] = (l_idx as u32, tl); sp += 1; }
+                        cur = r_idx;
+                    }
+                } else if hl {
+                    cur = l_idx;
+                } else if hr {
+                    cur = r_idx;
+                } else {
+                    loop {
+                        if sp == 0 {
+                            if best_ti == u32::MAX { return None; }
+                            return Some(self.unpack_hit(best_ti as usize, best_t, best_u, best_v, best_has_albedo_sample, best_alpha_rgba, orig, dir, compute_edge_dist));
+                        }
+                        sp -= 1;
+                        let (ni, t_near) = stack[sp];
+                        if t_near < best_t {
+                            cur = ni as usize;
+                            break;
+                        }
+                    }
+                }
             }
         }
-        hit
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn unpack_hit(
+        &self,
+        ti: usize,
+        d: f32,
+        u: f32,
+        v: f32,
+        has_albedo_sample: bool,
+        albedo_sample: [f32; 4],
+        orig: Vec3,
+        dir: Vec3,
+        compute_edge_dist: bool,
+    ) -> RtHit {
+        let g = &self.geoms[ti];
+        let t = &self.shades[ti];
+        let mat = &self.mats[g.mat_idx as usize];
+        let w = (1.0 - u - v).max(0.0);
+        let uv = if t.has_uv {
+            [
+                t.uva[0] * w + t.uvb[0] * u + t.uvc[0] * v,
+                t.uva[1] * w + t.uvb[1] * u + t.uvc[1] * v,
+            ]
+        } else {
+            [0.0, 0.0]
+        };
+        let mut color = [
+            t.ca[0] * w + t.cb[0] * u + t.cc[0] * v,
+            t.ca[1] * w + t.cb[1] * u + t.cc[1] * v,
+            t.ca[2] * w + t.cb[2] * u + t.cc[2] * v,
+        ];
+        let mut opacity = mat.opacity;
+        if t.has_uv {
+            if let Some(tex_i) = mat.albedo_tex {
+                let s = if has_albedo_sample {
+                    albedo_sample
+                } else {
+                    self.textures[tex_i as usize].sample_bilinear(uv[0], uv[1])
+                };
+                color[0] *= s[0];
+                color[1] *= s[1];
+                color[2] *= s[2];
+                if mat.alpha_mode == 2 {
+                    opacity = (opacity * s[3]).clamp(0.0, 1.0);
+                }
+            }
+        }
+        let mut metallic = mat.metallic;
+        let mut roughness = mat.roughness;
+        let mut emissive = if mat.emissive_tex.is_some() {
+            [0.0, 0.0, 0.0]
+        } else {
+            [
+                mat.emissive[0] * mat.emissive_strength,
+                mat.emissive[1] * mat.emissive_strength,
+                mat.emissive[2] * mat.emissive_strength,
+            ]
+        };
+        if t.has_uv {
+            if let Some(tex_i) = mat.mr_tex {
+                let s = self.textures[tex_i as usize].sample_bilinear(uv[0], uv[1]);
+                roughness = (roughness * s[1]).clamp(0.03, 1.0);
+                metallic = (metallic * s[2]).clamp(0.0, 1.0);
+            }
+            if let Some(tex_i) = mat.emissive_tex {
+                let s = self.textures[tex_i as usize].sample_bilinear(uv[0], uv[1]);
+                emissive = [
+                    mat.emissive[0] * s[0] * mat.emissive_strength,
+                    mat.emissive[1] * s[1] * mat.emissive_strength,
+                    mat.emissive[2] * s[2] * mat.emissive_strength,
+                ];
+            }
+        }
+        let edge_world_dist = if compute_edge_dist {
+            let a2 = g.e1.cross(g.e2).len();
+            let d_ab = v * a2 / g.e1.len().max(1e-6);
+            let d_ca = u * a2 / g.e2.len().max(1e-6);
+            let d_bc = w * a2 / (g.e2 - g.e1).len().max(1e-6);
+            d_ab.min(d_ca).min(d_bc)
+        } else {
+            1.0
+        };
+        let flipped = t.normal.dot(dir) > 0.0;
+        let gn = if flipped { -t.normal } else { t.normal };
+        let mut sn = if t.smooth {
+            let interp = (t.na * w + t.nb * u + t.nc * v).norm_or(t.normal);
+            let mut s = if flipped { -interp } else { interp };
+            if s.dot(gn) < 0.05 { s = gn; }
+            s
+        } else {
+            gn
+        };
+        if t.has_uv && t.has_tangent {
+            if let Some(tex_i) = mat.normal_tex {
+                let s = self.textures[tex_i as usize].sample_bilinear(uv[0], uv[1]);
+                let nx = s[0] * 2.0 - 1.0;
+                let ny = s[1] * 2.0 - 1.0;
+                let nz = (s[2] * 2.0 - 1.0).max(0.05);
+                let t_orth = (t.tangent - sn * sn.dot(t.tangent)).norm_or(Vec3::X);
+                let sign = if flipped { -t.tangent_sign } else { t.tangent_sign };
+                let b_orth = sn.cross(t_orth) * sign;
+                let mapped = (t_orth * nx - b_orth * ny + sn * nz).norm_or(sn);
+                if mapped.dot(gn) >= 0.05 {
+                    sn = mapped;
+                }
+            }
+        }
+        RtHit {
+            dist: d,
+            hp: orig + dir * d,
+            gn,
+            sn,
+            color,
+            metallic,
+            roughness,
+            emissive,
+            opacity,
+            mat_idx: g.mat_idx,
+            front_face: !flipped,
+            edge_world_dist,
+        }
     }
 }
 
@@ -864,7 +1190,7 @@ fn shade_secondary_hit(
 }
 
 #[inline]
-fn aces_tonemap(x: f32) -> f32 {
+pub(crate) fn aces_tonemap(x: f32) -> f32 {
     let v = x.max(0.0);
     ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
 }

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 pub enum RenderMode {
     Shaded,
     Studio,
+    PathTrace,
     Clay,
     Flat,
     Wire,
@@ -17,7 +18,8 @@ pub enum RenderMode {
 
 impl RenderMode {
     pub fn from_str(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pathtrace" | "pt" | "cycles_pt" | "cinema" | "cinematic" | "photoreal" => Self::PathTrace,
             "studio" | "ao" | "cycles" | "raytrace" => Self::Studio,
             "clay" | "sculpt" => Self::Clay,
             "flat" | "facet" | "faceted" => Self::Flat,
@@ -55,6 +57,12 @@ pub struct RenderOptions {
     pub shadows: bool,
     pub ssaa: bool,
     pub ao_rays: u32,
+    pub samples: u32,
+    pub max_bounces: u32,
+    pub denoise: bool,
+    pub exposure: Option<f32>,
+    pub aperture: Option<f32>,
+    pub focus_dist: Option<f32>,
     pub ref_compare: bool,
     pub part_compare: bool,
     pub ref_crop: Option<[f32; 4]>,
@@ -63,6 +71,7 @@ pub struct RenderOptions {
     pub yaw_deg: Option<f32>,
     pub pitch_deg: Option<f32>,
     pub fov_deg: Option<f32>,
+    pub fixed_dist: Option<f32>,
     pub custom_camera: Option<crate::scene::RefCamera>,
     pub align_mode: String, // "auto" | "camera" | "bbox"
     pub custom_mask: Option<CachedImage>,
@@ -95,6 +104,12 @@ impl Default for RenderOptions {
             shadows: true,
             ssaa: false,
             ao_rays: 16,
+            samples: 32,
+            max_bounces: 5,
+            denoise: true,
+            exposure: None,
+            aperture: None,
+            focus_dist: None,
             ref_compare: false,
             part_compare: false,
             ref_crop: None,
@@ -103,6 +118,7 @@ impl Default for RenderOptions {
             yaw_deg: None,
             pitch_deg: None,
             fov_deg: None,
+            fixed_dist: None,
             custom_camera: None,
             align_mode: "auto".into(),
             custom_mask: None,
@@ -336,17 +352,17 @@ impl Framebuffer {
     }
 }
 
-struct Camera {
-    eye: Vec3,
-    target: Vec3,
-    ortho: bool,
-    half_h: f32,
-    fov_deg: f32,
-    aspect: f32,
-    vp: Mat4,
-    label: String,
-    right_axis: (char, f32), // e.g. ('X', +1.0)
-    up_axis: (char, f32),    // e.g. ('Y', +1.0)
+pub(crate) struct Camera {
+    pub(crate) eye: Vec3,
+    pub(crate) target: Vec3,
+    pub(crate) ortho: bool,
+    pub(crate) half_h: f32,
+    pub(crate) fov_deg: f32,
+    pub(crate) aspect: f32,
+    pub(crate) vp: Mat4,
+    pub(crate) label: String,
+    pub(crate) right_axis: (char, f32), // e.g. ('X', +1.0)
+    pub(crate) up_axis: (char, f32),    // e.g. ('Y', +1.0)
 }
 
 impl Camera {
@@ -371,17 +387,18 @@ fn camera_from_ref(rc: &crate::scene::RefCamera, aspect: f32) -> Camera {
     let pr = rc.pitch_deg.clamp(-85.0, 85.0).to_radians();
     let dir = Vec3::new(yr.sin() * pr.cos(), pr.sin(), yr.cos() * pr.cos()).norm();
     let target = Vec3::from_arr(rc.target);
-    let dist = rc.dist.max(0.05);
+    let dist = rc.dist.max(1e-3);
     let eye = target + dir * dist;
     let view = Mat4::look_at(eye, target, Vec3::Y);
     let fov = rc.fov_deg.clamp(8.0, 110.0);
+    let near_p = (dist * 0.005).clamp(1e-4, 0.05);
     let (proj, hh) = if rc.ortho {
-        let hh = rc.ortho_half_h.max(0.05);
+        let hh = rc.ortho_half_h.max(1e-3);
         let hw = hh * aspect.max(0.1);
-        (Mat4::ortho(-hw, hw, -hh, hh, 0.01, dist * 6.0 + 10.0), hh)
+        (Mat4::ortho(-hw, hw, -hh, hh, near_p, dist * 6.0 + 10.0), hh)
     } else {
         let hh = dist * (fov.to_radians() * 0.5).tan();
-        (Mat4::perspective(fov, aspect.max(0.1), 0.02, dist * 8.0 + 20.0), hh)
+        (Mat4::perspective(fov, aspect.max(0.1), near_p, dist * 8.0 + 20.0), hh)
     };
     Camera {
         eye,
@@ -411,7 +428,7 @@ fn fit_perspective_dist(bounds: Aabb, dir: Vec3, fov_deg: f32, aspect: f32, min_
     min_dist.max(need)
 }
 
-fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>, pitch_opt: Option<f32>, fov_opt: Option<f32>, custom_cam: Option<&crate::scene::RefCamera>) -> Camera {
+pub(crate) fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>, pitch_opt: Option<f32>, fov_opt: Option<f32>, fixed_dist: Option<f32>, custom_cam: Option<&crate::scene::RefCamera>) -> Camera {
     if let Some(rc) = custom_cam {
         return camera_from_ref(rc, aspect);
     }
@@ -423,12 +440,24 @@ fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>,
     let base_dist = radius * 3.2;
     let near_o = (radius * 0.05).max(1e-5);
 
-    if let (Some(yaw), Some(pitch)) = (yaw_opt, pitch_opt) {
+    if yaw_opt.is_some() || pitch_opt.is_some() {
+        let (def_yaw, def_pitch) = match view_name.to_ascii_lowercase().as_str() {
+            "front" | "+z" => (0.0, 0.0),
+            "back" | "-z" => (180.0, 0.0),
+            "right" | "+x" => (90.0, 0.0),
+            "left" | "-x" => (-90.0, 0.0),
+            "top" | "+y" => (0.0, 85.0),
+            "bottom" | "-y" => (0.0, -85.0),
+            "angle" | "3/4-back" => (-140.0, 16.0),
+            _ => (28.0, 9.0),
+        };
+        let yaw = yaw_opt.unwrap_or(def_yaw);
+        let pitch = pitch_opt.unwrap_or(def_pitch);
         let yr = yaw.to_radians();
         let pr = pitch.clamp(-85.0, 85.0).to_radians();
         let dir = Vec3::new(yr.sin() * pr.cos(), pr.sin(), yr.cos() * pr.cos()).norm();
         let fov = fov_opt.unwrap_or(34.0).clamp(8.0, 110.0);
-        let dist = fit_perspective_dist(bounds, dir, fov, aspect, base_dist);
+        let dist = fixed_dist.unwrap_or_else(|| fit_perspective_dist(bounds, dir, fov, aspect, base_dist));
         let near_p = (dist - radius * 2.5).max(radius * 0.05).max(1e-5);
         let eye = center + dir * dist;
         let view = Mat4::look_at(eye, center, Vec3::Y);
@@ -450,9 +479,9 @@ fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>,
     match view_name.to_ascii_lowercase().as_str() {
         "front" | "+z" => {
             let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
-            let dist = fit_perspective_dist(bounds, Vec3::Z, fov, aspect, base_dist);
+            let dist = fixed_dist.unwrap_or_else(|| fit_perspective_dist(bounds, Vec3::Z, fov, aspect, base_dist));
             let eye = center + Vec3::new(0.0, 0.0, dist);
-            let hh = (sz.y * 0.5).max(sz.x * 0.5 / aspect).max(1e-4) * 1.24;
+            let hh = fixed_dist.map(|d| d * (fov.to_radians() * 0.5).tan()).unwrap_or_else(|| (sz.y * 0.5).max(sz.x * 0.5 / aspect).max(1e-4) * 1.24);
             let hw = hh * aspect;
             let view = Mat4::look_at(eye, center, Vec3::Y);
             let proj = Mat4::ortho(-hw, hw, -hh, hh, near_o, dist * 2.5);
@@ -460,9 +489,9 @@ fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>,
         }
         "back" | "-z" => {
             let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
-            let dist = fit_perspective_dist(bounds, -Vec3::Z, fov, aspect, base_dist);
+            let dist = fixed_dist.unwrap_or_else(|| fit_perspective_dist(bounds, -Vec3::Z, fov, aspect, base_dist));
             let eye = center + Vec3::new(0.0, 0.0, -dist);
-            let hh = (sz.y * 0.5).max(sz.x * 0.5 / aspect).max(1e-4) * 1.24;
+            let hh = fixed_dist.map(|d| d * (fov.to_radians() * 0.5).tan()).unwrap_or_else(|| (sz.y * 0.5).max(sz.x * 0.5 / aspect).max(1e-4) * 1.24);
             let hw = hh * aspect;
             let view = Mat4::look_at(eye, center, Vec3::Y);
             let proj = Mat4::ortho(-hw, hw, -hh, hh, near_o, dist * 2.5);
@@ -470,9 +499,9 @@ fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>,
         }
         "right" | "+x" => {
             let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
-            let dist = fit_perspective_dist(bounds, Vec3::X, fov, aspect, base_dist);
+            let dist = fixed_dist.unwrap_or_else(|| fit_perspective_dist(bounds, Vec3::X, fov, aspect, base_dist));
             let eye = center + Vec3::new(dist, 0.0, 0.0);
-            let hh = (sz.y * 0.5).max(sz.z * 0.5 / aspect).max(1e-4) * 1.24;
+            let hh = fixed_dist.map(|d| d * (fov.to_radians() * 0.5).tan()).unwrap_or_else(|| (sz.y * 0.5).max(sz.z * 0.5 / aspect).max(1e-4) * 1.24);
             let hw = hh * aspect;
             let view = Mat4::look_at(eye, center, Vec3::Y);
             let proj = Mat4::ortho(-hw, hw, -hh, hh, near_o, dist * 2.5);
@@ -480,9 +509,9 @@ fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>,
         }
         "left" | "-x" => {
             let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
-            let dist = fit_perspective_dist(bounds, -Vec3::X, fov, aspect, base_dist);
+            let dist = fixed_dist.unwrap_or_else(|| fit_perspective_dist(bounds, -Vec3::X, fov, aspect, base_dist));
             let eye = center + Vec3::new(-dist, 0.0, 0.0);
-            let hh = (sz.y * 0.5).max(sz.z * 0.5 / aspect).max(1e-4) * 1.24;
+            let hh = fixed_dist.map(|d| d * (fov.to_radians() * 0.5).tan()).unwrap_or_else(|| (sz.y * 0.5).max(sz.z * 0.5 / aspect).max(1e-4) * 1.24);
             let hw = hh * aspect;
             let view = Mat4::look_at(eye, center, Vec3::Y);
             let proj = Mat4::ortho(-hw, hw, -hh, hh, near_o, dist * 2.5);
@@ -490,9 +519,9 @@ fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>,
         }
         "top" | "+y" => {
             let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
-            let dist = fit_perspective_dist(bounds, Vec3::new(0.0, 1.0, 0.001).norm(), fov, aspect, base_dist);
+            let dist = fixed_dist.unwrap_or_else(|| fit_perspective_dist(bounds, Vec3::new(0.0, 1.0, 0.001).norm(), fov, aspect, base_dist));
             let eye = center + Vec3::new(0.0, dist, radius * 0.001);
-            let hh = (sz.z * 0.5).max(sz.x * 0.5 / aspect).max(1e-4) * 1.24;
+            let hh = fixed_dist.map(|d| d * (fov.to_radians() * 0.5).tan()).unwrap_or_else(|| (sz.z * 0.5).max(sz.x * 0.5 / aspect).max(1e-4) * 1.24);
             let hw = hh * aspect;
             let view = Mat4::look_at(eye, center, Vec3::new(0.0, 0.0, -1.0));
             let proj = Mat4::ortho(-hw, hw, -hh, hh, near_o, dist * 2.5);
@@ -501,7 +530,7 @@ fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>,
         "angle" | "3/4-back" => {
             let dir = Vec3::new(-0.62, 0.28, -0.73).norm();
             let fov = fov_opt.unwrap_or(33.0).clamp(8.0, 110.0);
-            let dist = fit_perspective_dist(bounds, dir, fov, aspect, base_dist);
+            let dist = fixed_dist.unwrap_or_else(|| fit_perspective_dist(bounds, dir, fov, aspect, base_dist));
             let near_p = (dist - radius * 2.5).max(radius * 0.05).max(1e-5);
             let eye = center + dir * dist;
             let view = Mat4::look_at(eye, center, Vec3::Y);
@@ -511,7 +540,7 @@ fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>,
         _ => {
             let dir = Vec3::new(0.46, 0.16, 0.87).norm();
             let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
-            let dist = fit_perspective_dist(bounds, dir, fov, aspect, base_dist);
+            let dist = fixed_dist.unwrap_or_else(|| fit_perspective_dist(bounds, dir, fov, aspect, base_dist));
             let near_p = (dist - radius * 2.5).max(radius * 0.05).max(1e-5);
             let eye = center + dir * dist;
             let view = Mat4::look_at(eye, center, Vec3::Y);
@@ -694,6 +723,7 @@ fn render_view(
         if opts.sheet { None } else { opts.yaw_deg },
         if opts.sheet { None } else { opts.pitch_deg },
         if opts.sheet { None } else { opts.fov_deg },
+        if opts.sheet { None } else { opts.fixed_dist },
         if opts.sheet { None } else { opts.custom_camera.as_ref() },
     );
     let (light_dir, fill_dir, key_tint, fill_tint, amb_tint) = match opts.lighting.trim().to_ascii_lowercase().as_str() {
@@ -1590,7 +1620,7 @@ pub fn render_scene(
     };
     let light_dir = Vec3::new(0.55, 0.76, 0.58).norm();
 
-    let shadow_map = if opts.shadows && !matches!(opts.mode, RenderMode::Normal | RenderMode::Depth | RenderMode::Diff) {
+    let shadow_map = if opts.shadows && !matches!(opts.mode, RenderMode::Normal | RenderMode::Depth | RenderMode::Diff | RenderMode::Studio | RenderMode::PathTrace) {
         Some(ShadowMap::build(scene, bounds, light_dir, opts.only_part.as_deref(), opts.filter_parts.as_deref()))
     } else {
         None
@@ -1612,7 +1642,7 @@ pub fn render_scene(
 
             // Overlay 3D wireframe edges with **STRICT UNIFORM ASPECT-PRESERVING SCALE**!
             let mut wire_on_ref = crop_fb_clone(&crop_fb);
-            let cam = make_camera(bounds, cmp_view, pw as f32 / ph as f32, p_opts.yaw_deg, p_opts.pitch_deg, p_opts.fov_deg, p_opts.custom_camera.as_ref());
+            let cam = make_camera(bounds, cmp_view, pw as f32 / ph as f32, p_opts.yaw_deg, p_opts.pitch_deg, p_opts.fov_deg, p_opts.fixed_dist, p_opts.custom_camera.as_ref());
             let ref_mask = crop_fb.sil_mask.clone(); let rbb = mask_bbox(&ref_mask, pw as usize, ph as usize);
             let mbb = mask_bbox(&part_fb.sil_mask, pw as usize, ph as usize);
             let rw_px = (rbb.2.saturating_sub(rbb.0)).max(1) as f32;
@@ -1774,27 +1804,46 @@ pub fn render_scene(
         let ph = (opts.height.saturating_sub(header_h) / 2).max(220);
         let views = ["front", "right", "hero", "back", "left", "top"];
         let mut panels: Vec<Framebuffer> = Vec::with_capacity(6);
-        if matches!(opts.mode, RenderMode::Studio) {
-            // True 6-panel PBR raytraced studio contact sheet sharing ONE SceneBvh across all 6 views!
+        if matches!(opts.mode, RenderMode::Studio | RenderMode::PathTrace) {
+            // True 6-panel PBR / PathTrace contact sheet sharing ONE SAH SceneBvh across all 6 views!
             let bvh = crate::raytrace::SceneBvh::build(scene, opts.only_part.as_deref(), opts.filter_parts.as_deref());
             let aspect = pw as f32 / ph.max(1) as f32;
             let panel_ao = opts.ao_rays.clamp(4, 16);
+            let panel_spp = opts.samples.clamp(4, 64);
             for &vn in &views {
-                let cam = make_camera(bounds, vn, aspect, opts.yaw_deg, opts.pitch_deg, opts.fov_deg, opts.custom_camera.as_ref());
-                let rgba = crate::raytrace::render_studio_with_bvh(
-                    &bvh,
-                    bounds,
-                    cam.eye,
-                    cam.target,
-                    cam.fov_deg,
-                    pw,
-                    ph,
-                    panel_ao,
-                    &opts.lighting,
-                    opts.only_part.is_some(),
-                    opts.show_wire,
-                    opts.ssaa,
-                );
+                let cam = make_camera(bounds, vn, aspect, None, None, opts.fov_deg, opts.fixed_dist, None);
+                let rgba = if matches!(opts.mode, RenderMode::PathTrace) {
+                    let pt_cfg = crate::pathtrace::PathTraceConfig {
+                        width: pw,
+                        height: ph,
+                        samples: panel_spp,
+                        max_bounces: opts.max_bounces.clamp(1, 12),
+                        denoise: opts.denoise,
+                        lighting_preset: opts.lighting.clone(),
+                        exposure_override: opts.exposure,
+                        aperture_override: opts.aperture,
+                        focus_dist_override: opts.focus_dist,
+                        frame_index: 0,
+                    };
+                    crate::pathtrace::render_pathtraced_with_bvh(
+                        scene, &bvh, bounds, cam.eye, cam.target, cam.fov_deg, &pt_cfg, None,
+                    )
+                } else {
+                    crate::raytrace::render_studio_with_bvh(
+                        &bvh,
+                        bounds,
+                        cam.eye,
+                        cam.target,
+                        cam.fov_deg,
+                        pw,
+                        ph,
+                        panel_ao,
+                        &opts.lighting,
+                        opts.only_part.is_some(),
+                        opts.show_wire,
+                        opts.ssaa,
+                    )
+                };
                 let mut fb = Framebuffer {
                     w: pw,
                     h: ph,
@@ -1806,9 +1855,9 @@ pub fn render_scene(
                     let fwd = (cam.target - cam.eye).norm_or(Vec3::new(0.0, 0.0, -1.0));
                     let rt = fwd.cross(Vec3::Y).norm_or(Vec3::X);
                     let up_v = rt.cross(fwd).norm_or(Vec3::Y);
-                    let dist = (cam.eye - cam.target).len().max(0.2);
+                    let dist = (cam.eye - cam.target).len().max(1e-3);
                     let view_m = Mat4::look_at(cam.eye, cam.target, up_v);
-                    let proj_m = Mat4::perspective(cam.fov_deg, aspect, (dist * 0.01).max(0.02), dist * 12.0 + 50.0);
+                    let proj_m = Mat4::perspective(cam.fov_deg, aspect, (dist * 0.005).clamp(1e-4, 0.02), dist * 12.0 + 50.0);
                     Camera {
                         eye: cam.eye,
                         target: cam.target,
@@ -1826,7 +1875,8 @@ pub fn render_scene(
                 };
                 draw_scene_overlays(&mut fb, scene, opts, &studio_cam, pw, ph);
                 if opts.show_labels {
-                    fb.draw_pill_label(6, 6, &format!("{} PBR", studio_cam.label), [248, 250, 255], [22, 28, 38], 1);
+                    let tag = if matches!(opts.mode, RenderMode::PathTrace) { "PT" } else { "PBR" };
+                    fb.draw_pill_label(6, 6, &format!("{} {}", studio_cam.label, tag), [248, 250, 255], [22, 28, 38], 1);
                 }
                 for x in 0..pw as i32 {
                     fb.blend_px(x, 0, [110, 125, 145], 0.5);
@@ -1884,9 +1934,82 @@ pub fn render_scene(
             "diff": diff_stats,
         });
         (sheet, meta)
+    } else if matches!(opts.mode, RenderMode::PathTrace) {
+        let aspect = opts.width as f32 / opts.height.max(1) as f32;
+        let cam = make_camera(bounds, &opts.view, aspect, opts.yaw_deg, opts.pitch_deg, opts.fov_deg, opts.fixed_dist, opts.custom_camera.as_ref());
+        let pt_cfg = crate::pathtrace::PathTraceConfig {
+            width: opts.width,
+            height: opts.height,
+            samples: opts.samples.clamp(1, 512),
+            max_bounces: opts.max_bounces.clamp(1, 12),
+            denoise: opts.denoise,
+            lighting_preset: opts.lighting.clone(),
+            exposure_override: opts.exposure,
+            aperture_override: opts.aperture,
+            focus_dist_override: opts.focus_dist,
+            frame_index: 0,
+        };
+        let rgba = crate::pathtrace::render_pathtraced(
+            scene,
+            bounds,
+            cam.eye,
+            cam.target,
+            cam.fov_deg,
+            &pt_cfg,
+            opts.only_part.as_deref(),
+            opts.filter_parts.as_deref(),
+            None,
+        );
+        let mut fb = Framebuffer {
+            w: opts.width,
+            h: opts.height,
+            rgba,
+            depth: vec![1.0; (opts.width * opts.height) as usize],
+            sil_mask: vec![false; (opts.width * opts.height) as usize],
+        };
+        let pt_cam = if cam.ortho {
+            let fwd = (cam.target - cam.eye).norm_or(Vec3::new(0.0, 0.0, -1.0));
+            let rt = fwd.cross(Vec3::Y).norm_or(Vec3::X);
+            let up_v = rt.cross(fwd).norm_or(Vec3::Y);
+            let dist = (cam.eye - cam.target).len().max(1e-3);
+            let view_m = Mat4::look_at(cam.eye, cam.target, up_v);
+            let proj_m = Mat4::perspective(cam.fov_deg, aspect, (dist * 0.005).clamp(1e-4, 0.02), dist * 12.0 + 50.0);
+            Camera {
+                eye: cam.eye,
+                target: cam.target,
+                ortho: false,
+                half_h: cam.half_h,
+                fov_deg: cam.fov_deg,
+                aspect,
+                vp: proj_m.mul_mat(&view_m),
+                label: cam.label.clone(),
+                right_axis: cam.right_axis,
+                up_axis: cam.up_axis,
+            }
+        } else {
+            cam
+        };
+        draw_scene_overlays(&mut fb, scene, opts, &pt_cam, opts.width, opts.height);
+        if opts.show_labels {
+            let ltag = format!("PATHTRACE {}SPP{}", pt_cfg.samples, if pt_cfg.denoise { " +SVGF" } else { "" });
+            fb.draw_pill_label(6, 6, &ltag, [248, 250, 255], [22, 28, 38], 1);
+        }
+        let meta = serde_json::json!({
+            "mode": "PathTrace",
+            "lighting": opts.lighting,
+            "samples": pt_cfg.samples,
+            "bounces": pt_cfg.max_bounces,
+            "denoise": pt_cfg.denoise,
+            "lights": scene.lights.len(),
+            "width": fb.w,
+            "height": fb.h,
+            "verts": scene.total_verts(),
+            "tris": scene.total_tris(),
+        });
+        (fb, meta)
     } else if matches!(opts.mode, RenderMode::Studio) {
         let aspect = opts.width as f32 / opts.height.max(1) as f32;
-        let cam = make_camera(bounds, &opts.view, aspect, opts.yaw_deg, opts.pitch_deg, opts.fov_deg, opts.custom_camera.as_ref());
+        let cam = make_camera(bounds, &opts.view, aspect, opts.yaw_deg, opts.pitch_deg, opts.fov_deg, opts.fixed_dist, opts.custom_camera.as_ref());
         let rgba = crate::raytrace::render_studio_raytraced(
             scene,
             bounds,
@@ -1914,9 +2037,9 @@ pub fn render_scene(
             let fwd = (cam.target - cam.eye).norm_or(Vec3::new(0.0, 0.0, -1.0));
             let rt = fwd.cross(Vec3::Y).norm_or(Vec3::X);
             let up_v = rt.cross(fwd).norm_or(Vec3::Y);
-            let dist = (cam.eye - cam.target).len().max(0.2);
+            let dist = (cam.eye - cam.target).len().max(1e-3);
             let view_m = Mat4::look_at(cam.eye, cam.target, up_v);
-            let proj_m = Mat4::perspective(cam.fov_deg, aspect, (dist * 0.01).max(0.02), dist * 12.0 + 50.0);
+            let proj_m = Mat4::perspective(cam.fov_deg, aspect, (dist * 0.005).clamp(1e-4, 0.02), dist * 12.0 + 50.0);
             Camera {
                 eye: cam.eye,
                 target: cam.target,
@@ -1959,7 +2082,7 @@ pub fn render_scene(
             let hi = render_view(scene, opts, bounds, &opts.view, opts.width * 2, opts.height * 2, shadow_map.as_ref(), diff_map_opt.as_ref());
             let mut ds = downsample_2x(&hi);
             let aspect = opts.width as f32 / opts.height.max(1) as f32;
-            let cam = make_camera(bounds, &opts.view, aspect, opts.yaw_deg, opts.pitch_deg, opts.fov_deg, opts.custom_camera.as_ref());
+            let cam = make_camera(bounds, &opts.view, aspect, opts.yaw_deg, opts.pitch_deg, opts.fov_deg, opts.fixed_dist, opts.custom_camera.as_ref());
             draw_view_annotations(&mut ds, scene, opts, &cam, bounds, opts.width, opts.height);
             ds
         } else {

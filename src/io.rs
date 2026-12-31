@@ -125,6 +125,7 @@ pub fn shrink_png_for_mcp(png_bytes: &[u8], max_bytes: usize) -> Vec<u8> {
     best_so_far
 }
 
+#[allow(dead_code)]
 pub fn save_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {

@@ -405,7 +405,7 @@ pub fn send_request(port: u16, path: &str, json_body: Option<&Value>) -> Result<
     let addr = format!("127.0.0.1:{port}");
     let mut stream = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(800))
         .map_err(|e| format!("cannot connect to karv daemon on {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1800)));
     let payload = json_body.map(|v| v.to_string()).unwrap_or_default();
     let method = if json_body.is_some() { "POST" } else { "GET" };
     let req = format!(

@@ -1,4 +1,4 @@
-use crate::io::{base64_encode, encode_png_bytes, export_glb, export_obj, export_stl, load_image_rgba, load_project, save_png, save_project};
+use crate::io::{base64_encode, encode_png_bytes, export_glb, export_obj, export_stl, load_image_rgba, load_project, save_project};
 use crate::math::{Vec3, parse_color, parse_color_strict};
 use crate::mesh::{StrandPoint, make_cylinder_caps, make_extrude, make_gem, make_hollow_frame, make_icosphere, make_lathe, make_loft_rings, make_param_loft, make_strand_ext, make_subdiv_box, make_torus};
 use crate::py_sandbox;
@@ -8,7 +8,7 @@ use crate::ref_vision::{
     ref_trace_render, ref_trace_seed_points, ref_trace_to_3d_data,
 };
 use crate::render::{RenderMode, RenderOptions, render_scene};
-use crate::scene::{Part, ProjectState, sanitize};
+use crate::scene::{Part, ProjectState, SceneLight, sanitize};
 use crate::sculpt::{BrushMask, Falloff, LatticeCage, PaintParams, bake_vertex_ao, brush_crease_stroke, brush_flatten, brush_grab, brush_inflate, brush_noise, brush_pinch, brush_smooth, conform_to_target, deform_modifier, make_wrapped_band, paint_faces_textured, paint_normal, paint_sphere, symmetrize_mesh};
 use crate::sdf::{SdfBoolOp, SdfNode, SdfShape, SdfStack};
 use serde_json::{Value, json};
@@ -211,6 +211,7 @@ fn is_valid_render_mode(s: &str) -> bool {
         s.trim().to_ascii_lowercase().as_str(),
         "" | "shaded" | "flat" | "wire" | "wireframe" | "clay" | "normal" | "normals"
         | "depth" | "z" | "zones" | "diff" | "studio" | "pbr" | "raytrace" | "cycles"
+        | "pathtrace" | "pt" | "cycles_pt" | "cinema" | "cinematic" | "photoreal"
     )
 }
 
@@ -229,6 +230,8 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
     const RENDER_KEYS: &[&str] = &[
         "cmd", "action", "render", "render_opts", "out", "include_base64",
         "width", "height", "mode", "sheet", "view", "yaw", "pitch", "fov", "fov_deg",
+        "target", "dist", "samples", "spp", "bounces", "max_bounces", "denoise",
+        "temporal", "temporal_denoise", "exposure", "aperture", "focus_dist",
         "lighting", "shadows", "ssaa", "ao_rays", "grid", "rulers", "wire", "bbox",
         "handles", "lattice", "faces", "verts", "labels", "skeleton", "title",
         "only_part", "only", "zoom_part", "zoom_box", "slice", "ref_compare", "part_compare",
@@ -311,6 +314,13 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "anim_keyframe" => Some(&["clip", "name", "keyframes", "bone", "time", "rot_deg", "rot", "pos", "scale", "extend"]),
         "anim_sheet" => Some(&["clip", "name", "frames", "floor_y"]),
         "anim_video" | "turntable" => Some(&["clip", "name", "turntable", "frames", "fps", "speed", "qp", "path"]),
+        "light_add" => Some(&["name", "kind", "type", "pos", "target", "color", "intensity", "size", "width", "height", "visible"]),
+        "light_delete" => Some(&["name"]),
+        "light_list" | "light_clear" => Some(&[]),
+        "set_environment" => Some(&[
+            "env_top", "env_bot", "env_strength", "floor_enabled", "floor_y",
+            "floor_color", "floor_roughness", "floor_metallic", "exposure", "aperture", "focus_dist",
+        ]),
         "anim_diagnose" => Some(&["clip", "name", "floor_y"]),
         "morph_save" => Some(&["part", "name", "base_snapshot", "target_part", "restore_base"]),
         "morph_set" => Some(&["part", "name", "weight", "weights"]),
@@ -839,7 +849,7 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
     let r_colliding = if force_render { r } else { nested.unwrap_or(&Value::Null) };
     let mode_s = s1(r_colliding.get("mode"), "shaded");
     if !is_valid_render_mode(mode_s) {
-        return Err(format!("unknown render mode '{mode_s}'; valid modes: shaded, flat, wire, clay, normal, depth, zones, diff, studio"));
+        return Err(format!("unknown render mode '{mode_s}'; valid modes: shaded, flat, wire, clay, normal, depth, zones, diff, studio, pathtrace"));
     }
     let lighting_s = s1(r.get("lighting"), "studio");
     if !is_valid_lighting(lighting_s) {
@@ -863,7 +873,7 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         || r.get("pitch").is_some();
     let sheet = match r.get("sheet").and_then(|v| v.as_bool()) {
         Some(b) => b,
-        None => if matches!(mode, RenderMode::Studio) || explicit_view { false } else { default_sheet },
+        None => if matches!(mode, RenderMode::Studio | RenderMode::PathTrace) || explicit_view { false } else { default_sheet },
     };
     let parse_dim = |key: &str, default_v: u32| -> Result<u32, String> {
         match r_colliding.get(key) {
@@ -976,7 +986,7 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         height,
         mode,
         sheet,
-        view,
+        view: view.clone(),
         only_part: r.get("only_part").or_else(|| r.get("only")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
         zoom_part: r.get("zoom_part").and_then(|v| v.as_str()).map(|s| s.to_string()),
         zoom_box,
@@ -994,6 +1004,12 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         shadows: b1(r.get("shadows"), true),
         ssaa: b1(r.get("ssaa"), false),
         ao_rays: u1(r.get("ao_rays"), 16) as u32,
+        samples: pos_usize_arg(r.get("samples").or_else(|| r.get("spp")), 32, "samples")?.clamp(1, 512) as u32,
+        max_bounces: pos_usize_arg(r.get("bounces").or_else(|| r.get("max_bounces")), 5, "bounces")?.clamp(1, 12) as u32,
+        denoise: b1(r.get("denoise"), true),
+        exposure: r.get("exposure").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(0.05, 16.0)),
+        aperture: r.get("aperture").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(0.0, 2.0)),
+        focus_dist: r.get("focus_dist").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| (v as f32).max(0.0)),
         ref_compare,
         part_compare,
         ref_crop: r.get("ref_crop").and_then(|v| v.as_array()).and_then(|a| {
@@ -1008,7 +1024,39 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         yaw_deg: r.get("yaw").and_then(|v| v.as_f64()).map(|v| v as f32),
         pitch_deg: r.get("pitch").and_then(|v| v.as_f64()).map(|v| v as f32),
         fov_deg,
-        custom_camera,
+        fixed_dist: r.get("dist").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 1e-4).map(|v| v as f32),
+        custom_camera: if custom_camera.is_some() {
+            custom_camera
+        } else if let Some(tgt_arr) = r.get("target").and_then(|v| v.as_array()).filter(|a| a.len() >= 3) {
+            let (def_yaw, def_pitch) = match view.to_ascii_lowercase().as_str() {
+                "front" | "+z" => (0.0, 0.0),
+                "back" | "-z" => (180.0, 0.0),
+                "right" | "+x" => (90.0, 0.0),
+                "left" | "-x" => (-90.0, 0.0),
+                "top" | "+y" => (0.0, 85.0),
+                "bottom" | "-y" => (0.0, -85.0),
+                _ => (24.0, 14.0),
+            };
+            let bb = state.scene.bbox(None);
+            let auto_d = if bb.is_valid() { (bb.size().len() * 1.6).max(0.2) } else { 3.0 };
+            let dist_v = r.get("dist").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 1e-4).map(|v| v as f32).unwrap_or(auto_d);
+            Some(crate::scene::RefCamera {
+                yaw_deg: f1(r.get("yaw"), def_yaw),
+                pitch_deg: f1(r.get("pitch"), def_pitch),
+                fov_deg: fov_deg.unwrap_or(34.0),
+                dist: dist_v,
+                target: [
+                    tgt_arr[0].as_f64().unwrap_or(0.0) as f32,
+                    tgt_arr[1].as_f64().unwrap_or(0.0) as f32,
+                    tgt_arr[2].as_f64().unwrap_or(0.0) as f32,
+                ],
+                ortho: false,
+                aspect: width as f32 / height.max(1) as f32,
+                ortho_half_h: 0.0,
+            })
+        } else {
+            None
+        },
         align_mode: s1(r.get("align"), "auto").to_ascii_lowercase(),
         custom_mask,
         shadow_reject: b1(r.get("shadow_reject"), true),
@@ -1040,7 +1088,12 @@ fn attach_optional_render(
     let png_bytes = encode_png_bytes(fb.w, fb.h, &fb.rgba)?;
     if let Some(out_path) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         let resolved = resolve_write_path(state, out_path, false)?;
-        save_png(&resolved, fb.w, fb.h, &fb.rgba)?;
+        if let Some(parent) = resolved.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+            }
+        }
+        std::fs::write(&resolved, &png_bytes).map_err(|e| format!("failed to write png '{}': {e}", resolved.display()))?;
         resp["saved_image"] = json!(resolved.display().to_string());
     }
     let rms = (tr.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
@@ -5725,9 +5778,9 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             } else {
                 default_frames
             };
-            let frames = (req_frames_i as usize).clamp(2, 240);
-            if req_frames_i < 2 || req_frames_i > 240 {
-                warnings.push(format!("anim_video frames clamped from {req_frames_i} to {frames} (limit 2..240)"));
+            let frames = (req_frames_i as usize).clamp(2, 600);
+            if req_frames_i < 2 || req_frames_i > 600 {
+                warnings.push(format!("anim_video frames clamped from {req_frames_i} to {frames} (limit 2..600)"));
             }
             let view = s1(cmd.get("view"), "hero");
             if !is_valid_view(view) {
@@ -5735,6 +5788,16 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let yaw = cmd.get("yaw").and_then(|v| v.as_f64()).map(|v| v as f32);
             let pitch = cmd.get("pitch").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let fov = if let Some(fv) = cmd.get("fov").or_else(|| cmd.get("fov_deg")).filter(|v| !v.is_null()) {
+                let f = fv.as_f64().ok_or("fov must be a finite number in (0, 180)")? as f32;
+                if !f.is_finite() || f <= 0.0 || f >= 180.0 {
+                    return Err(format!("fov must be in (0, 180) degrees (got {f})"));
+                }
+                Some(f.clamp(8.0, 110.0))
+            } else {
+                None
+            };
+            let fixed_dist_opt = cmd.get("dist").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 1e-4).map(|v| v as f32);
             let mode_s = s1(cmd.get("mode"), "shaded");
             if !is_valid_render_mode(mode_s) {
                 return Err(format!("unknown render mode '{mode_s}'"));
@@ -5749,15 +5812,60 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let raw_w = u1(cmd.get("width"), 480) as u32;
             let raw_h = u1(cmd.get("height"), 480) as u32;
             let raw_qp = u1(cmd.get("qp"), 22) as i32;
-            let w = raw_w.clamp(128, 1280);
-            let h = raw_h.clamp(128, 1280);
+            let w = raw_w.clamp(128, 1920);
+            let h = raw_h.clamp(128, 1920);
             let qp = raw_qp.clamp(12, 42);
-            if raw_w < 128 || raw_w > 1280 || raw_h < 128 || raw_h > 1280 {
-                warnings.push(format!("anim_video dimensions clamped from {raw_w}x{raw_h} to {w}x{h} (limit 128..1280)"));
+            if raw_w < 128 || raw_w > 1920 || raw_h < 128 || raw_h > 1920 {
+                warnings.push(format!("anim_video dimensions clamped from {raw_w}x{raw_h} to {w}x{h} (limit 128..1920)"));
             }
             if raw_qp < 12 || raw_qp > 42 {
                 warnings.push(format!("anim_video qp clamped from {raw_qp} to {qp} (limit 12..42)"));
             }
+            let use_ref_cam = b1(cmd.get("use_ref_camera"), false) || view.eq_ignore_ascii_case("ref");
+            let custom_camera = if use_ref_cam {
+                let rc = state.scene.ref_camera.clone().ok_or("use_ref_camera requires a solved ref_camera (call ref_solve_camera first)")?;
+                Some(rc)
+            } else if let Some(tgt_arr) = cmd.get("target").and_then(|v| v.as_array()).filter(|a| a.len() >= 3) {
+                let (def_yaw, def_pitch) = match view.to_ascii_lowercase().as_str() {
+                    "front" | "+z" => (0.0, 0.0),
+                    "back" | "-z" => (180.0, 0.0),
+                    "right" | "+x" => (90.0, 0.0),
+                    "left" | "-x" => (-90.0, 0.0),
+                    "top" | "+y" => (0.0, 85.0),
+                    "bottom" | "-y" => (0.0, -85.0),
+                    _ => (24.0, 14.0),
+                };
+                let bb = state.scene.bbox(None);
+                let auto_d = if bb.is_valid() { (bb.size().len() * 1.6).max(0.2) } else { 3.0 };
+                Some(crate::scene::RefCamera {
+                    yaw_deg: yaw.unwrap_or(def_yaw),
+                    pitch_deg: pitch.unwrap_or(def_pitch),
+                    fov_deg: fov.unwrap_or(34.0),
+                    dist: fixed_dist_opt.unwrap_or(auto_d),
+                    target: [
+                        tgt_arr[0].as_f64().unwrap_or(0.0) as f32,
+                        tgt_arr[1].as_f64().unwrap_or(0.0) as f32,
+                        tgt_arr[2].as_f64().unwrap_or(0.0) as f32,
+                    ],
+                    ortho: false,
+                    aspect: w as f32 / h.max(1) as f32,
+                    ortho_half_h: 0.0,
+                })
+            } else {
+                None
+            };
+            let extra = crate::video::VideoExtraOpts {
+                samples: pos_usize_arg(cmd.get("samples").or_else(|| cmd.get("spp")), 24, "samples")?.clamp(1, 512) as u32,
+                max_bounces: pos_usize_arg(cmd.get("bounces").or_else(|| cmd.get("max_bounces")), 5, "bounces")?.clamp(1, 12) as u32,
+                denoise: b1(cmd.get("denoise"), true),
+                temporal_denoise: b1(cmd.get("temporal").or_else(|| cmd.get("temporal_denoise")), true),
+                fov_deg: fov,
+                fixed_dist: fixed_dist_opt,
+                exposure: cmd.get("exposure").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(0.05, 16.0)),
+                aperture: cmd.get("aperture").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(0.0, 2.0)),
+                focus_dist: cmd.get("focus_dist").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| (v as f32).max(0.0)),
+                custom_camera,
+            };
             let default_out = if !clip_name.is_empty() { format!("{}.mp4", sanitize(clip_name)) } else { "turntable.mp4".to_string() };
             let raw_out = s1(cmd.get("out").or_else(|| cmd.get("path")), &default_out);
             let resolved = resolve_write_path(state, raw_out, false)?;
@@ -5772,12 +5880,158 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let mut info = crate::video::render_anim_video(
                 &state.scene, clip_opt.as_ref(), turntable, frames, fps, speed, view, yaw, pitch,
-                mode, lighting, show_skeleton, ao_rays, w, h, qp, &resolved
+                mode, lighting, show_skeleton, ao_rays, w, h, qp, &extra, &resolved
             )?;
             if !warnings.is_empty() {
                 info["warnings"] = json!(warnings);
             }
             Ok(ExecResult { json: info, png_bytes: None })
+        }
+
+        // ==================== CUSTOM SCENE LIGHTS & ENVIRONMENT (PATHTRACE) ====================
+        "light_add" => {
+            let name = s1(cmd.get("name"), "key_light").trim().to_string();
+            if name.is_empty() {
+                return Err("light_add requires a non-empty 'name'".into());
+            }
+            let kind = s1(cmd.get("kind").or_else(|| cmd.get("type")), "area").trim().to_ascii_lowercase();
+            if !matches!(kind.as_str(), "area" | "rect" | "disk" | "disc" | "point" | "sphere" | "omni" | "sun" | "directional" | "dir") {
+                return Err(format!("unknown light kind '{kind}'; valid: area, disk, point, sun"));
+            }
+            let pos = f3(cmd.get("pos"), [2.0, 2.5, 2.0]);
+            let target = f3(cmd.get("target"), [0.0, 0.0, 0.0]);
+            if !pos.iter().all(|v| v.is_finite()) || !target.iter().all(|v| v.is_finite()) {
+                return Err("light_add 'pos' and 'target' must contain finite coordinates".into());
+            }
+            let color = color_arg_strict(cmd.get("color"), [1.0, 1.0, 1.0], "color")?;
+            let raw_int = f1(cmd.get("intensity"), 12.0);
+            let raw_size = f1(cmd.get("size").or_else(|| cmd.get("width")), 1.5);
+            let raw_height = f1(cmd.get("height"), raw_size);
+            if !raw_int.is_finite() || !raw_size.is_finite() || !raw_height.is_finite() {
+                return Err("light_add 'intensity', 'size', and 'height' must be finite numbers".into());
+            }
+            let intensity = raw_int.clamp(0.0, 10000.0);
+            let size = raw_size.clamp(0.01, 10000.0);
+            let height = raw_height.clamp(0.01, 10000.0);
+            let visible = b1(cmd.get("visible"), true);
+            state.push_undo("light_add");
+            state.scene.lights.retain(|l| l.name != name);
+            state.scene.lights.push(SceneLight {
+                name: name.clone(),
+                kind: kind.clone(),
+                pos,
+                target,
+                color,
+                intensity,
+                size,
+                height,
+                visible,
+            });
+            let resp = json!({
+                "ok": true,
+                "cmd": "light_add",
+                "name": name,
+                "kind": kind,
+                "light_count": state.scene.lights.len(),
+                "op_ms": ms(t0),
+            });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        "light_list" => {
+            let list: Vec<Value> = state.scene.lights.iter().map(|l| json!({
+                "name": l.name,
+                "kind": l.kind,
+                "pos": l.pos,
+                "target": l.target,
+                "color": l.color,
+                "intensity": l.intensity,
+                "size": l.size,
+                "height": l.height,
+                "visible": l.visible,
+            })).collect();
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true,
+                    "cmd": "light_list",
+                    "light_count": list.len(),
+                    "lights": list,
+                }),
+                png_bytes: None,
+            })
+        }
+        "light_delete" => {
+            let name = s1(cmd.get("name"), "");
+            if !state.scene.lights.iter().any(|l| l.name == name) {
+                return Err(format!("light '{name}' not found"));
+            }
+            state.push_undo("light_delete");
+            state.scene.lights.retain(|l| l.name != name);
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "light_delete", "name": name, "light_count": state.scene.lights.len() }),
+                png_bytes: None,
+            })
+        }
+        "light_clear" => {
+            let cleared = state.scene.lights.len();
+            state.push_undo("light_clear");
+            state.scene.lights.clear();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "light_clear", "cleared": cleared }),
+                png_bytes: None,
+            })
+        }
+        "set_environment" => {
+            // Validate ALL fields BEFORE push_undo and scene mutation (atomic on error!)
+            let new_env_top = if let Some(v) = cmd.get("env_top").filter(|v| !v.is_null()) {
+                Some(color_arg_strict(Some(v), [0.1, 0.12, 0.16], "env_top")?)
+            } else { None };
+            let new_env_bot = if let Some(v) = cmd.get("env_bot").filter(|v| !v.is_null()) {
+                Some(color_arg_strict(Some(v), [0.14, 0.16, 0.2], "env_bot")?)
+            } else { None };
+            let new_floor_col = if let Some(v) = cmd.get("floor_color").filter(|v| !v.is_null()) {
+                Some(color_arg_strict(Some(v), [0.18, 0.19, 0.22], "floor_color")?)
+            } else { None };
+            let finite_f32 = |key: &str| -> Result<Option<f32>, String> {
+                match cmd.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => {
+                        let f = v.as_f64().ok_or_else(|| format!("set_environment '{key}' must be a number"))? as f32;
+                        if !f.is_finite() {
+                            return Err(format!("set_environment '{key}' must be finite"));
+                        }
+                        Ok(Some(f))
+                    }
+                }
+            };
+            let new_env_strength = finite_f32("env_strength")?.map(|v| v.clamp(0.0, 100.0));
+            let new_floor_y = finite_f32("floor_y")?;
+            let new_floor_rough = finite_f32("floor_roughness")?.map(|v| v.clamp(0.04, 1.0));
+            let new_floor_metal = finite_f32("floor_metallic")?.map(|v| v.clamp(0.0, 1.0));
+            let new_exposure = finite_f32("exposure")?.map(|v| v.clamp(0.05, 16.0));
+            let new_aperture = finite_f32("aperture")?.map(|v| v.clamp(0.0, 2.0));
+            let new_focus = finite_f32("focus_dist")?.map(|v| v.max(0.0));
+            let new_floor_en = cmd.get("floor_enabled").and_then(|x| x.as_bool());
+
+            state.push_undo("set_environment");
+            let env = &mut state.scene.environment;
+            if let Some(c) = new_env_top { env.env_top = Some(c); }
+            if let Some(c) = new_env_bot { env.env_bot = Some(c); }
+            if let Some(v) = new_env_strength { env.env_strength = v; }
+            if let Some(b) = new_floor_en { env.floor_enabled = Some(b); }
+            if let Some(v) = new_floor_y { env.floor_y = Some(v); }
+            if let Some(c) = new_floor_col { env.floor_color = Some(c); }
+            if let Some(v) = new_floor_rough { env.floor_roughness = Some(v); }
+            if let Some(v) = new_floor_metal { env.floor_metallic = Some(v); }
+            if let Some(v) = new_exposure { env.exposure = v; }
+            if let Some(v) = new_aperture { env.aperture = v; }
+            if let Some(v) = new_focus { env.focus_dist = v; }
+            let resp = json!({
+                "ok": true,
+                "cmd": "set_environment",
+                "environment": state.scene.environment,
+                "op_ms": ms(t0),
+            });
+            attach_optional_render(state, cmd, resp, false, false)
         }
 
         // ==================== EXTERNAL IMPORT (.glb / .gltf / .obj / .stl) & REPAIR ====================

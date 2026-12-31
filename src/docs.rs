@@ -77,9 +77,11 @@ const TOPIC_DOCS: &[(&str, &str)] = &[
 - paint_wear(part|'all', cavity_color, cavity_strength, edge_color, edge_strength): automatic curvature-based edge-wear + crevice grime/AO.
 - uv_unwrap(part|'all', mode='box'|'planar'|'cylindrical'|'spherical', scale=1.0): generates TEXCOORD_0."),
 
-    ("lighting", "Inspection, PBR Studio Raytracer & Cinematic Lighting:
-- inspect(mode='shaded'|'studio'|'clay'|'flat'|'wire'|'normal'|'depth'|'zones'|'diff', sheet=bool, view='hero'|'front'|'back'|'left'|'right'|'top'|'angle'|'ref', yaw?, pitch?, fov_deg?, zoom_part?, zoom_box?, only_part?, parts[]?, exclude_groups[]?, skeleton=bool, width, height, out?).
-- Studio PBR raytracer (works on both single views AND sheet=true 6-panel turnarounds): real cross-part AO, soft shadows, GGX + dual-lobe clearcoat, 1-bounce BVH reflections (chrome/car paint), multi-interface Snell refraction (glass/water), footprint-filtered 3D procedural bump, SSS wrap, sheen, emissive, ACES tone mapping.
+    ("lighting", "Inspection, Studio Raytracer, Monte Carlo Path Tracer & Physical Lighting:
+- inspect(mode='shaded'|'studio'|'pathtrace'|'clay'|'flat'|'wire'|'normal'|'depth'|'zones'|'diff', sheet=bool, view='hero'|'front'|'back'|'left'|'right'|'top'|'angle'|'ref', yaw?, pitch?, fov_deg?, target?, dist?, samples=32, bounces=5, denoise=true, exposure?, aperture?, focus_dist?, zoom_part?, zoom_box?, only_part?, parts[]?, exclude_groups[]?, skeleton=bool, width, height, out?).
+- Monte Carlo Path Tracer (mode='pathtrace'): full multi-bounce GI, GGX VNDF, NEE + Veach MIS, physical glass/water Snell refraction + Beer-Lambert absorption, thin-lens DoF, SVGF wavelet + temporal denoiser, AgX-neutral tone map.
+- Custom physical lighting for pathtrace: light_add(name, kind='area'|'disk'|'point'|'sun', pos, target?, color?, intensity, size, height?, visible?), light_list(), light_delete(name), light_clear(), set_environment(env_top?, env_bot?, env_strength?, floor_enabled?, floor_y?, floor_color?, floor_roughness?, floor_metallic?, exposure?, aperture?, focus_dist?).
+- Studio PBR raytracer (mode='studio', single views & sheet=true 6-panel turnarounds): fast cross-part AO, soft shadows, GGX + clearcoat, 1-bounce reflections, footprint-filtered 3D procedural bump, ACES tone mapping.
 - lighting presets: 'studio' (default Cycles softbox), 'daylight'/'miami' (coastal sun + azure sky), 'sunset' (golden hour), 'night_neon' (dark cyan+magenta neon rim + glowing emissives), 'dramatic' (high-contrast dark hero showcase).
 - Resolution: up to 2048x2048 inline, or up to 4096x4096 when saving to disk via out. Aspect-preserving clamps emit warnings."),
 
@@ -105,8 +107,8 @@ const TOPIC_DOCS: &[(&str, &str)] = &[
     ("animation", "Animation Cycles, Visual Contact Sheets & Automated 3D QA:
 - Ready parametric cycles: anim_preset(preset='idle'|'walk'|'run'|'jump'|'wave'|'attack'|'celebrate', name?, duration?, stride=1.0, arm_swing=1.0, bounce=1.0, lean=0.0, fps=24).
 - Custom clips: anim_create(name, duration, fps=24, looping=true) -> anim_keyframe(clip, time, bone, rot_deg, pos?, scale? | keyframes:[...]). Manage via anim_list() / anim_delete(clip).
-- Visual Contact Sheet (never animate blind!): anim_sheet(clip, frames=8..12, view='hero'|'right', yaw?, pitch?, mode='shaded'|'studio', skeleton=bool, floor_y?, width=260, height=260, out?) renders all frames in ONE PNG with timestamps, red error badges, and full diagnostics.
-- Fast Video Export (100% self-contained compressed H.264 Constrained Baseline MP4 or GIF89a, zero external ffmpeg): anim_video(clip?, turntable=bool, frames=24, fps=24, speed=1.0, qp=22, mode='shaded'|'studio', lighting='studio', skeleton=bool, width=480, height=480, out='walk.mp4'|'walk.gif') plays clips at real-time speed (looping clips repeat automatically!) and returns path + MCP resource_link.
+- Visual Contact Sheet (never animate blind!): anim_sheet(clip, frames=8..12, view='hero'|'right', yaw?, pitch?, mode='shaded'|'studio'|'pathtrace', skeleton=bool, floor_y?, width=260, height=260, out?) renders all frames in ONE PNG with timestamps, red error badges, and full diagnostics.
+- Fast Video Export (100% self-contained compressed H.264 Constrained Baseline MP4 with BT.601 VUI or GIF89a, zero external ffmpeg): anim_video(clip?, turntable=bool, frames=24..600, fps=24..60, speed=1.0, qp=22, mode='shaded'|'studio'|'pathtrace', samples=24, bounces=5, denoise=true, temporal=true, lighting='studio', yaw?, pitch?, fov?, target?, dist?, exposure?, aperture?, focus_dist?, skeleton=bool, width=480..1920, height=480..1920, out='walk.mp4'|'walk.gif') plays clips at real-time speed (looping clips repeat automatically!) and returns path + MCP resource_link.
 - Automated QA (anim_diagnose / anim_sheet): checks FLOOR_PENETRATION (exact frame, part & cm depth), FLOATING_CYCLE, LOOP_SEAM_POP, EXTREME_JOINT_ANGLE, KNEE_HYPEREXTENSION, MESH_SELF_CLIP."),
 
     ("morphs", "Morph Targets / Blendshapes (Facial Expressions, Damage, Muscle Flex):
@@ -300,9 +302,14 @@ pub fn schema_json() -> Value {
         ("anim_list", "no args -> clips[]"),
         ("anim_delete", "clip"),
         ("anim_diagnose", "clip, floor_y? -> checks FLOOR_PENETRATION, FLOATING_CYCLE, LOOP_SEAM_POP, EXTREME_JOINT_ANGLE, KNEE_HYPEREXTENSION, MESH_SELF_CLIP"),
-        ("anim_sheet", "clip, frames(8; 4..16), view('hero'|'right'|...), yaw?, pitch?, mode('shaded'|'studio'), skeleton(false), floor_y?, width(260), height(260), out? -> multi-frame PNG + diagnostics"),
-        ("anim_video", "clip? | turntable(false), frames(2..240; default 24), fps(24), speed(1.0), qp(22), view('hero'), yaw?, pitch?, mode('shaded'|'studio'), lighting('studio'), skeleton(false), ao_rays(8), width(480), height(480), out('clip.mp4'|'clip.gif') -> real-time compressed pure-Rust faststart H.264 MP4 or GIF89a + MCP resource_link"),
-        ("turntable", "out('turntable.mp4'|'.gif'), frames(36), fps(24), mode('shaded'|'studio'), lighting, yaw?, pitch?, width(480), height(480) -> 360-degree orbit video"),
+        ("anim_sheet", "clip, frames(8; 4..16), view('hero'|'right'|...), yaw?, pitch?, mode('shaded'|'studio'|'pathtrace'), skeleton(false), floor_y?, width(260), height(260), out? -> multi-frame PNG + diagnostics"),
+        ("anim_video", "clip? | turntable(false), frames(2..600; default 24), fps(24; 4..60), speed(1.0), qp(22), view('hero'), yaw?, pitch?, fov?, target?, dist?, mode('shaded'|'studio'|'pathtrace'), lighting('studio'), samples(24), bounces(5), denoise(true), temporal(true), exposure?, aperture?, focus_dist?, skeleton(false), ao_rays(8), width(480; up to 1920), height(480; up to 1920), out('clip.mp4'|'clip.gif') -> compressed pure-Rust faststart H.264 MP4 or GIF89a"),
+        ("turntable", "out('turntable.mp4'|'.gif'), frames(36), fps(24), mode('shaded'|'studio'|'pathtrace'), samples(24), lighting, yaw?, pitch?, width(480), height(480) -> 360-degree constant-radius orbit video"),
+        ("light_add", "name, kind('area'|'disk'|'point'|'sun'), pos[x,y,z], target[x,y,z]?, color?, intensity(12.0), size(1.5), height?, visible(true) -> custom physical light for mode='pathtrace'"),
+        ("light_list", "no args -> lists custom scene lights"),
+        ("light_delete", "name -> removes a scene light"),
+        ("light_clear", "no args -> removes all custom scene lights (reverts to preset softbox rig)"),
+        ("set_environment", "env_top?, env_bot?, env_strength(1.0), floor_enabled?, floor_y?, floor_color?, floor_roughness?, floor_metallic?, exposure(1.0), aperture(0.0), focus_dist(0.0) -> physical studio floor, sky dome & camera DoF for mode='pathtrace'"),
         ("duplicate", "part, to, offset[dx,dy,dz]?, rot?, scale?, mirror_x?, mirror_y?, mirror_z?, color?, group?, overwrite(false)"),
         ("merge", "into, parts[], keep(false), weld(0.0)"),
         ("mirror", "part, axis('x'|'y'|'z')"),
@@ -346,7 +353,7 @@ pub fn schema_json() -> Value {
         ("fit_to_ref", "part, ref_crop, color?, tolerance(42), strength(1.0), sym_x(true), scale_z(true)"),
         ("part_compare", "only_part|parts[], ref_crop, mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, width, height"),
         ("ref_compare", "align('auto'|'camera'|'bbox'), mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, exclude_groups[]?, exclude_parts[]?, parts[]?, width, height"),
-        ("inspect", "out?, sheet, view(hero|front|back|left|right|top|angle|ref), use_ref_camera(false), fov_deg?, zoom_part, zoom_box[6], only_part|only, parts[], exclude_groups[], exclude_parts[], mode(shaded|studio|clay|flat|wire|normal|depth|zones|diff), lighting(studio|daylight|miami|sunset|night_neon|dramatic), ao_rays(4..32), skeleton(false), wire, bbox, grid, rulers, handles, lattice, faces, verts, ssaa, width(<=4096 w/ out, <=2048 inline), height, verbose(false)"),
+        ("inspect", "out?, sheet, view(hero|front|back|left|right|top|angle|ref), use_ref_camera(false), yaw?, pitch?, fov_deg?, target?, dist?, zoom_part, zoom_box[6], only_part|only, parts[], exclude_groups[], exclude_parts[], mode(shaded|studio|pathtrace|clay|flat|wire|normal|depth|zones|diff), lighting(studio|daylight|miami|sunset|night_neon|dramatic), samples(32), bounces(5), denoise(true), exposure?, aperture?, focus_dist?, ao_rays(4..32), skeleton(false), wire, bbox, grid, rulers, handles, lattice, faces, verts, ssaa, width(<=4096 w/ out, <=2048 inline), height, verbose(false)"),
         ("diff", "snapshot?|baseline?, out?, width, height -> before/after displacement heatmap vs last op or named snapshot"),
         ("batch", "commands[], atomic(true), render?, sheet?, mode?, out?"),
         ("script", "code, no_prelude(false), render?, out? (isolated Python 3 sandbox; `import karv`; 512MB, 250k karv.* calls, 120s; rolls back on error)"),

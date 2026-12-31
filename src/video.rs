@@ -523,6 +523,132 @@ struct YuvFrame {
     cr: Vec<u8>,
 }
 
+/// Convert RGBA buffer to padded 16-aligned BT.601 limited-range YUV420p (parallelized across CPU cores!).
+fn rgba_slice_to_yuv420_par(rgba: &[u8], w_u32: u32, h_u32: u32) -> YuvFrame {
+    let w = w_u32 as usize;
+    let h = h_u32 as usize;
+    let mb_w = (w + 15) / 16;
+    let mb_h = (h + 15) / 16;
+    let pw = mb_w * 16;
+    let ph = mb_h * 16;
+    let cw = mb_w * 8;
+    let ch = mb_h * 8;
+    let mut y_plane = vec![16u8; pw * ph];
+    let mut cb_plane = vec![128u8; cw * ch];
+    let mut cr_plane = vec![128u8; cw * ch];
+
+    let threads = crate::math::worker_threads().min(mb_h.max(1));
+    let mbs_per = (mb_h + threads - 1) / threads;
+    std::thread::scope(|sc| {
+        let mut y_rest = y_plane.as_mut_slice();
+        let mut cb_rest = cb_plane.as_mut_slice();
+        let mut cr_rest = cr_plane.as_mut_slice();
+        for t in 0..threads {
+            let mb0 = t * mbs_per;
+            if mb0 >= mb_h { break; }
+            let mb1 = (mb0 + mbs_per).min(mb_h);
+            let y_len = (mb1 - mb0) * 16 * pw;
+            let c_len = (mb1 - mb0) * 8 * cw;
+            let (yc, yt) = y_rest.split_at_mut(y_len); y_rest = yt;
+            let (cbc, cbt) = cb_rest.split_at_mut(c_len); cb_rest = cbt;
+            let (crc, crt) = cr_rest.split_at_mut(c_len); cr_rest = crt;
+            sc.spawn(move || {
+                let w_max = w.saturating_sub(1);
+                let h_max = h.saturating_sub(1);
+                let sample = |px: usize, py: usize| -> (i32, i32, i32) {
+                    let sx = px.min(w_max);
+                    let sy = py.min(h_max);
+                    let o = (sy * w + sx) * 4;
+                    (rgba[o] as i32, rgba[o + 1] as i32, rgba[o + 2] as i32)
+                };
+                // Luma: branchless interior fast path for py < h && px < w; replicate border on padded edges.
+                let py_base = mb0 * 16;
+                let py_end = mb1 * 16;
+                let py_in_end = py_end.min(h);
+                for py in py_base..py_in_end {
+                    let row = (py - py_base) * pw;
+                    let src_row = py * w * 4;
+                    for px in 0..w {
+                        let o = src_row + px * 4;
+                        let r = rgba[o] as i32;
+                        let g = rgba[o + 1] as i32;
+                        let b = rgba[o + 2] as i32;
+                        let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+                        yc[row + px] = y.clamp(16, 235) as u8;
+                    }
+                    if pw > w {
+                        let edge = yc[row + w_max];
+                        yc[row + w..row + pw].fill(edge);
+                    }
+                }
+                for py in py_in_end..py_end {
+                    let row = (py - py_base) * pw;
+                    for px in 0..pw {
+                        let (r, g, b) = sample(px, py);
+                        let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+                        yc[row + px] = y.clamp(16, 235) as u8;
+                    }
+                }
+                // Chroma 4:2:0: interior fast path when both 2x2 rows/cols are strictly inside frame.
+                let cy_base = mb0 * 8;
+                let cy_end = mb1 * 8;
+                let cw_in = w / 2;
+                let cy_in_end = cy_end.min(h / 2);
+                for cy in cy_base..cy_in_end {
+                    let row = (cy - cy_base) * cw;
+                    let s0_base = (cy * 2) * w * 4;
+                    let s1_base = (cy * 2 + 1) * w * 4;
+                    for cx in 0..cw_in {
+                        let o0 = s0_base + cx * 8;
+                        let o1 = s1_base + cx * 8;
+                        let r = (rgba[o0] as i32 + rgba[o0 + 4] as i32 + rgba[o1] as i32 + rgba[o1 + 4] as i32 + 2) >> 2;
+                        let g = (rgba[o0 + 1] as i32 + rgba[o0 + 5] as i32 + rgba[o1 + 1] as i32 + rgba[o1 + 5] as i32 + 2) >> 2;
+                        let b = (rgba[o0 + 2] as i32 + rgba[o0 + 6] as i32 + rgba[o1 + 2] as i32 + rgba[o1 + 6] as i32 + 2) >> 2;
+                        let cb = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                        let cr = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                        cbc[row + cx] = cb.clamp(16, 240) as u8;
+                        crc[row + cx] = cr.clamp(16, 240) as u8;
+                    }
+                    for cx in cw_in..cw {
+                        let px0 = cx * 2;
+                        let py0 = cy * 2;
+                        let (r0, g0, b0) = sample(px0, py0);
+                        let (r1, g1, b1) = sample(px0 + 1, py0);
+                        let (r2, g2, b2) = sample(px0, py0 + 1);
+                        let (r3, g3, b3) = sample(px0 + 1, py0 + 1);
+                        let r = (r0 + r1 + r2 + r3 + 2) >> 2;
+                        let g = (g0 + g1 + g2 + g3 + 2) >> 2;
+                        let b = (b0 + b1 + b2 + b3 + 2) >> 2;
+                        let cb = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                        let cr = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                        cbc[row + cx] = cb.clamp(16, 240) as u8;
+                        crc[row + cx] = cr.clamp(16, 240) as u8;
+                    }
+                }
+                for cy in cy_in_end..cy_end {
+                    let row = (cy - cy_base) * cw;
+                    let py0 = cy * 2;
+                    for cx in 0..cw {
+                        let px0 = cx * 2;
+                        let (r0, g0, b0) = sample(px0, py0);
+                        let (r1, g1, b1) = sample(px0 + 1, py0);
+                        let (r2, g2, b2) = sample(px0, py0 + 1);
+                        let (r3, g3, b3) = sample(px0 + 1, py0 + 1);
+                        let r = (r0 + r1 + r2 + r3 + 2) >> 2;
+                        let g = (g0 + g1 + g2 + g3 + 2) >> 2;
+                        let b = (b0 + b1 + b2 + b3 + 2) >> 2;
+                        let cb = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                        let cr = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                        cbc[row + cx] = cb.clamp(16, 240) as u8;
+                        crc[row + cx] = cr.clamp(16, 240) as u8;
+                    }
+                }
+            });
+        }
+    });
+    YuvFrame { mb_w, mb_h, stride_y: pw, stride_c: cw, y: y_plane, cb: cb_plane, cr: cr_plane }
+}
+
 /// Convert RGBA framebuffer to padded 16-aligned BT.601 limited-range YUV420p.
 fn rgba_to_yuv420(fb: &Framebuffer) -> YuvFrame {
     let w = fb.w as usize;
@@ -573,22 +699,34 @@ fn rgba_to_yuv420(fb: &Framebuffer) -> YuvFrame {
     YuvFrame { mb_w, mb_h, stride_y: pw, stride_c: cw, y: y_plane, cb: cb_plane, cr: cr_plane }
 }
 
-fn build_h264_sps(w: u32, h: u32) -> Vec<u8> {
-    let mb_w = (w + 15) / 16;
-    let mb_h = (h + 15) / 16;
-    let mut bw = BitWriter::with_capacity(32);
-    bw.write_bits(66, 8);   // profile_idc = 66 (Baseline)
-    bw.write_bits(0xC0, 8); // constraint_set0_flag=1, constraint_set1_flag=1 (Constrained Baseline!)
-    bw.write_bits(40, 8);   // level_idc = 4.0 (up to 1080p+)
-    bw.write_ue(0);         // seq_parameter_set_id
-    bw.write_ue(4);         // log2_max_frame_num_minus4 (8-bit frame_num)
-    bw.write_ue(2);         // pic_order_cnt_type = 2 (no POC fields in slice headers)
-    bw.write_ue(1);         // max_num_ref_frames = 1 (for P_Skip!)
-    bw.write_bit(0);        // gaps_in_frame_num_value_allowed_flag
+fn build_h264_sps(w: u32, h: u32, fps: u32) -> Vec<u8> {
+    let w = w.max(2);
+    let h = h.max(2);
+    let mb_w = ((w + 15) / 16).max(1);
+    let mb_h = ((h + 15) / 16).max(1);
+    let mb_fs = (mb_w as u64) * (mb_h as u64);
+    let mb_ps = mb_fs * (fps.max(1) as u64);
+    // ISO/IEC 14496-10 Table A-1 dynamic level_idc (4.2 handles up to 1080p60; 5.1/5.2 handle larger/square frames).
+    let level_idc: u32 = if mb_fs <= 8704 && mb_ps <= 522_240 {
+        42
+    } else if mb_fs <= 36_864 && mb_ps <= 983_040 {
+        51
+    } else {
+        52
+    };
+    let mut bw = BitWriter::with_capacity(48);
+    bw.write_bits(66, 8);        // profile_idc = 66 (Baseline)
+    bw.write_bits(0xC0, 8);      // constraint_set0_flag=1, constraint_set1_flag=1 (Constrained Baseline!)
+    bw.write_bits(level_idc, 8); // dynamic level_idc (4.2 / 5.1 / 5.2)
+    bw.write_ue(0);              // seq_parameter_set_id
+    bw.write_ue(4);              // log2_max_frame_num_minus4 (8-bit frame_num)
+    bw.write_ue(2);              // pic_order_cnt_type = 2 (no POC fields in slice headers)
+    bw.write_ue(1);              // max_num_ref_frames = 1 (for P_Skip!)
+    bw.write_bit(0);             // gaps_in_frame_num_value_allowed_flag
     bw.write_ue(mb_w - 1);
     bw.write_ue(mb_h - 1);
-    bw.write_bit(1);        // frame_mbs_only_flag = 1
-    bw.write_bit(1);        // direct_8x8_inference_flag = 1
+    bw.write_bit(1);             // frame_mbs_only_flag = 1
+    bw.write_bit(1);             // direct_8x8_inference_flag = 1
     let crop_r = (mb_w * 16 - w) / 2;
     let crop_b = (mb_h * 16 - h) / 2;
     if crop_r > 0 || crop_b > 0 {
@@ -600,7 +738,24 @@ fn build_h264_sps(w: u32, h: u32) -> Vec<u8> {
     } else {
         bw.write_bit(0);
     }
-    bw.write_bit(0);        // vui_parameters_present_flag = 0
+    // Annex E VUI parameters: tag exact BT.601 limited-range colorimetry so HD decoders
+    // (Chrome, WMF, VLC, FFmpeg) do not misinterpret YUV420p as BT.709!
+    bw.write_bit(1);             // vui_parameters_present_flag = 1
+    bw.write_bit(0);             // aspect_ratio_info_present_flag = 0
+    bw.write_bit(0);             // overscan_info_present_flag = 0
+    bw.write_bit(1);             // video_signal_type_present_flag = 1
+    bw.write_bits(5, 3);         // video_format = 5 (Unspecified)
+    bw.write_bit(0);             // video_full_range_flag = 0 (Limited / TV range 16-235)
+    bw.write_bit(1);             // colour_description_present_flag = 1
+    bw.write_bits(6, 8);         // colour_primaries = 6 (SMPTE 170M / BT.601)
+    bw.write_bits(6, 8);         // transfer_characteristics = 6 (SMPTE 170M / BT.601)
+    bw.write_bits(6, 8);         // matrix_coefficients = 6 (SMPTE 170M / BT.601)
+    bw.write_bit(0);             // chroma_loc_info_present_flag = 0
+    bw.write_bit(0);             // timing_info_present_flag = 0
+    bw.write_bit(0);             // nal_hrd_parameters_present_flag = 0
+    bw.write_bit(0);             // vcl_hrd_parameters_present_flag = 0
+    bw.write_bit(0);             // pic_struct_present_flag = 0
+    bw.write_bit(0);             // bitstream_restriction_flag = 0
     rbsp_to_ebsp(0x67, &bw.finish_rbsp())
 }
 
@@ -1048,31 +1203,14 @@ fn copy_p_skip_mb(ref_f: &YuvFrame, recon: &mut YuvFrame, nnz_y: &mut [u8], nnz_
     }
 }
 
-/// Encode an entire frame sequence into compressed H.264 Constrained Baseline NAL units!
-/// Returns `(nals, sync_sample_1based_indices)`.
-fn encode_h264_sequence(frames: &[Framebuffer], qp: i32) -> (Vec<Vec<u8>>, Vec<u32>) {
-    if frames.is_empty() {
+/// Encode a pre-converted YUV420p frame sequence into compressed H.264 Constrained Baseline NAL units!
+fn encode_h264_from_yuv(yuv_frames: &[YuvFrame], qp: i32) -> (Vec<Vec<u8>>, Vec<u32>) {
+    if yuv_frames.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let qp = qp.clamp(12, 42);
     let gop = 24usize;
     let skip_thresh = if qp <= 18 { 2 } else if qp <= 24 { 4 } else { 6 };
-
-    // Convert RGBA -> YUV420p in parallel across CPU threads!
-    let n_threads = crate::math::worker_threads().min(frames.len().max(1));
-    let chunk = (frames.len() + n_threads - 1) / n_threads;
-    let yuv_frames: Vec<YuvFrame> = std::thread::scope(|sc| {
-        let mut hs = Vec::with_capacity(n_threads);
-        for t in 0..n_threads {
-            let i0 = t * chunk;
-            if i0 >= frames.len() { break; }
-            let i1 = (i0 + chunk).min(frames.len());
-            hs.push(sc.spawn(move || {
-                (i0..i1).map(|i| rgba_to_yuv420(&frames[i])).collect::<Vec<_>>()
-            }));
-        }
-        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
-    });
 
     // Split into independent GOP chunks so GOPs encode in parallel too!
     let n_gops = (yuv_frames.len() + gop - 1) / gop;
@@ -1084,7 +1222,7 @@ fn encode_h264_sequence(frames: &[Framebuffer], qp: i32) -> (Vec<Vec<u8>>, Vec<u
         sync_samples.push((g * gop + 1) as u32);
     }
 
-    let yuv_ref = &yuv_frames;
+    let yuv_ref = yuv_frames;
     let all_nals: Vec<Vec<u8>> = std::thread::scope(|sc| {
         let mut hs = Vec::with_capacity(gop_threads);
         for t in 0..gop_threads {
@@ -1217,14 +1355,47 @@ pub fn write_mp4_h264(path: &Path, frames: &[Framebuffer], fps: u32, qp: i32) ->
     }
     let w = frames[0].w;
     let h = frames[0].h;
+    if w < 2 || h < 2 || (w & 1) != 0 || (h & 1) != 0 {
+        return Err(format!("H.264 MP4 requires even dimensions >= 2x2 (got {w}x{h})"));
+    }
+    let min_rgba = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    for (idx, f) in frames.iter().enumerate() {
+        if f.w != w || f.h != h || f.rgba.len() < min_rgba {
+            return Err(format!("frame {idx} dimensions/buffer mismatch ({}x{}, {} bytes; expected {w}x{h}, >= {min_rgba} bytes)", f.w, f.h, f.rgba.len()));
+        }
+    }
+    let n_threads = crate::math::worker_threads().min(frames.len().max(1));
+    let chunk = (frames.len() + n_threads - 1) / n_threads;
+    let yuv_frames: Vec<YuvFrame> = std::thread::scope(|sc| {
+        let mut hs = Vec::with_capacity(n_threads);
+        for t in 0..n_threads {
+            let i0 = t * chunk;
+            if i0 >= frames.len() { break; }
+            let i1 = (i0 + chunk).min(frames.len());
+            hs.push(sc.spawn(move || {
+                (i0..i1).map(|i| rgba_to_yuv420(&frames[i])).collect::<Vec<_>>()
+            }));
+        }
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    write_mp4_h264_yuv(path, &yuv_frames, w, h, fps, qp)
+}
+
+fn write_mp4_h264_yuv(path: &Path, yuv_frames: &[YuvFrame], w: u32, h: u32, fps: u32, qp: i32) -> Result<usize, String> {
+    if yuv_frames.is_empty() {
+        return Err("cannot encode empty video".into());
+    }
+    if w < 2 || h < 2 || (w & 1) != 0 || (h & 1) != 0 {
+        return Err(format!("H.264 MP4 requires even dimensions >= 2x2 (got {w}x{h})"));
+    }
     let fps = fps.clamp(1, 60);
     let timescale = 90000u32;
     let frame_dur = timescale / fps;
-    let total_dur = frame_dur * frames.len() as u32;
+    let total_dur = frame_dur * yuv_frames.len() as u32;
 
-    let sps = build_h264_sps(w, h);
+    let sps = build_h264_sps(w, h, fps);
     let pps = build_h264_pps();
-    let (nals, sync_samples) = encode_h264_sequence(frames, qp);
+    let (nals, sync_samples) = encode_h264_from_yuv(yuv_frames, qp);
 
     // ftyp box
     let mut ftyp_p = Vec::new();
@@ -1346,7 +1517,7 @@ pub fn write_mp4_h264(path: &Path, frames: &[Framebuffer], fps: u32, qp: i32) ->
 
     let mut stts_p = Vec::new();
     stts_p.extend_from_slice(&1u32.to_be_bytes());
-    stts_p.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+    stts_p.extend_from_slice(&(yuv_frames.len() as u32).to_be_bytes());
     stts_p.extend_from_slice(&frame_dur.to_be_bytes());
     let stts = mp4_full_box(b"stts", 0, 0, &stts_p);
 
@@ -1361,7 +1532,7 @@ pub fn write_mp4_h264(path: &Path, frames: &[Framebuffer], fps: u32, qp: i32) ->
     let mut stsc_p = Vec::new();
     stsc_p.extend_from_slice(&1u32.to_be_bytes());
     stsc_p.extend_from_slice(&1u32.to_be_bytes());
-    stsc_p.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+    stsc_p.extend_from_slice(&(yuv_frames.len() as u32).to_be_bytes());
     stsc_p.extend_from_slice(&1u32.to_be_bytes());
     let stsc = mp4_full_box(b"stsc", 0, 0, &stsc_p);
 
@@ -1557,8 +1728,19 @@ fn lzw_encode_gif(indices: &[u8]) -> Vec<u8> {
 
 pub fn write_gif_animation(path: &Path, frames: &[Framebuffer], fps: u32) -> Result<usize, String> {
     if frames.is_empty() { return Err("cannot encode empty GIF".into()); }
-    let w = frames[0].w as u16;
-    let h = frames[0].h as u16;
+    let fw = frames[0].w;
+    let fh = frames[0].h;
+    if fw == 0 || fh == 0 || fw > u16::MAX as u32 || fh > u16::MAX as u32 {
+        return Err(format!("invalid GIF dimensions {fw}x{fh}"));
+    }
+    let min_rgba = (fw as usize).saturating_mul(fh as usize).saturating_mul(4);
+    for (idx, f) in frames.iter().enumerate() {
+        if f.w != fw || f.h != fh || f.rgba.len() < min_rgba {
+            return Err(format!("GIF frame {idx} dimensions/buffer mismatch ({}x{}, {} bytes; expected {fw}x{fh}, >= {min_rgba} bytes)", f.w, f.h, f.rgba.len()));
+        }
+    }
+    let w = fw as u16;
+    let h = fh as u16;
     let delay_cs = ((100 + fps / 2) / fps.clamp(1, 50)).max(2) as u16;
     let pal = build_gif_palette();
 
@@ -1612,6 +1794,38 @@ pub fn write_gif_animation(path: &Path, frames: &[Framebuffer], fps: u32) -> Res
 
 // ================================ HIGH-LEVEL PARALLEL RENDER & EXPORT ================================
 
+/// Extended options for path-traced / cinematic video rendering.
+#[derive(Clone, Debug)]
+pub struct VideoExtraOpts {
+    pub samples: u32,
+    pub max_bounces: u32,
+    pub denoise: bool,
+    pub temporal_denoise: bool,
+    pub fov_deg: Option<f32>,
+    pub fixed_dist: Option<f32>,
+    pub exposure: Option<f32>,
+    pub aperture: Option<f32>,
+    pub focus_dist: Option<f32>,
+    pub custom_camera: Option<crate::scene::RefCamera>,
+}
+
+impl Default for VideoExtraOpts {
+    fn default() -> Self {
+        Self {
+            samples: 24,
+            max_bounces: 5,
+            denoise: true,
+            temporal_denoise: true,
+            fov_deg: None,
+            fixed_dist: None,
+            exposure: None,
+            aperture: None,
+            focus_dist: None,
+            custom_camera: None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_anim_video(
     scene: &SceneData,
@@ -1630,14 +1844,15 @@ pub fn render_anim_video(
     width: u32,
     height: u32,
     qp: i32,
+    extra: &VideoExtraOpts,
     out_path: &Path,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    let n_frames = frames_count.clamp(2, 240);
+    let n_frames = frames_count.clamp(2, 600);
     let fps = fps.clamp(4, 60);
     let speed = speed.clamp(0.1, 4.0);
-    let w = (width.clamp(128, 1280) + 1) & !1;
-    let h = (height.clamp(128, 1280) + 1) & !1;
+    let w = (width.clamp(128, 1920) + 1) & !1;
+    let h = (height.clamp(128, 1920) + 1) & !1;
 
     let mut base_scene = scene.clone();
     if clip.is_some() {
@@ -1656,26 +1871,327 @@ pub fn render_anim_video(
         "front" | "back" | "right" | "left" => 6.0,
         _ => 14.0,
     });
-    // For 360° turntable orbits, pad zoom_box to the full rotated orbit envelope so tall/off-center assemblies
-    // NEVER clip off the top or bottom edge at closest yaw angles!
-    let bb = if turntable && raw_bb.is_valid() {
+    // For 360° turntable orbits, lock a yaw-invariant cylindrical orbit distance around raw_bb.center()
+    // so the camera rides on a perfect circle (zero 4x/revolution AABB-corner zoom bounce!) while keeping
+    // bounds.min.y planted at the true floor height for studio contact shadows.
+    let bb = raw_bb;
+    let fixed_dist = if extra.fixed_dist.is_some() {
+        extra.fixed_dist
+    } else if turntable && raw_bb.is_valid() {
         let c = raw_bb.center();
-        let sz = raw_bb.size();
-        let horiz_r = 0.5 * sz.x.hypot(sz.z);
-        let sin_p = base_pitch.to_radians().sin().abs();
-        let hx = (horiz_r * 1.06).max(0.05);
-        let hy = ((0.5 * sz.y + horiz_r * sin_p) * 1.06).max(0.05);
-        crate::math::Aabb {
-            min: crate::math::Vec3::new(c.x - hx, c.y - hy, c.z - hx),
-            max: crate::math::Vec3::new(c.x + hx, c.y + hy, c.z + hx),
+        let mut max_r_xz = 0.0_f32;
+        let mut max_abs_y = 0.0_f32;
+        for p in morphed.parts.values() {
+            if !p.visible { continue; }
+            for v in &p.mesh.positions {
+                let rxz = (v.x - c.x).hypot(v.z - c.z);
+                if rxz > max_r_xz { max_r_xz = rxz; }
+                let ay = (v.y - c.y).abs();
+                if ay > max_abs_y { max_abs_y = ay; }
+            }
         }
+        let sz = raw_bb.size();
+        if max_r_xz <= 1e-6 { max_r_xz = 0.5 * sz.x.hypot(sz.z); }
+        if max_abs_y <= 1e-6 { max_abs_y = 0.5 * sz.y; }
+        let pr = base_pitch.clamp(-85.0, 85.0).to_radians();
+        let cos_p = pr.cos().abs();
+        let sin_p = pr.sin().abs();
+        let aspect = w as f32 / h.max(1) as f32;
+        let fov = extra.fov_deg.unwrap_or(34.0).clamp(8.0, 110.0);
+        let tan_y = (fov.to_radians() * 0.5).tan().max(1e-3);
+        let tan_x = tan_y * aspect.max(0.1);
+        let proj_x = max_r_xz;
+        let proj_y = max_abs_y * cos_p + max_r_xz * sin_p;
+        let proj_z = max_r_xz * cos_p + max_abs_y * sin_p;
+        let radius_3d = max_r_xz.hypot(max_abs_y).max(1e-4);
+        let margin = if clip.is_some() { 1.24 } else { 1.15 };
+        Some(((proj_y / tan_y).max(proj_x / tan_x) * margin + proj_z).max(radius_3d * 2.2))
     } else {
-        raw_bb
+        None
     };
+
+    let ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("mp4").to_ascii_lowercase();
+    let eff_qp = qp.clamp(12, 42);
+
+    // Helper: when turntable=true alongside a custom_camera (e.g. target+dist or use_ref_camera),
+    // rotate the custom camera's yaw smoothly around its target instead of freezing on a static angle!
+    let custom_cam_for_frame = |frac: f32| -> Option<crate::scene::RefCamera> {
+        extra.custom_camera.as_ref().map(|rc| {
+            let mut c = rc.clone();
+            if turntable {
+                let start_yaw = yaw_opt.unwrap_or(rc.yaw_deg);
+                c.yaw_deg = start_yaw + frac * 360.0;
+            }
+            c
+        })
+    };
+
+    // High-performance PathTrace pipeline:
+    // - All CPU cores work-steal 16x16 tiles inside each frame (zero thread oversubscription)
+    // - Static turntables build SAH SceneBvh ONCE and reuse across all frames
+    // - Static-camera animations enable SVGF variance-clipped temporal accumulation (zero flicker/ghosting)
+    // - Streams RGBA -> YUV420p per frame for MP4 (cuts 1080p60 peak RAM by 65%!)
+    if matches!(mode, RenderMode::PathTrace) {
+        let aspect = w as f32 / h.max(1) as f32;
+        let static_bvh = if clip.is_none() && !show_skeleton {
+            Some(crate::raytrace::SceneBvh::build(&morphed, None, None))
+        } else {
+            None
+        };
+        let use_temporal = !turntable && !show_skeleton && extra.temporal_denoise && extra.denoise;
+        let mut hist = if use_temporal {
+            Some(crate::pathtrace::TemporalHistory::new(w, h))
+        } else {
+            None
+        };
+        let mut ws = crate::pathtrace::PathTraceWorkspace::new(w, h);
+        let mut yuv_frames: Vec<YuvFrame> = if ext != "gif" { Vec::with_capacity(n_frames) } else { Vec::new() };
+        let mut gif_frames: Vec<Framebuffer> = if ext == "gif" { Vec::with_capacity(n_frames) } else { Vec::new() };
+
+        for f in 0..n_frames {
+            let frac = f as f32 / n_frames as f32;
+            let yaw = if turntable { base_yaw + frac * 360.0 } else { base_yaw };
+            let frame_cc = custom_cam_for_frame(frac);
+            if show_skeleton {
+                let opts = RenderOptions {
+                    width: w,
+                    height: h,
+                    mode,
+                    sheet: false,
+                    view: "angle".into(),
+                    zoom_box: Some(bb),
+                    yaw_deg: Some(yaw),
+                    pitch_deg: Some(base_pitch),
+                    fov_deg: extra.fov_deg,
+                    fixed_dist,
+                    custom_camera: frame_cc,
+                    show_grid: false,
+                    show_rulers: false,
+                    show_wire: false,
+                    show_labels: false,
+                    show_skeleton: true,
+                    shadows: true,
+                    samples: extra.samples.clamp(1, 512),
+                    max_bounces: extra.max_bounces.clamp(1, 12),
+                    denoise: extra.denoise,
+                    exposure: extra.exposure,
+                    aperture: extra.aperture,
+                    focus_dist: extra.focus_dist,
+                    lighting: lighting.to_string(),
+                    ..RenderOptions::default()
+                };
+                let (fb, _) = if let Some(c) = clip {
+                    let anim_t = (f as f32 / fps as f32) * speed;
+                    let pose = sample_clip_pose(c, anim_t);
+                    let posed = evaluate_posed_scene(&morphed, &pose);
+                    render_scene(&posed, &opts, None, None)
+                } else {
+                    render_scene(&morphed, &opts, None, None)
+                };
+                if ext == "gif" {
+                    gif_frames.push(fb);
+                } else {
+                    yuv_frames.push(rgba_slice_to_yuv420_par(&fb.rgba, w, h));
+                }
+                continue;
+            }
+            let cam = crate::render::make_camera(
+                bb, "angle", aspect, Some(yaw), Some(base_pitch), extra.fov_deg, fixed_dist, frame_cc.as_ref(),
+            );
+            let pt_cfg = crate::pathtrace::PathTraceConfig {
+                width: w,
+                height: h,
+                samples: extra.samples.clamp(1, 512),
+                max_bounces: extra.max_bounces.clamp(1, 12),
+                denoise: extra.denoise,
+                lighting_preset: lighting.to_string(),
+                exposure_override: extra.exposure,
+                aperture_override: extra.aperture,
+                focus_dist_override: extra.focus_dist,
+                frame_index: f as u32,
+            };
+            let rgba_slice: &[u8] = if let Some(c) = clip {
+                let anim_t = (f as f32 / fps as f32) * speed;
+                let pose = sample_clip_pose(c, anim_t);
+                let posed = evaluate_posed_scene(&morphed, &pose);
+                let bvh = crate::raytrace::SceneBvh::build(&posed, None, None);
+                crate::pathtrace::render_pathtraced_into(
+                    &posed, &bvh, bb, cam.eye, cam.target, cam.fov_deg, &pt_cfg, &mut ws, hist.as_mut(),
+                )
+            } else {
+                let bvh_ref = static_bvh.as_ref().unwrap();
+                crate::pathtrace::render_pathtraced_into(
+                    &morphed, bvh_ref, bb, cam.eye, cam.target, cam.fov_deg, &pt_cfg, &mut ws, hist.as_mut(),
+                )
+            };
+            if ext == "gif" {
+                gif_frames.push(Framebuffer {
+                    w,
+                    h,
+                    rgba: rgba_slice.to_vec(),
+                    depth: Vec::new(),
+                    sil_mask: Vec::new(),
+                });
+            } else {
+                yuv_frames.push(rgba_slice_to_yuv420_par(rgba_slice, w, h));
+            }
+        }
+        let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_enc = Instant::now();
+        let (bytes, mime, fmt) = if ext == "gif" {
+            (write_gif_animation(out_path, &gif_frames, fps)?, "image/gif", "gif")
+        } else {
+            (write_mp4_h264_yuv(out_path, &yuv_frames, w, h, fps, eff_qp)?, "video/mp4", "mp4")
+        };
+        let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        return Ok(json!({
+            "ok": true,
+            "cmd": "anim_video",
+            "path": out_path.display().to_string(),
+            "format": fmt,
+            "mime_type": mime,
+            "mode": "PathTrace",
+            "samples": extra.samples.clamp(1, 512),
+            "bounces": extra.max_bounces.clamp(1, 12),
+            "denoise": extra.denoise,
+            "temporal_denoise": use_temporal,
+            "clip": clip.map(|c| c.name.as_str()),
+            "turntable": turntable,
+            "width": w,
+            "height": h,
+            "frames": n_frames,
+            "fps": fps,
+            "speed": speed,
+            "qp": eff_qp,
+            "duration_s": (n_frames as f64 / fps as f64 * 100.0).round() / 100.0,
+            "loops": clip.map(|c| ((n_frames as f64 / fps as f64 * speed as f64) / c.duration.max(1e-4) as f64 * 100.0).round() / 100.0),
+            "bytes": bytes,
+            "ms_per_frame": (render_ms / n_frames as f64 * 10.0).round() / 10.0,
+            "render_ms": (render_ms * 10.0).round() / 10.0,
+            "encode_ms": (encode_ms * 10.0).round() / 10.0,
+            "op_ms": ((render_ms + encode_ms) * 10.0).round() / 10.0,
+        }));
+    }
+
+    // Studio raytracer already parallelizes scanlines across all CPU cores: run frames sequentially
+    // to prevent N*N thread oversubscription, reuse a single static SAH SceneBvh on turntables,
+    // and stream directly to YUV420p for MP4!
+    if matches!(mode, RenderMode::Studio) {
+        let aspect = w as f32 / h.max(1) as f32;
+        let static_bvh = if clip.is_none() && !show_skeleton {
+            Some(crate::raytrace::SceneBvh::build(&morphed, None, None))
+        } else {
+            None
+        };
+        let eff_ao = ao_rays.clamp(4, 32);
+        let mut yuv_frames: Vec<YuvFrame> = if ext != "gif" { Vec::with_capacity(n_frames) } else { Vec::new() };
+        let mut gif_frames: Vec<Framebuffer> = if ext == "gif" { Vec::with_capacity(n_frames) } else { Vec::new() };
+
+        for f in 0..n_frames {
+            let frac = f as f32 / n_frames as f32;
+            let yaw = if turntable { base_yaw + frac * 360.0 } else { base_yaw };
+            let frame_cc = custom_cam_for_frame(frac);
+            let rgba: Vec<u8> = if !show_skeleton {
+                let cam = crate::render::make_camera(
+                    bb, "angle", aspect, Some(yaw), Some(base_pitch), extra.fov_deg, fixed_dist, frame_cc.as_ref(),
+                );
+                if let Some(c) = clip {
+                    let anim_t = (f as f32 / fps as f32) * speed;
+                    let pose = sample_clip_pose(c, anim_t);
+                    let posed = evaluate_posed_scene(&morphed, &pose);
+                    let bvh = crate::raytrace::SceneBvh::build(&posed, None, None);
+                    crate::raytrace::render_studio_with_bvh(
+                        &bvh, bb, cam.eye, cam.target, cam.fov_deg, w, h, eff_ao, lighting, false, false, false,
+                    )
+                } else {
+                    let bvh_ref = static_bvh.as_ref().unwrap();
+                    crate::raytrace::render_studio_with_bvh(
+                        bvh_ref, bb, cam.eye, cam.target, cam.fov_deg, w, h, eff_ao, lighting, false, false, false,
+                    )
+                }
+            } else {
+                let opts = RenderOptions {
+                    width: w,
+                    height: h,
+                    mode,
+                    sheet: false,
+                    view: "angle".into(),
+                    zoom_box: Some(bb),
+                    yaw_deg: Some(yaw),
+                    pitch_deg: Some(base_pitch),
+                    fov_deg: extra.fov_deg,
+                    fixed_dist,
+                    custom_camera: frame_cc,
+                    show_grid: true,
+                    show_rulers: false,
+                    show_wire: false,
+                    show_labels: false,
+                    show_skeleton,
+                    shadows: true,
+                    ao_rays: eff_ao,
+                    lighting: lighting.to_string(),
+                    ..RenderOptions::default()
+                };
+                let (fb, _) = if let Some(c) = clip {
+                    let anim_t = (f as f32 / fps as f32) * speed;
+                    let pose = sample_clip_pose(c, anim_t);
+                    let posed = evaluate_posed_scene(&morphed, &pose);
+                    render_scene(&posed, &opts, None, None)
+                } else {
+                    render_scene(&morphed, &opts, None, None)
+                };
+                fb.rgba
+            };
+            if ext == "gif" {
+                gif_frames.push(Framebuffer {
+                    w,
+                    h,
+                    rgba,
+                    depth: Vec::new(),
+                    sil_mask: Vec::new(),
+                });
+            } else {
+                yuv_frames.push(rgba_slice_to_yuv420_par(&rgba, w, h));
+            }
+        }
+        let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_enc = Instant::now();
+        let (bytes, mime, fmt) = if ext == "gif" {
+            (write_gif_animation(out_path, &gif_frames, fps)?, "image/gif", "gif")
+        } else {
+            (write_mp4_h264_yuv(out_path, &yuv_frames, w, h, fps, eff_qp)?, "video/mp4", "mp4")
+        };
+        let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        return Ok(json!({
+            "ok": true,
+            "cmd": "anim_video",
+            "path": out_path.display().to_string(),
+            "format": fmt,
+            "mime_type": mime,
+            "mode": "Studio",
+            "clip": clip.map(|c| c.name.as_str()),
+            "turntable": turntable,
+            "width": w,
+            "height": h,
+            "frames": n_frames,
+            "fps": fps,
+            "speed": speed,
+            "qp": eff_qp,
+            "duration_s": (n_frames as f64 / fps as f64 * 100.0).round() / 100.0,
+            "loops": clip.map(|c| ((n_frames as f64 / fps as f64 * speed as f64) / c.duration.max(1e-4) as f64 * 100.0).round() / 100.0),
+            "bytes": bytes,
+            "ms_per_frame": (render_ms / n_frames as f64 * 10.0).round() / 10.0,
+            "render_ms": (render_ms * 10.0).round() / 10.0,
+            "encode_ms": (encode_ms * 10.0).round() / 10.0,
+            "op_ms": ((render_ms + encode_ms) * 10.0).round() / 10.0,
+        }));
+    }
 
     let n_threads = crate::math::worker_threads().min(n_frames);
     let chunk = (n_frames + n_threads - 1) / n_threads;
     let lighting_owned = lighting.to_string();
+    let custom_cam_owned = extra.custom_camera.clone();
+    let fov_opt = extra.fov_deg;
     let rendered: Vec<Framebuffer> = std::thread::scope(|sc| {
         let mut hs = Vec::with_capacity(n_threads);
         for t in 0..n_threads {
@@ -1684,11 +2200,20 @@ pub fn render_anim_video(
             let f1 = (f0 + chunk).min(n_frames);
             let morphed_r = &morphed;
             let l_ref = &lighting_owned;
+            let cc_ref = &custom_cam_owned;
             hs.push(sc.spawn(move || {
                 let mut local = Vec::with_capacity(f1 - f0);
                 for f in f0..f1 {
                     let frac = f as f32 / n_frames as f32;
                     let yaw = if turntable { base_yaw + frac * 360.0 } else { base_yaw };
+                    let frame_cc = cc_ref.as_ref().map(|rc| {
+                        let mut c = rc.clone();
+                        if turntable {
+                            let start_yaw = yaw_opt.unwrap_or(rc.yaw_deg);
+                            c.yaw_deg = start_yaw + frac * 360.0;
+                        }
+                        c
+                    });
                     let opts = RenderOptions {
                         width: w,
                         height: h,
@@ -1698,6 +2223,9 @@ pub fn render_anim_video(
                         zoom_box: Some(bb),
                         yaw_deg: Some(yaw),
                         pitch_deg: Some(base_pitch),
+                        fov_deg: fov_opt,
+                        fixed_dist,
+                        custom_camera: frame_cc,
                         show_grid: true,
                         show_rulers: false,
                         show_wire: false,
@@ -1728,8 +2256,6 @@ pub fn render_anim_video(
     let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t_enc = Instant::now();
-    let ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("mp4").to_ascii_lowercase();
-    let eff_qp = qp.clamp(12, 42);
     let (bytes, mime, fmt) = if ext == "gif" {
         (write_gif_animation(out_path, &rendered, fps)?, "image/gif", "gif")
     } else {

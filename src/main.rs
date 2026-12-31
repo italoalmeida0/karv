@@ -8,6 +8,7 @@ mod math;
 mod mcp;
 mod mesh;
 mod modeling;
+mod pathtrace;
 mod py_sandbox;
 mod raytrace;
 mod ref_tools;
@@ -421,6 +422,18 @@ fn main() {
             if has_flag(&args, "--skeleton") { v["skeleton"] = json!(true); }
             if has_flag(&args, "--ssaa") { v["ssaa"] = json!(true); }
             if let Some(r) = get_flag(&args, "--ao-rays").and_then(|s| s.parse::<u64>().ok()) { v["ao_rays"] = json!(r); }
+            if let Some(sp) = get_flag(&args, "--samples").or_else(|| get_flag(&args, "--spp")).and_then(|s| s.parse::<u64>().ok()) { v["samples"] = json!(sp); }
+            if let Some(bn) = get_flag(&args, "--bounces").and_then(|s| s.parse::<u64>().ok()) { v["bounces"] = json!(bn); }
+            if has_flag(&args, "--no-denoise") { v["denoise"] = json!(false); }
+            if let Some(ex) = get_flag(&args, "--exposure").and_then(|s| s.parse::<f64>().ok()) { v["exposure"] = json!(ex); }
+            if let Some(ap) = get_flag(&args, "--aperture").and_then(|s| s.parse::<f64>().ok()) { v["aperture"] = json!(ap); }
+            if let Some(fd) = get_flag(&args, "--focus-dist").and_then(|s| s.parse::<f64>().ok()) { v["focus_dist"] = json!(fd); }
+            if let Some(fv) = get_flag(&args, "--fov").and_then(|s| s.parse::<f64>().ok()) { v["fov_deg"] = json!(fv); }
+            if let Some(ds) = get_flag(&args, "--dist").and_then(|s| s.parse::<f64>().ok()) { v["dist"] = json!(ds); }
+            if let Some(tg) = get_flag(&args, "--target") {
+                let nums: Vec<f64> = tg.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
+                if nums.len() == 3 { v["target"] = json!(nums); }
+            }
             if let Some(zb) = get_flag(&args, "--zoom-box") {
                 let nums: Vec<f64> = zb.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
                 if nums.len() == 6 { v["zoom_box"] = json!(nums); }
@@ -524,6 +537,10 @@ fn main() {
             if let Some(l) = get_flag(&args, "--lighting") { v["lighting"] = json!(l); }
             if let Some(w) = get_flag(&args, "--width").and_then(|s| s.parse::<u64>().ok()) { v["width"] = json!(w); }
             if let Some(h) = get_flag(&args, "--height").and_then(|s| s.parse::<u64>().ok()) { v["height"] = json!(h); }
+            if let Some(sp) = get_flag(&args, "--samples").or_else(|| get_flag(&args, "--spp")).and_then(|s| s.parse::<u64>().ok()) { v["samples"] = json!(sp); }
+            if let Some(bn) = get_flag(&args, "--bounces").and_then(|s| s.parse::<u64>().ok()) { v["bounces"] = json!(bn); }
+            if has_flag(&args, "--no-denoise") { v["denoise"] = json!(false); }
+            if has_flag(&args, "--no-temporal") { v["temporal"] = json!(false); }
             if has_flag(&args, "--skeleton") { v["skeleton"] = json!(true); }
             call_daemon(port, &v)
         }

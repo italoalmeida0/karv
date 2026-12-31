@@ -546,9 +546,87 @@ fn default_fov() -> f32 { 34.0 }
 fn default_cam_aspect() -> f32 { 0.75 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SceneLight {
+    pub name: String,
+    /// "area" (rect softbox), "disk", "point" (sphere), "sun" (directional)
+    #[serde(default = "default_light_kind")]
+    pub kind: String,
+    pub pos: [f32; 3],
+    #[serde(default)]
+    pub target: [f32; 3],
+    #[serde(default = "default_one3")]
+    pub color: [f32; 3],
+    #[serde(default = "default_light_intensity")]
+    pub intensity: f32,
+    /// Width (area), diameter (disk/point), or angular radius in degrees (sun)
+    #[serde(default = "default_light_size")]
+    pub size: f32,
+    /// Height for rect area lights (defaults to `size` when <= 0)
+    #[serde(default)]
+    pub height: f32,
+    /// Whether glossy/camera rays can intersect the light emitter surface directly
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+fn default_light_kind() -> String { "area".into() }
+fn default_light_intensity() -> f32 { 12.0 }
+fn default_light_size() -> f32 { 1.5 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenderEnvironment {
+    #[serde(default)]
+    pub env_top: Option<[f32; 3]>,
+    #[serde(default)]
+    pub env_bot: Option<[f32; 3]>,
+    #[serde(default = "default_env_strength")]
+    pub env_strength: f32,
+    #[serde(default)]
+    pub floor_enabled: Option<bool>,
+    #[serde(default)]
+    pub floor_y: Option<f32>,
+    #[serde(default)]
+    pub floor_color: Option<[f32; 3]>,
+    #[serde(default)]
+    pub floor_roughness: Option<f32>,
+    #[serde(default)]
+    pub floor_metallic: Option<f32>,
+    #[serde(default = "default_env_strength")]
+    pub exposure: f32,
+    #[serde(default)]
+    pub aperture: f32,
+    #[serde(default)]
+    pub focus_dist: f32,
+}
+
+fn default_env_strength() -> f32 { 1.0 }
+
+impl Default for RenderEnvironment {
+    fn default() -> Self {
+        Self {
+            env_top: None,
+            env_bot: None,
+            env_strength: 1.0,
+            floor_enabled: None,
+            floor_y: None,
+            floor_color: None,
+            floor_roughness: None,
+            floor_metallic: None,
+            exposure: 1.0,
+            aperture: 0.0,
+            focus_dist: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SceneData {
     pub name: String,
     pub parts: BTreeMap<String, Part>,
+    #[serde(default)]
+    pub lights: Vec<SceneLight>,
+    #[serde(default)]
+    pub environment: RenderEnvironment,
     #[serde(default = "default_ref_height")]
     pub ref_world_height: f32,
     #[serde(default)]
@@ -594,6 +672,8 @@ impl SceneData {
         Self {
             name: name.into(),
             parts: BTreeMap::new(),
+            lights: Vec::new(),
+            environment: RenderEnvironment::default(),
             ref_world_height: 2.0,
             ref_calib_crop: None,
             ref_center_x: None,

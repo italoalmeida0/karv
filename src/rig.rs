@@ -2216,6 +2216,8 @@ pub fn evaluate_scene_deforms(scene: &SceneData) -> Option<SceneData> {
             if changed {
                 m.compute_normals();
             }
+            // Clear baked morph weights so any downstream render_scene(&morphed) never double-applies blendshapes!
+            m.morph_weights.clear();
         }
     }
     if has_pose {
@@ -3340,76 +3342,79 @@ pub fn render_anim_sheet(
         frame_times.push(t);
     }
 
-    // Render all frames in parallel across worker threads!
+    // Studio and PathTrace already parallelize internally across all CPU cores; run their frames
+    // sequentially to avoid N*N thread oversubscription, while raster modes parallelize across frames.
     let mut panels: Vec<Framebuffer> = Vec::with_capacity(n);
     let view_s = view.to_string();
     let dur = clip.duration.max(1e-4);
-    let threads = crate::math::worker_threads().min(n);
-    let chunk_sz = (n + threads - 1) / threads;
-    let chunks: Vec<Vec<(usize, Framebuffer)>> = std::thread::scope(|sc| {
-        let mut hs = Vec::with_capacity(threads);
-        for t_idx in 0..threads {
-            let i0 = t_idx * chunk_sz;
-            if i0 >= n { break; }
-            let i1 = (i0 + chunk_sz).min(n);
-            let fp_ref = &frame_poses;
-            let ft_ref = &frame_times;
-            let ff_ref = &frame_flags;
-            let view_r = &view_s;
-            hs.push(sc.spawn(move || {
-                let mut out_c = Vec::with_capacity(i1 - i0);
-                for i in i0..i1 {
-                    let mut s_with_pose = scene.clone();
-                    s_with_pose.active_pose = fp_ref[i].clone();
-                    let mut opts = RenderOptions::default();
-                    opts.width = pw;
-                    opts.height = ph;
-                    opts.mode = mode;
-                    opts.sheet = false;
-                    opts.view = view_r.clone();
-                    opts.yaw_deg = yaw_deg;
-                    opts.pitch_deg = pitch_deg;
-                    opts.show_grid = true;
-                    opts.show_rulers = false;
-                    opts.show_labels = false;
-                    opts.show_skeleton = show_skeleton;
-                    opts.zoom_box = Some(union_bb);
-                    opts.ao_rays = 8;
-                    let (mut fb, _) = render_scene(&s_with_pose, &opts, None, None);
+    let render_one = |i: usize| -> Framebuffer {
+        let mut s_with_pose = scene.clone();
+        s_with_pose.active_pose = frame_poses[i].clone();
+        let mut opts = RenderOptions::default();
+        opts.width = pw;
+        opts.height = ph;
+        opts.mode = mode;
+        opts.sheet = false;
+        opts.view = view_s.clone();
+        opts.yaw_deg = yaw_deg;
+        opts.pitch_deg = pitch_deg;
+        opts.show_grid = true;
+        opts.show_rulers = false;
+        opts.show_labels = false;
+        opts.show_skeleton = show_skeleton;
+        opts.zoom_box = Some(union_bb);
+        opts.ao_rays = 8;
+        let (mut fb, _) = render_scene(&s_with_pose, &opts, None, None);
 
-                    let fps_idx = ((ft_ref[i] / dur) * total_fps_frames as f32).round() as usize;
-                    let is_err_flag = |s: &str| {
-                        s.starts_with("FLOOR") || s.starts_with("STRETCH") || s.starts_with("CLIP")
-                    };
-                    let top_flag = ff_ref.get(&fps_idx).and_then(|flags| {
-                        flags.iter().find(|s| is_err_flag(s)).or_else(|| flags.first())
-                    });
-                    let has_err = top_flag.map(|s| is_err_flag(s)).unwrap_or(false);
-                    let badge_bg = if has_err {
-                        [185, 36, 48]
-                    } else if top_flag.is_some() {
-                        [178, 112, 22]
-                    } else {
-                        [24, 30, 42]
-                    };
-                    let lbl = format!("F{:02} {:.2}s", fps_idx, ft_ref[i]);
-                    fb.draw_pill_label(4, 4, &lbl, [255, 255, 255], badge_bg, 1);
-                    if let Some(first) = top_flag {
-                        fb.draw_pill_label(4, (ph as i32 - 18).max(20), first, [255, 240, 180], badge_bg, 1);
-                    }
-                    out_c.push((i, fb));
-                }
-                out_c
-            }));
+        let fps_idx = ((frame_times[i] / dur) * total_fps_frames as f32).round() as usize;
+        let is_err_flag = |s: &str| {
+            s.starts_with("FLOOR") || s.starts_with("STRETCH") || s.starts_with("CLIP")
+        };
+        let top_flag = frame_flags.get(&fps_idx).and_then(|flags| {
+            flags.iter().find(|s| is_err_flag(s)).or_else(|| flags.first())
+        });
+        let has_err = top_flag.map(|s| is_err_flag(s)).unwrap_or(false);
+        let badge_bg = if has_err {
+            [185, 36, 48]
+        } else if top_flag.is_some() {
+            [178, 112, 22]
+        } else {
+            [24, 30, 42]
+        };
+        let lbl = format!("F{:02} {:.2}s", fps_idx, frame_times[i]);
+        fb.draw_pill_label(4, 4, &lbl, [255, 255, 255], badge_bg, 1);
+        if let Some(first) = top_flag {
+            fb.draw_pill_label(4, (ph as i32 - 18).max(20), first, [255, 240, 180], badge_bg, 1);
         }
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    let mut ordered: Vec<Option<Framebuffer>> = (0..n).map(|_| None).collect();
-    for ch in chunks {
-        for (i, fb) in ch { ordered[i] = Some(fb); }
-    }
-    for fb_opt in ordered {
-        if let Some(fb) = fb_opt { panels.push(fb); }
+        fb
+    };
+    if matches!(mode, RenderMode::Studio | RenderMode::PathTrace) {
+        for i in 0..n {
+            panels.push(render_one(i));
+        }
+    } else {
+        let threads = crate::math::worker_threads().min(n);
+        let chunk_sz = (n + threads - 1) / threads;
+        let chunks: Vec<Vec<(usize, Framebuffer)>> = std::thread::scope(|sc| {
+            let mut hs = Vec::with_capacity(threads);
+            for t_idx in 0..threads {
+                let i0 = t_idx * chunk_sz;
+                if i0 >= n { break; }
+                let i1 = (i0 + chunk_sz).min(n);
+                let render_ref = &render_one;
+                hs.push(sc.spawn(move || {
+                    (i0..i1).map(|i| (i, render_ref(i))).collect()
+                }));
+            }
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut ordered: Vec<Option<Framebuffer>> = (0..n).map(|_| None).collect();
+        for ch in chunks {
+            for (i, fb) in ch { ordered[i] = Some(fb); }
+        }
+        for fb_opt in ordered {
+            if let Some(fb) = fb_opt { panels.push(fb); }
+        }
     }
 
     let header_h = 28u32;

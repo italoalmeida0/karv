@@ -614,15 +614,15 @@ pub fn basis_from_tangent(t: Vec3) -> (Vec3, Vec3) {
     (right, up)
 }
 
-/// Configurable thread cap so karv never saturates the whole PC
+/// Configurable thread count (defaults to all available CPU cores for maximum throughput; override via KARV_THREADS).
 pub fn worker_threads() -> usize {
     if let Ok(v) = std::env::var("KARV_THREADS") {
         if let Ok(n) = v.parse::<usize>() {
-            return n.clamp(1, 16);
+            return n.clamp(1, 64);
         }
     }
-    let cpus = std::thread::available_parallelism()
+    std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(2);
-    (cpus / 2).clamp(1, 4)
+        .unwrap_or(4)
+        .clamp(1, 64)
 }

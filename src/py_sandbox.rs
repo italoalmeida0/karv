@@ -52,7 +52,9 @@ const KARV_CMDS: &[&str] = &[
     "ref_trace_edit", "ref_trace_view", "ref_trace_to_3d", "fit_to_ref", "ref_grid",
     "ref_pick", "ref_palette", "ref_crop", "ref_measure", "ref_contour", "ref_compare",
     "part_compare", "inspect", "diff", "export", "import_mesh", "mesh_diagnose",
-    "mesh_repair", "split_islands", "bake_textures", "save", "open", "stats",
+    "mesh_repair", "split_islands", "bake_textures",
+    "light_add", "light_list", "light_delete", "light_clear", "set_environment",
+    "save", "open", "stats",
 ];
 
 fn make_karv_module() -> MontyObject {
@@ -573,6 +575,19 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             obj.insert("cmd".into(), json!(method));
             if let Some(c) = pos.first() { obj.entry("clip").or_insert_with(|| c.clone()); }
         }
+        "light_add" => {
+            obj.insert("cmd".into(), json!("light_add"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(k) = pos.get(1) { obj.entry("kind").or_insert_with(|| k.clone()); }
+            if let Some(p) = pos.get(2) { obj.entry("pos").or_insert_with(|| p.clone()); }
+        }
+        "light_delete" => {
+            obj.insert("cmd".into(), json!("light_delete"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+        }
+        "light_list" | "light_clear" | "set_environment" => {
+            obj.insert("cmd".into(), json!(method));
+        }
         "anim_sheet" => {
             obj.insert("cmd".into(), json!("anim_sheet"));
             if let Some(c) = pos.first() { obj.entry("clip").or_insert_with(|| c.clone()); }
@@ -704,6 +719,9 @@ pub fn run_script(state: &mut ProjectState, source: &str, prelude_lines: usize) 
     let mut out_buf = String::new();
     let mut last_png: Option<Vec<u8>> = None;
     let mut calls = 0usize;
+    // Exclude time spent inside legitimate heavy Rust render/video commands from the 120s Python
+    // infinite-loop budget so long pathtrace anim_video runs never trigger a false scene rollback!
+    let mut engine_render_time = Duration::ZERO;
 
     let mut progress = match runner.start(
         vec![make_karv_module()],
@@ -721,7 +739,7 @@ pub fn run_script(state: &mut ProjectState, source: &str, prelude_lines: usize) 
         match progress {
             RunProgress::Complete(_) => break,
             RunProgress::FunctionCall(call) => {
-                if wall_start.elapsed() > Duration::from_secs(120) {
+                if wall_start.elapsed().saturating_sub(engine_render_time) > Duration::from_secs(120) {
                     rollback(state);
                     return Err("script exceeded 120s wall-clock limit (rolled back)".into());
                 }
@@ -785,7 +803,15 @@ pub fn run_script(state: &mut ProjectState, source: &str, prelude_lines: usize) 
                 }
                 let payload = build_cmd_payload(&method, &pos, &kw);
                 calls += 1;
+                let is_heavy_render = matches!(
+                    method.as_str(),
+                    "anim_video" | "turntable" | "anim_sheet" | "inspect" | "ref_compare" | "part_compare"
+                );
+                let rt0 = if is_heavy_render { Some(std::time::Instant::now()) } else { None };
                 let res_opt = execute(state, &payload);
+                if let Some(t) = rt0 {
+                    engine_render_time += t.elapsed();
+                }
                 let ext_res = match res_opt {
                     Ok(exec_res) => {
                         if let Some(png) = exec_res.png_bytes {

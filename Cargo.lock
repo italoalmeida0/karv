@@ -212,18 +212,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "karv"
-version = "1.0.0"
-dependencies = [
- "monty",
- "monty-types",
- "png",
- "serde",
- "serde_json",
- "zune-jpeg",
-]
-
-[[package]]
 name = "collection_literals"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -656,6 +644,18 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "karv"
+version = "1.0.0"
+dependencies = [
+ "monty",
+ "monty-types",
+ "png",
+ "serde",
+ "serde_json",
+ "zune-jpeg",
 ]
 
 [[package]]
