@@ -51,7 +51,8 @@ const KARV_CMDS: &[&str] = &[
     "ref_measure_feature", "ref_analyze", "ref_trace_seed", "ref_trace_set",
     "ref_trace_edit", "ref_trace_view", "ref_trace_to_3d", "fit_to_ref", "ref_grid",
     "ref_pick", "ref_palette", "ref_crop", "ref_measure", "ref_contour", "ref_compare",
-    "part_compare", "inspect", "diff", "export", "save", "open", "stats",
+    "part_compare", "inspect", "diff", "export", "import_mesh", "mesh_diagnose",
+    "mesh_repair", "split_islands", "bake_textures", "save", "open", "stats",
 ];
 
 fn make_karv_module() -> MontyObject {
@@ -176,6 +177,14 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             if let Some(n) = pos.first() {
                 obj.insert("name".into(), n.clone());
             }
+        }
+        "import_mesh" => {
+            obj.insert("cmd".into(), json!("import_mesh"));
+            if let Some(p) = pos.first() { obj.entry("path").or_insert_with(|| p.clone()); }
+        }
+        "mesh_diagnose" | "mesh_repair" | "split_islands" | "bake_textures" => {
+            obj.insert("cmd".into(), json!(method));
+            if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
         }
         "stats" | "summary" | "undo" | "redo" | "stage_status" | "list_parts" | "list_projects" => {
             obj.insert("cmd".into(), json!(method));

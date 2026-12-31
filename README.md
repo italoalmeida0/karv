@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-pure--rust-orange.svg)](Cargo.toml)
 
-**A fast, self-contained 3D sculpting, PBR, rigging & animation studio built for AI agents.**
+**Real-time 3D sculpting, PBR, rigging, animation & asset-repair studio built for AI iteration speed.**
 
 Single binary. Zero GPU, Blender, Python, or FFmpeg dependencies. Runs in milliseconds over **CLI**, **HTTP daemon**, **MCP (Model Context Protocol)** with inline visual feedback, and an **in-process sandboxed Python 3** runtime.
 
@@ -101,14 +101,17 @@ Single binary. Zero GPU, Blender, Python, or FFmpeg dependencies. Runs in millis
 
 ## Why Karv?
 
-AI agents struggle with traditional 3D tools: GUI apps like Blender are slow and opaque, while pure code generators stack crude geometric primitives blindly without visual verification.
+An AI agent *can* model a 3D character in Blender — it just takes an hour fighting verbose APIs, slow renders, and operational friction to finish a first draft. With Karv, that same draft takes **~10 minutes**, and every sculpt tweak, proportion edit, and multi-view visual check completes in **milliseconds**.
 
-Karv gives AI agents an **iterative, visual sculpting workflow** designed from the ground up for real-time agent feedback:
+**Speed isn't just about finishing sooner — it's how you get dramatically better 3D art.** Give an AI one hour in Blender vs. one hour in Karv: Karv wins on final quality because every minute saved becomes **5–10× more inspect → critique → sculpt → refine cycles**, turning rough one-shot code into real craftsmanship.
 
-- **Visual feedback on every step:** Multi-view orthographic sheets, PBR raytraced studio previews, wireframe/normal/depth/zone passes, before/after displacement heatmaps, skeleton overlays, and 8–12 frame animation contact sheets returned inline via MCP.
-- **Craftsmanship, not guesswork:** Reference-image vision suite (`ref_measure`, `ref_palette`, `ref_grid`, `ref_calibrate`, `ref_solve_camera`, `ref_unproject`, `ref_ruler`, `ref_trace_*`, `ref_compare`, `part_compare`) so agents measure proportions mathematically instead of eyeballing.
-- **Self-contained & blazingly fast:** Written in pure Rust with an embedded sandboxed Python 3 engine (`import karv`) executing hundreds of batched modeling/material/rigging calls in milliseconds to ~2 seconds with automatic atomic rollback on error.
-- **Game-ready output:** Exports glTF 2.0 (`.glb`) with PBR textures/roughness/metallic/emissive, UVs, skeletons, skin weights, morph targets, and animations — plus `.obj`, `.stl`, `.gif`, and self-contained H.264 `.mp4` video.
+Karv strips away every ounce of operational noise so the AI spends 100% of its budget on form, silhouette, materials, and motion:
+
+- **Real-time visual feedback, pre-digested for AI:** Multi-view orthographic sheets with metric rulers, raytraced PBR studio previews, wireframe/normal/depth/zone passes, before/after displacement heatmaps, skeleton overlays, and 8–12 frame animation contact sheets returned inline via MCP.
+- **Craftsmanship, not guesswork:** Full reference-image vision suite (`ref_measure`, `ref_palette`, `ref_grid`, `ref_calibrate`, `ref_solve_camera`, `ref_unproject`, `ref_ruler`, `ref_trace_*`, `ref_compare`, `part_compare`) so agents measure every proportion mathematically instead of eyeballing.
+- **Import, inspect & fix external 3D assets:** Bring in existing `.glb`, `.gltf`, `.obj` (+ `.mtl`), or `.stl` models — including scans or AI-generated meshes — preserving embedded PBR textures, UVs, morphs, skeletons & animations, then diagnose, repair, split islands, re-sculpt, retexture, or re-rig them in seconds.
+- **Self-contained & zero-friction:** Pure Rust binary with an embedded sandboxed Python 3 engine (`import karv`) running hundreds of batched modeling, material, and rigging calls in milliseconds with automatic atomic rollback on error.
+- **Game-ready output:** Exports glTF 2.0 (`.glb`) with embedded PBR textures, UVs, skeletons, skin weights, morph targets, and animations — plus `.obj`, `.stl`, `.gif`, and self-contained H.264 `.mp4` video.
 
 ---
 
@@ -124,6 +127,7 @@ Karv gives AI agents an **iterative, visual sculpting workflow** designed from t
 | **Skeletal Rigging** | Auto-fitted templates (`humanoid`, `humanoid_fingers`, `chibi`, `chibi_fingers`, `biped`, `quadruped`), custom bones, rigid per-part binding (`rig_auto_bind`, `rig_bind_part`), and joint-focused smooth skinning (`rig_skin_part`, `rig_set_weights`) |
 | **Animation & Video QA** | Parametric presets (`idle`, `walk`, `run`, `jump`, `wave`, `attack`, `celebrate`), custom keyframes, 8–12 frame `anim_sheet`, automated `anim_diagnose` (floor clipping, detached parts, inverted bends), and pure-Rust H.264 `.mp4` / `.gif` + `turntable` export |
 | **1:1 Reference Matching** | Reference grid, color picker, foreground palette extraction, silhouette ratio measurement, radial contour tracing, camera solving (`ground_ellipse`, `pairs`, `part_pairs`, `auto`), pixel-to-3D unprojection, IoU comparison |
+| **Import & Mesh Repair** | Pure-Rust `.glb`, `.gltf`, `.obj` (+ `.mtl`), and `.stl` import preserving embedded PBR textures (`baseColor`, `metallicRoughness`, `normal`, `emissive`, `MASK`/`BLEND` alpha, `KHR_texture_transform`), UVs, morphs, rigs & animations; `mesh_diagnose`, `mesh_repair` (weld, degenerate cleanup, winding fix, hole fill), `split_islands`, `bake_textures` |
 | **Agent Integrations** | 14 compact `karv_*` MCP tools with progressive on-demand `karv_docs` discovery, persistent HTTP daemon (`karv serve`), CLI (`karv`), and embedded Python 3 sandbox (`karv_script` / `karv run`) |
 
 ---
@@ -151,6 +155,12 @@ karv run examples/floating_island.py --local
 
 # Minimal quick-start rigged bot (32 parts, ~45 ms)
 karv run examples/explorer_bot.py --local
+
+# Import, diagnose, repair & render any external 3D asset (.glb/.gltf/.obj/.stl)
+karv import model.glb --replace --ground
+karv mesh-diagnose
+karv mesh-repair --fill-holes
+karv inspect --mode studio --out preview.png
 ```
 
 ### 3. Run in Docker (Linux, ~36 MB image)
@@ -169,8 +179,8 @@ docker run --rm -v "$(pwd):/workspace" karv run /workspace/examples/orbital_helm
 # Run as an MCP server over stdio
 docker run --rm -i -v "$(pwd):/workspace" karv mcp
 
-# Run as an HTTP daemon on port 4719
-docker run --rm -p 4719:4719 -v "$(pwd):/workspace" karv serve --sandbox
+# Run as an HTTP daemon on port 4729
+docker run --rm -p 4729:4729 -v "$(pwd):/workspace" karv serve --sandbox
 ```
 
 ### 4. Connect as an MCP server (Antigravity, Claude Code, Cursor, etc.)
@@ -201,7 +211,7 @@ Karv keeps its MCP tool schema compact and loads full parameter documentation on
 | `karv_docs` | On-demand docs by topic (`index`, `workflow`, `modeling`, `hardsurface`, `sculpt`, `materials`, `lighting`, `reference`, `rigging`, `animation`, `morphs`, `export`, `script`), keyword search, or command schema |
 | `karv_script` | In-process sandboxed Python 3 (`import karv`), 10–500 batched calls in milliseconds with automatic atomic rollback |
 | `karv_project` | New/open/save `.karv.json`, undo/redo, named snapshots, staging/approval/locks, script prelude |
-| `karv_part` | Primitives, loft/lathe/extrude/tube/ribbon/spike, booleans, bevel, shell, inset, array, subdivide, materials & painting |
+| `karv_part` | Primitives, external `.glb`/`.gltf`/`.obj`/`.stl` import & repair (`import_mesh`, `mesh_diagnose`, `mesh_repair`, `split_islands`, `bake_textures`), loft/lathe/extrude/tube/ribbon/spike, booleans, bevel, shell, inset, array, subdivide, materials & painting |
 | `karv_sculpt` | Sculpting brushes (`grab`, `inflate`, `deflate`, `smooth`, `flatten`, `crease`, `pinch`, `clay`, `noise`) |
 | `karv_clay` | SDF clay metaballs & QEM mesh building |
 | `karv_lattice` | 3D free-form deformation (FFD) cages |
@@ -221,6 +231,7 @@ Karv keeps its MCP tool schema compact and loads full parameter documentation on
 | :--- | :--- | :--- |
 | `KARV_PROJECTS_DIR` | `~/.karv/projects` | Default directory for saving/loading scenes and relative output paths |
 | `KARV_HOST` | `127.0.0.1` | Bind address for `karv serve` (set `0.0.0.0` in containers) |
+| `KARV_PORT` | `4729` | Default TCP port for `karv serve` and CLI daemon requests |
 | `KARV_THREADS` | auto (capped) | Worker thread cap for CPU rendering and SDF operations |
 
 ---

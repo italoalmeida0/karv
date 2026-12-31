@@ -231,7 +231,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "width", "height", "mode", "sheet", "view", "yaw", "pitch", "fov", "fov_deg",
         "lighting", "shadows", "ssaa", "ao_rays", "grid", "rulers", "wire", "bbox",
         "handles", "lattice", "faces", "verts", "labels", "skeleton", "title",
-        "only_part", "zoom_part", "zoom_box", "slice", "ref_compare", "part_compare",
+        "only_part", "only", "zoom_part", "zoom_box", "slice", "ref_compare", "part_compare",
         "ref_crop", "use_ref_camera", "align", "mask", "ref_mask", "shadow_reject",
         "parts", "exclude_groups", "exclude_parts", "verbose",
     ];
@@ -263,6 +263,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
             "metallic", "roughness", "opacity", "ior", "clearcoat", "clearcoat_roughness",
             "subsurface", "sheen", "emissive", "emissive_strength",
             "bump_type", "bump_scale", "bump_strength", "roughness_var", "double_sided",
+            "clear_textures",
         ]),
         "recolor" => Some(&["part", "color"]),
         "boolean" | "csg" => Some(&[
@@ -339,6 +340,19 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "handle_move" => Some(&["part", "id", "delta", "along_normal", "radius", "falloff", "sym", "mask_x", "mask_y", "mask_z"]),
         "wrap_band" | "band" => Some(&["name", "part", "target", "y", "height", "thickness", "offset", "surface_offset", "sides", "tilt_x_deg", "color", "flat"]),
         "export" => Some(&["path", "format", "bake_pose"]),
+        "import_mesh" | "import" | "load_mesh" | "import_glb" | "import_obj" | "import_stl" => Some(&[
+            "path", "name", "prefix", "group", "replace", "merge_primitives",
+            "normalize_height", "height", "scale", "ground", "center",
+            "rotate_deg", "rot", "import_rig", "import_animations",
+            "import_textures", "bake_vertex_colors", "split_islands",
+        ]),
+        "mesh_diagnose" => Some(&["part"]),
+        "mesh_repair" => Some(&[
+            "part", "weld", "weld_eps", "remove_degenerate", "fix_normals",
+            "fill_holes", "max_hole_edges", "ground", "recenter",
+        ]),
+        "split_islands" => Some(&["part", "min_tris", "prefix", "group", "delete_source", "weld_check"]),
+        "bake_textures" => Some(&["part", "clear_all_maps"]),
         "new" | "project_new" => Some(&["name", "clear_ref", "clear_prelude"]),
         "stats" | "status" => Some(&["full", "verbose", "include_parts"]),
         "batch" => Some(&["commands", "atomic"]),
@@ -360,9 +374,10 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
                 "diameter" => Some("radius"),
                 "position" | "origin" | "location" => if cmd_keys.contains(&"pos") { Some("pos") } else if cmd_keys.contains(&"center") { Some("center") } else { None },
                 "rotation" | "angles" => if cmd_keys.contains(&"rot") { Some("rot") } else if cmd_keys.contains(&"rotate_deg") { Some("rotate_deg") } else { None },
+                "single" => if RENDER_KEYS.contains(&"sheet") { Some("sheet") } else { None },
                 _ => None,
             };
-            if let Some(hint) = semantic_hint.filter(|h| cmd_keys.contains(h)) {
+            if let Some(hint) = semantic_hint.filter(|h| cmd_keys.contains(h) || RENDER_KEYS.contains(h)) {
                 return Err(format!("unknown argument '{key}' for '{action}'; did you mean '{hint}'?"));
             }
             // Find closest suggestion by tight Levenshtein distance (prevents unrelated short-word guesses!)
@@ -375,7 +390,12 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
                     return Err(format!("unknown argument '{key}' for '{action}'; did you mean '{cand}'?"));
                 }
             }
-            return Err(format!("unknown argument '{key}' for '{action}' (valid: {:?})", cmd_keys));
+            let valid_shown: Vec<&str> = if matches!(action, "render" | "inspect" | "diff" | "ref_compare" | "part_compare") {
+                RENDER_KEYS.iter().chain(cmd_keys.iter()).copied().collect()
+            } else {
+                cmd_keys.to_vec()
+            };
+            return Err(format!("unknown argument '{key}' for '{action}' (valid: {:?})", valid_shown));
         }
     }
     Ok(())
@@ -610,7 +630,7 @@ fn canonicalize_with_tail(path: &std::path::Path) -> Result<PathBuf, String> {
     Ok(normalize_lexical_path(path))
 }
 
-fn canonical_within_base(path: &std::path::Path, base: &std::path::Path) -> bool {
+pub(crate) fn canonical_within_base(path: &std::path::Path, base: &std::path::Path) -> bool {
     let Ok(canon_base) = canonicalize_with_tail(base) else { return false; };
     let Ok(canon_target) = canonicalize_with_tail(path) else { return false; };
     path_within_base(&canon_target, &canon_base)
@@ -704,7 +724,7 @@ fn resolve_write_path(state: &ProjectState, raw: &str, always_projects_dir: bool
     Ok(resolved)
 }
 
-fn resolve_read_path(state: &ProjectState, raw: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_read_path(state: &ProjectState, raw: &str) -> Result<PathBuf, String> {
     if raw.contains('\0') {
         return Err("invalid path: NUL byte not allowed".into());
     }
@@ -825,7 +845,7 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
     if !is_valid_lighting(lighting_s) {
         return Err(format!("unknown lighting preset '{lighting_s}'; valid: studio, daylight, sunset, miami, night_neon, dramatic"));
     }
-    if let Some(op) = r.get("only_part").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(op) = r.get("only_part").or_else(|| r.get("only")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         if !state.scene.parts.contains_key(op) {
             return Err(format!("only_part '{op}' not found in scene"));
         }
@@ -957,7 +977,7 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         mode,
         sheet,
         view,
-        only_part: r.get("only_part").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        only_part: r.get("only_part").or_else(|| r.get("only")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
         zoom_part: r.get("zoom_part").and_then(|v| v.as_str()).map(|s| s.to_string()),
         zoom_box,
         show_grid: b1(r.get("grid"), true),
@@ -2404,13 +2424,24 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let skin_snap = snapshot_part_skin(state, name);
             state.push_undo(&format!("symmetrize:{name}"));
+            let pre_tex = state.scene.parts.get(name).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
             let p = state.scene.parts.get_mut(name).unwrap();
+            let had_tex = p.material.has_textures();
+            if let Some(ref tex) = pre_tex {
+                crate::import::bake_tex_into_mesh(&mut p.mesh, tex);
+            }
             symmetrize_mesh(&mut p.mesh, axis);
             restore_part_skin(&mut p.mesh, skin_snap);
+            let mut warnings: Vec<String> = Vec::new();
+            if had_tex && p.mesh.uvs.len() != p.mesh.positions.len() {
+                p.material.clear_textures();
+                warnings.push("symmetrize rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps".into());
+            }
             p.lattice = None;
             p.handles.clear();
             let (nv, nt) = (p.mesh.positions.len(), p.mesh.indices.len());
-            let resp = json!({ "ok": true, "cmd": "symmetrize", "part": name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            let mut resp = json!({ "ok": true, "cmd": "symmetrize", "part": name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
             attach_optional_render(state, cmd, resp, false, true)
         }
         "conform" | "shrinkwrap" | "wrap" => {
@@ -2856,11 +2887,22 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 }
             }
             state.push_undo(&format!("subdivide:{name}"));
+            let pre_tex = state.scene.parts.get(name).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
             let p = state.scene.parts.get_mut(name).unwrap();
+            let had_tex = p.material.has_textures();
+            if had_tex && p.mesh.uvs.len() == p.mesh.positions.len() {
+                if let Some(ref tex) = pre_tex {
+                    crate::import::bake_tex_into_mesh(&mut p.mesh, tex);
+                }
+            }
             if let Some(cd) = crease_deg {
                 crate::modeling::subdivide_creased(&mut p.mesh, levels, smooth, cd);
             } else {
                 p.mesh.subdivide(levels, smooth);
+            }
+            if had_tex && p.mesh.uvs.len() != p.mesh.positions.len() {
+                p.material.clear_textures();
+                warnings.push("subdivide rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps".into());
             }
             p.lattice = None;
             p.handles.clear();
@@ -2876,16 +2918,31 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let skin_snap = snapshot_part_skin(state, name);
             state.push_undo(&format!("decimate:{name}"));
+            let pre_tex = state.scene.parts.get(name).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
             let p = state.scene.parts.get_mut(name).unwrap();
             let had_uvs = !p.mesh.uvs.is_empty();
+            let had_tex = p.material.has_textures();
             let had_morphs = !p.mesh.morph_targets.is_empty();
+            if had_tex && p.mesh.uvs.len() == p.mesh.positions.len() {
+                if let Some(ref tex) = pre_tex {
+                    crate::import::bake_tex_into_mesh(&mut p.mesh, tex);
+                }
+            }
             let before = p.mesh.indices.len();
+            // Weld coincident UV-seam / triangle-soup vertices before QEM so imported glTFs simplify seamlessly without tearing!
+            let (welded, w_rem) = crate::modeling::weld_positions_for_topology(&p.mesh);
+            if w_rem > 0 {
+                p.mesh = welded;
+            }
             p.mesh.decimate_qem(target);
             restore_part_skin(&mut p.mesh, skin_snap);
             p.lattice = None;
             p.handles.clear();
             let mut warnings: Vec<String> = Vec::new();
-            if had_uvs || had_morphs {
+            if had_tex && p.mesh.uvs.len() != p.mesh.positions.len() {
+                p.material.clear_textures();
+                warnings.push("decimate rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps".into());
+            } else if had_uvs || had_morphs {
                 warnings.push(format!(
                     "decimate changed mesh topology and cleared {}{}{}; re-run uv_unwrap / morph_save if needed",
                     if had_uvs { "UVs" } else { "" },
@@ -3702,12 +3759,12 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     (Vec3::new(wx, wy, 10.0), Vec3::new(0.0, 0.0, -1.0))
                 };
                 if let Some(ref bvh) = bvh_opt {
-                    if let Some((dist, hp, _gn, hn, _col, _mat_idx, _front, _eb)) = bvh.trace(orig, dir, 1000.0) {
+                    if let Some(hit) = bvh.trace(orig, dir, 1000.0) {
                         return Ok(json!({
                             "uv": [u, v],
-                            "world": hp.to_arr(),
-                            "normal": hn.to_arr(),
-                            "dist": dist,
+                            "world": hit.hp.to_arr(),
+                            "normal": hit.sn.to_arr(),
+                            "dist": hit.dist,
                             "hit": true,
                             "ray_origin": orig.to_arr(),
                             "ray_dir": dir.to_arr(),
@@ -4413,10 +4470,27 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                         }
                     }
                 }
+                let clear_tex = b1(cmd.get("clear_textures"), false);
                 let mut m = if let Some(pr) = preset_opt {
                     let mut pm = crate::scene::Material::from_preset(pr);
+                    let is_em_preset = matches!(pr.trim().to_ascii_lowercase().as_str(), "emissive" | "glow" | "neon");
+                    // Preserve imported PBR textures on preset change unless caller explicitly passes clear_textures=true!
+                    if !clear_tex {
+                        pm.albedo_tex = p.material.albedo_tex.clone();
+                        pm.mr_tex = p.material.mr_tex.clone();
+                        pm.normal_tex = p.material.normal_tex.clone();
+                        pm.emissive_tex = p.material.emissive_tex.clone();
+                        if p.material.albedo_tex.is_some() {
+                            pm.alpha_mode = p.material.alpha_mode.clone();
+                            pm.alpha_cutoff = p.material.alpha_cutoff;
+                        }
+                        if pm.emissive_tex.is_some() && !is_em_preset && cmd.get("emissive").is_none() {
+                            pm.emissive = p.material.emissive;
+                            pm.emissive_strength = p.material.emissive_strength;
+                        }
+                    }
                     // B5: When preset is emissive/glow/neon and no explicit `emissive` color was passed, inherit part's vertex color!
-                    if matches!(pr.trim().to_ascii_lowercase().as_str(), "emissive" | "glow" | "neon") && cmd.get("emissive").is_none() && !p.mesh.colors.is_empty() {
+                    if is_em_preset && cmd.get("emissive").is_none() && !p.mesh.colors.is_empty() {
                         let mut avg = [0.0f32; 3];
                         for c in &p.mesh.colors { avg[0] += c[0]; avg[1] += c[1]; avg[2] += c[2]; }
                         let inv = 1.0 / p.mesh.colors.len() as f32;
@@ -4430,6 +4504,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     p.material.clone()
                 };
                 if let Some(v) = cmd.get("metallic").and_then(|x| x.as_f64()) { m.metallic = (v as f32).clamp(0.0, 1.0); }
+                if clear_tex { m.clear_textures(); }
                 if let Some(v) = cmd.get("roughness").and_then(|x| x.as_f64()) { m.roughness = (v as f32).clamp(0.02, 1.0); }
                 if let Some(v) = cmd.get("opacity").and_then(|x| x.as_f64()) { m.opacity = (v as f32).clamp(0.02, 1.0); }
                 if let Some(v) = cmd.get("ior").and_then(|x| x.as_f64()) { m.ior = (v as f32).clamp(1.0, 2.6); }
@@ -4558,6 +4633,10 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             state.push_undo(&format!("boolean:{op}:{to_name}"));
             let mut new_part = Part::new(&to_name, out_mesh, "boolean");
             new_part.material = pa.material.clone();
+            if new_part.mesh.uvs.is_empty() && new_part.material.has_textures() {
+                new_part.material.clear_textures();
+                warnings.push("boolean rebuilt mesh topology without UVs and detached UV-dependent textures (re-run uv_unwrap if needed)".into());
+            }
             new_part.group = s1(cmd.get("group"), &pa.group).to_string();
             let (nv, nt) = (new_part.mesh.positions.len(), new_part.mesh.indices.len());
             state.scene.parts.insert(to_name.clone(), new_part);
@@ -4603,17 +4682,31 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 }
             }
             let skin_snap = snapshot_part_skin(state, name);
+            let pre_tex = state.scene.parts.get(name).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
             let mut src = state.scene.parts.get(name).unwrap().mesh.clone();
             let had_uvs = !src.uvs.is_empty();
+            let had_tex = state.scene.parts.get(name).unwrap().material.has_textures();
             let had_morphs = !src.morph_targets.is_empty();
+            if had_tex && src.uvs.len() == src.positions.len() {
+                if let Some(ref tex) = pre_tex {
+                    crate::import::bake_tex_into_mesh(&mut src, tex);
+                }
+            }
             let mut info = crate::modeling::bevel_mesh(&mut src, width, segments, angle_deg, clamp_overlap)?;
             restore_part_skin(&mut src, skin_snap);
             if (had_uvs && src.uvs.is_empty()) || (had_morphs && src.morph_targets.is_empty()) {
-                warnings.push("bevel changed mesh topology and cleared UVs/morph targets; re-run uv_unwrap / morph_save if needed".into());
+                warnings.push(if had_tex {
+                    "bevel rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps".into()
+                } else {
+                    "bevel changed mesh topology and cleared UVs/morph targets; re-run uv_unwrap / morph_save if needed".into()
+                });
             }
             state.push_undo(&format!("bevel:{name}"));
             let p = state.scene.parts.get_mut(name).unwrap();
             p.mesh = src;
+            if p.mesh.uvs.is_empty() && p.material.has_textures() {
+                p.material.clear_textures();
+            }
             p.lattice = None;
             p.handles.clear();
             info["part"] = json!(name);
@@ -4633,15 +4726,25 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 if chk.locked { return Err(format!("part '{name}' is locked")); }
             }
             let skin_snap = snapshot_part_skin(state, name);
-            let src = state.scene.parts.get(name).unwrap().mesh.clone();
+            let pre_tex = state.scene.parts.get(name).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
+            let mut src = state.scene.parts.get(name).unwrap().mesh.clone();
             let had_uvs = !src.uvs.is_empty();
+            let had_tex = state.scene.parts.get(name).unwrap().material.has_textures();
             let had_morphs = !src.morph_targets.is_empty();
+            if had_tex && src.uvs.len() == src.positions.len() {
+                if let Some(ref tex) = pre_tex {
+                    crate::import::bake_tex_into_mesh(&mut src, tex);
+                }
+            }
             let open_edges = crate::modeling::count_open_edges(&src);
             let mut out_mesh = crate::modeling::shell_mesh(&src, thickness, offset)?;
             restore_part_skin(&mut out_mesh, skin_snap);
             state.push_undo(&format!("shell:{name}"));
             let p = state.scene.parts.get_mut(name).unwrap();
             p.mesh = out_mesh;
+            if p.mesh.uvs.is_empty() && p.material.has_textures() {
+                p.material.clear_textures();
+            }
             p.lattice = None;
             p.handles.clear();
             let mut warnings: Vec<String> = Vec::new();
@@ -4649,7 +4752,11 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 warnings.push(format!("part '{name}' is already a closed solid (0 open edges); shell created an internal hollow cavity"));
             }
             if (had_uvs && p.mesh.uvs.is_empty()) || (had_morphs && p.mesh.morph_targets.is_empty()) {
-                warnings.push("shell changed mesh topology and cleared UVs/morph targets; re-run uv_unwrap / morph_save if needed".into());
+                warnings.push(if had_tex {
+                    "shell rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps".into()
+                } else {
+                    "shell changed mesh topology and cleared UVs/morph targets; re-run uv_unwrap / morph_save if needed".into()
+                });
             }
             let resp = json!({
                 "ok": true, "cmd": "shell", "part": name,
@@ -4677,7 +4784,14 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 if chk.locked { return Err(format!("part '{name}' is locked")); }
             }
             let skin_snap = snapshot_part_skin(state, name);
-            let src = state.scene.parts.get(name).unwrap().mesh.clone();
+            let pre_tex = state.scene.parts.get(name).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
+            let mut src = state.scene.parts.get(name).unwrap().mesh.clone();
+            let had_tex = state.scene.parts.get(name).unwrap().material.has_textures();
+            if had_tex && src.uvs.len() == src.positions.len() {
+                if let Some(ref tex) = pre_tex {
+                    crate::import::bake_tex_into_mesh(&mut src, tex);
+                }
+            }
             let (mut out_mesh, sel_cnt) = crate::modeling::inset_extrude_faces(
                 &src, face_ids.as_deref(), dir_filter, angle_deg, center_filter, radius_filter, inset, extrude, individual
             )?;
@@ -4685,13 +4799,19 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             state.push_undo(&format!("inset_extrude:{name}"));
             let p = state.scene.parts.get_mut(name).unwrap();
             p.mesh = out_mesh;
+            let mut warnings: Vec<String> = Vec::new();
+            if had_tex && p.mesh.uvs.len() != p.mesh.positions.len() {
+                p.material.clear_textures();
+                warnings.push("inset_extrude rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps".into());
+            }
             p.lattice = None;
             p.handles.clear();
-            let resp = json!({
+            let mut resp = json!({
                 "ok": true, "cmd": "inset_extrude", "part": name,
                 "selected_faces": sel_cnt, "verts": p.mesh.positions.len(), "tris": p.mesh.indices.len(),
                 "op_ms": ms(t0)
             });
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
             attach_optional_render(state, cmd, resp, false, true)
         }
         "array" => {
@@ -5660,6 +5780,65 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             Ok(ExecResult { json: info, png_bytes: None })
         }
 
+        // ==================== EXTERNAL IMPORT (.glb / .gltf / .obj / .stl) & REPAIR ====================
+        "import_mesh" | "import" | "load_mesh" | "import_glb" | "import_obj" | "import_stl" => {
+            state.push_undo("import_mesh");
+            match crate::import::cmd_import_mesh(state, cmd) {
+                Ok(mut resp) => {
+                    resp["op_ms"] = json!(ms(t0));
+                    attach_optional_render(state, cmd, resp, false, true)
+                }
+                Err(e) => {
+                    state.undo();
+                    Err(e)
+                }
+            }
+        }
+        "mesh_diagnose" => {
+            let mut resp = crate::import::cmd_mesh_diagnose(state, cmd)?;
+            resp["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: resp, png_bytes: None })
+        }
+        "mesh_repair" => {
+            state.push_undo("mesh_repair");
+            match crate::import::cmd_mesh_repair(state, cmd) {
+                Ok(mut resp) => {
+                    resp["op_ms"] = json!(ms(t0));
+                    attach_optional_render(state, cmd, resp, false, true)
+                }
+                Err(e) => {
+                    state.undo();
+                    Err(e)
+                }
+            }
+        }
+        "split_islands" => {
+            state.push_undo("split_islands");
+            match crate::import::cmd_split_islands(state, cmd) {
+                Ok(mut resp) => {
+                    resp["op_ms"] = json!(ms(t0));
+                    attach_optional_render(state, cmd, resp, false, true)
+                }
+                Err(e) => {
+                    state.undo();
+                    Err(e)
+                }
+            }
+        }
+        "bake_textures" => {
+            state.push_undo("bake_textures");
+            match crate::import::cmd_bake_textures(state, cmd) {
+                Ok(mut resp) => {
+                    resp["op_ms"] = json!(ms(t0));
+                    attach_optional_render(state, cmd, resp, false, true)
+                }
+                Err(e) => {
+                    state.undo();
+                    Err(e)
+                }
+            }
+        }
+
         // ==================== EXPORT (.glb / .obj / .stl) ====================
         "export" => {
             let path_str = s1(cmd.get("path"), "");
@@ -5676,7 +5855,12 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let has_active_pose = !state.scene.active_pose.is_empty();
             let has_active_morphs = state.scene.parts.values().any(|p| p.mesh.morph_weights.values().any(|&w| w.abs() > 1e-6));
             match ext.as_str() {
-                "obj" => export_obj(&path, &state.scene)?,
+                "obj" => {
+                    if state.scene.parts.values().any(|p| p.visible && p.material.has_textures()) {
+                        warnings.push("OBJ export writes geometry and vertex colors without .mtl/textures; export .glb to preserve PBR textures (or run bake_textures first to transfer albedo_tex to vertex colors)".into());
+                    }
+                    export_obj(&path, &state.scene)?;
+                }
                 "stl" => export_stl(&path, &state.scene)?,
                 "glb" => {
                     if bake_pose && (has_active_pose || has_active_morphs) {

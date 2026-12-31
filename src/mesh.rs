@@ -225,6 +225,10 @@ impl Mesh {
         if !self.uvs.is_empty() && self.uvs.len() != nv {
             self.uvs.clear();
         }
+        for uv in &mut self.uvs {
+            if !uv[0].is_finite() { uv[0] = 0.0; }
+            if !uv[1].is_finite() { uv[1] = 0.0; }
+        }
         if !self.skin_joints.is_empty() && (self.skin_joints.len() != nv || self.skin_weights.len() != nv) {
             self.skin_joints.clear();
             self.skin_weights.clear();

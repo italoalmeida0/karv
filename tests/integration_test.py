@@ -218,7 +218,69 @@ karv.nonexistent_command()
         assert os.path.isfile(save_out["path"])
         print(f"[PASS] Exports: GLB ({glb_out['bytes']} B), OBJ, STL, .karv.json")
 
-        # 3. CLI `karv run examples/explorer_bot.py --local`
+        # 3. External 3D Asset Import (.glb/.obj/.stl) + Mesh Diagnose/Repair/Split + NaN/Bad-GLB guards
+        broken_obj = os.path.join(tmp, "broken_multi.obj")
+        with open(broken_obj, "w", encoding="utf-8") as f:
+            f.write(
+                "# Two disconnected open cubes + one NaN vertex + flipped triangle\n"
+                "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n"
+                "v 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\n"
+                "v 3 0 0\nv 4 0 0\nv 4 1 0\nv 3 1 0\n"
+                "v nan 0 0\n"
+                "f 1 2 3 4\n"
+                "f 5 6 7 8\n"
+                "f 1 5 8 4\n"
+                "f 2 6 7 3\n"
+                "f 1 2 6 5\n"
+                "f 9 10 11 12\n"
+                "f 1 2 13\n"
+            )
+        bad_glb = os.path.join(tmp, "truncated.glb")
+        with open(bad_glb, "wb") as f:
+            f.write(b"NOT_GLB")
+
+        imp_resps = run_mcp(
+            exe,
+            [
+                ("karv_part", {"action": "import_mesh", "path": glb_out["path"], "replace": True, "ground": True}),
+                ("karv_rig", {"action": "rig_list"}),
+                ("karv_part", {"action": "import_mesh", "path": stl_out["path"], "replace": True, "normalize_height": 1.5, "ground": True}),
+                ("karv_part", {"action": "import_mesh", "path": broken_obj, "replace": True}),
+                ("karv_part", {"action": "mesh_diagnose"}),
+                ("karv_part", {"action": "mesh_repair", "fill_holes": True, "fix_normals": True}),
+                ("karv_part", {"action": "split_islands", "part": "broken_multi"}),
+                ("karv_part", {"action": "import_mesh", "path": bad_glb}),
+                ("karv_inspect", {"action": "inspect", "only": "broken_multi_0", "mode": "shaded", "out": "island0.png"}),
+            ],
+            tmp,
+        )
+        imp_glb = parse_tool_json(imp_resps[2])
+        assert imp_glb["ok"] and imp_glb["format"] == "glb" and imp_glb["bones_imported"] >= 10
+        assert len(imp_glb["animations_imported"]) >= 2 and imp_glb["morphs_imported"] >= 1
+        imp_rig = parse_tool_json(imp_resps[3])
+        assert imp_rig["bone_count"] == imp_glb["bones_imported"]
+        imp_stl = parse_tool_json(imp_resps[4])
+        assert imp_stl["ok"] and imp_stl["format"] == "stl" and abs(imp_stl["size"][1] - 1.5) < 0.02
+        imp_obj = parse_tool_json(imp_resps[5])
+        assert imp_obj["ok"] and imp_obj["format"] == "obj"
+        assert any("non-finite" in w.lower() for w in imp_obj.get("warnings", [])), f"Missing NaN warning: {imp_obj}"
+        diag_m = parse_tool_json(imp_resps[6])
+        assert diag_m["parts"][0]["islands"] == 2 and diag_m["parts"][0]["boundary_edges"] > 0
+        rep_m = parse_tool_json(imp_resps[7])
+        assert rep_m["ok"] and rep_m["filled_holes"] >= 1
+        spl_m = parse_tool_json(imp_resps[8])
+        assert spl_m["ok"] and spl_m["split"] is True and spl_m["island_count"] == 2
+        assert imp_resps[9]["result"].get("isError") is True, "truncated .glb should error cleanly"
+        bad_err_txt = imp_resps[9]["result"]["content"][0]["text"]
+        assert "glb" in bad_err_txt.lower(), f"Bad truncated GLB error: {bad_err_txt}"
+        only_ren = parse_tool_json(imp_resps[10])
+        assert only_ren["ok"] and os.path.isfile(only_ren["saved_image"])
+        print(
+            f"[PASS] External import round-trip (GLB {imp_glb['bones_imported']} bones, "
+            f"{len(imp_glb['animations_imported'])} anims, {imp_glb['morphs_imported']} morphs; STL; OBJ+NaN guard; repair+split)"
+        )
+
+        # 4. CLI `karv run examples/explorer_bot.py --local`
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         example_py = os.path.join(repo_root, "examples", "explorer_bot.py")
         if os.path.isfile(example_py):

@@ -2,6 +2,7 @@
 mod daemon;
 mod docs;
 mod engine;
+mod import;
 mod io;
 mod math;
 mod mcp;
@@ -48,7 +49,11 @@ fn main() {
         return;
     }
 
-    let mut port = daemon::DEFAULT_PORT;
+    let mut port = std::env::var("KARV_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(daemon::DEFAULT_PORT);
     if let Some(p_str) = get_flag(&raw_args, "--port") {
         match p_str.parse::<u16>() {
             Ok(p) if p > 0 => {
@@ -92,11 +97,26 @@ fn main() {
     let sub = args[1].as_str();
     // Intercept `-h` / `--help` on ANY subcommand BEFORE dispatching mutating actions or writing files!
     if args.iter().skip(2).any(|a| a == "-h" || a == "--help") {
-        let cmd_key = sub.replace('-', "_");
+        let cli_usage = match sub {
+            "import" | "import-mesh" => Some("USAGE:\n  karv import <path.glb|gltf|obj|stl> [--replace] [--name n] [--group g] [--height m] [--scale s] [--ground] [--center] [--merge] [--split-islands] [--bake-colors] [--no-rig] [--no-anim] [--no-tex]"),
+            "mesh-diagnose" => Some("USAGE:\n  karv mesh-diagnose [part]"),
+            "mesh-repair" => Some("USAGE:\n  karv mesh-repair [part] [--fill-holes] [--ground] [--recenter]"),
+            "split-islands" => Some("USAGE:\n  karv split-islands <part> [--min-tris N]"),
+            "bake-textures" => Some("USAGE:\n  karv bake-textures [part]"),
+            "docs" => Some("USAGE:\n  karv docs [topic] | --topic <name> | --query <keyword> | --cmd <command>"),
+            _ => None,
+        };
+        if let Some(u) = cli_usage {
+            println!("{u}\n");
+        }
+        let cmd_key = match sub {
+            "import" | "import-mesh" => "import_mesh".to_string(),
+            _ => sub.replace('-', "_"),
+        };
         let v = docs::query_docs(None, None, Some(&cmd_key));
         if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
             println!("{}", serde_json::to_string_pretty(&v).unwrap());
-        } else {
+        } else if cli_usage.is_none() {
             print_help();
         }
         return;
@@ -104,7 +124,8 @@ fn main() {
     let result = match sub {
         "guide" => { print_guide(); Ok(()) }
         "docs" => {
-            let arg = args.get(2).map(|s| s.as_str());
+            let topic_flag = get_flag(&args, "--topic");
+            let arg = topic_flag.or_else(|| args.get(2).map(|s| s.as_str()).filter(|s| !s.starts_with('-')));
             let q = get_flag(&args, "--query");
             let c = get_flag(&args, "--cmd");
             let v = if q.is_some() || c.is_some() {
@@ -270,16 +291,34 @@ fn main() {
             Err(e) => Err(e),
         },
         "health" => match daemon::send_request(port, "/health", None) {
-            Ok((_, body)) => {
+            Ok((status, body)) => {
                 println!("{body}");
-                Ok(())
+                let is_karv = status == 200
+                    && serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("daemon").and_then(|x| x.as_str()).map(|s| s == "karv"))
+                        .unwrap_or(false);
+                if is_karv {
+                    Ok(())
+                } else {
+                    Err(format!("port {port} did not return a healthy karv daemon response (HTTP {status})"))
+                }
             }
             Err(e) => Err(e),
         },
         "status" => match daemon::send_request(port, "/status", None) {
-            Ok((_, body)) => {
+            Ok((status, body)) => {
                 println!("{body}");
-                Ok(())
+                let is_karv = status == 200
+                    && serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("daemon").and_then(|x| x.as_str()).map(|s| s == "karv"))
+                        .unwrap_or(false);
+                if is_karv {
+                    Ok(())
+                } else {
+                    Err(format!("port {port} did not return a healthy karv daemon status (HTTP {status})"))
+                }
             }
             Err(e) => Err(e),
         },
@@ -488,6 +527,109 @@ fn main() {
             if has_flag(&args, "--skeleton") { v["skeleton"] = json!(true); }
             call_daemon(port, &v)
         }
+        "import" | "import-mesh" => {
+            // Strictly validate flags BEFORE spawning daemon; pick first positional path arg
+            let value_flags = ["--name", "--group", "--height", "--scale"];
+            let bool_flags = [
+                "--replace", "--ground", "--center", "--split-islands",
+                "--bake-colors", "--merge", "--no-rig", "--no-anim", "--no-tex",
+            ];
+            let mut path = "";
+            let mut bad_flag: Option<String> = None;
+            let mut skip_v = false;
+            for a in args.iter().skip(2) {
+                if skip_v { skip_v = false; continue; }
+                if value_flags.contains(&a.as_str()) { skip_v = true; continue; }
+                if bool_flags.contains(&a.as_str()) { continue; }
+                if a.starts_with('-') {
+                    bad_flag = Some(format!("unknown flag '{a}' for `karv import` (run `karv import --help` for usage)"));
+                    break;
+                }
+                if path.is_empty() {
+                    path = a.as_str();
+                }
+            }
+            if let Some(e) = bad_flag {
+                Err(e)
+            } else if path.is_empty() {
+                Err("usage: karv import <path.glb|gltf|obj|stl> [--replace] [--name n] [--group g] [--height m] [--scale s] [--ground] [--center] [--split-islands] [--bake-colors] [--no-rig] [--no-anim] [--no-tex]".into())
+            } else if std::path::Path::new(path).is_absolute() && !std::path::Path::new(path).exists() {
+                // Fail fast before auto-spawning a background daemon for a nonexistent absolute file!
+                Err(format!("file not found '{path}'"))
+            } else {
+                let mut v = json!({ "cmd": "import_mesh", "path": path });
+                if has_flag(&args, "--replace") { v["replace"] = json!(true); }
+                if has_flag(&args, "--ground") { v["ground"] = json!(true); }
+                if has_flag(&args, "--center") { v["center"] = json!(true); }
+                if has_flag(&args, "--split-islands") { v["split_islands"] = json!(true); }
+                if has_flag(&args, "--bake-colors") { v["bake_vertex_colors"] = json!(true); }
+                if has_flag(&args, "--merge") { v["merge_primitives"] = json!(true); }
+                if has_flag(&args, "--no-rig") { v["import_rig"] = json!(false); }
+                if has_flag(&args, "--no-anim") { v["import_animations"] = json!(false); }
+                if has_flag(&args, "--no-tex") { v["import_textures"] = json!(false); }
+                if let Some(n) = get_flag(&args, "--name") { v["name"] = json!(n); }
+                if let Some(g) = get_flag(&args, "--group") { v["group"] = json!(g); }
+                let mut parse_err: Option<String> = None;
+                if let Some(hs) = get_flag(&args, "--height") {
+                    match hs.parse::<f64>() {
+                        Ok(h) if h.is_finite() && h > 0.0 => { v["normalize_height"] = json!(h); }
+                        _ => parse_err = Some(format!("invalid --height '{hs}': must be a finite positive number")),
+                    }
+                }
+                if parse_err.is_none() {
+                    if let Some(ss) = get_flag(&args, "--scale") {
+                        match ss.parse::<f64>() {
+                            Ok(sc) if sc.is_finite() && sc > 0.0 => { v["scale"] = json!(sc); }
+                            _ => parse_err = Some(format!("invalid --scale '{ss}': must be a finite positive number")),
+                        }
+                    }
+                }
+                if let Some(e) = parse_err { Err(e) } else { call_daemon(port, &v) }
+            }
+        }
+        "mesh-diagnose" => {
+            let mut v = json!({ "cmd": "mesh_diagnose" });
+            if let Some(p) = args.get(2).filter(|s| !s.starts_with('-')) { v["part"] = json!(p); }
+            call_daemon(port, &v)
+        }
+        "mesh-repair" => {
+            let mut v = json!({ "cmd": "mesh_repair" });
+            if let Some(p) = args.get(2).filter(|s| !s.starts_with('-')) { v["part"] = json!(p); }
+            if has_flag(&args, "--fill-holes") { v["fill_holes"] = json!(true); }
+            if has_flag(&args, "--ground") { v["ground"] = json!(true); }
+            if has_flag(&args, "--recenter") { v["recenter"] = json!(true); }
+            call_daemon(port, &v)
+        }
+        "split-islands" => {
+            let mut part = "";
+            let mut bad_flag: Option<String> = None;
+            let mut skip_v = false;
+            for a in args.iter().skip(2) {
+                if skip_v { skip_v = false; continue; }
+                if a == "--min-tris" { skip_v = true; continue; }
+                if a.starts_with('-') {
+                    bad_flag = Some(format!("unknown flag '{a}' for `karv split-islands` (run `karv split-islands --help` for usage)"));
+                    break;
+                }
+                if part.is_empty() {
+                    part = a.as_str();
+                }
+            }
+            if let Some(e) = bad_flag {
+                Err(e)
+            } else if part.is_empty() {
+                Err("usage: karv split-islands <part> [--min-tris N]".into())
+            } else {
+                let mut v = json!({ "cmd": "split_islands", "part": part });
+                if let Some(mt) = get_flag(&args, "--min-tris").and_then(|s| s.parse::<u64>().ok()) { v["min_tris"] = json!(mt); }
+                call_daemon(port, &v)
+            }
+        }
+        "bake-textures" => {
+            let mut v = json!({ "cmd": "bake_textures" });
+            if let Some(p) = args.get(2).filter(|s| !s.starts_with('-')) { v["part"] = json!(p); }
+            call_daemon(port, &v)
+        }
         "bench" => run_benchmark(projects_dir),
         _ => Err(format!("unknown subcommand '{sub}'. Run `karv --help` for usage.")),
     };
@@ -668,10 +810,10 @@ USAGE:
   karv docs [topic|--query kw|--cmd name]     Progressive-disclosure docs & search
   karv guide                                  Print workflow and coordinate conventions
   karv schema [cmd]                           Print JSON parameter schema
-  karv serve [--port 4719] [--project name] [--projects-dir dir] [--sandbox]
+  karv serve [--port 4729] [--project name] [--projects-dir dir] [--sandbox]
   karv mcp [--project name] [--projects-dir dir] [--sandbox]
   (--projects-dir sets default dir for relative paths and blocks '../' traversal; add --sandbox to jail absolute paths too)
-  karv stop [--port 4719] | health | status   Manage daemon
+  karv stop [--port 4729] | health | status   Manage daemon (or set KARV_PORT)
   karv new <project> | open <path> | save [path]
   karv list-parts | stage | approve <part> [--iou v]
   karv undo [n] | redo [n] | snap <name> | restore <name>
@@ -702,6 +844,8 @@ USAGE:
   karv turntable [--out spin.mp4|.gif] [--frames 36] [--mode shaded|studio] [--lighting studio|daylight|miami|sunset|night_neon|dramatic]
   karv anim-diagnose <clip>
   karv diff [--out diff.png]                  Before/after displacement heatmap
+  karv import <path.glb|gltf|obj|stl> [--replace] [--height m] [--ground] [--center] [--split-islands]
+  karv mesh-diagnose [part] | mesh-repair [part] [--fill-holes] | split-islands <part> | bake-textures [part]
   karv export <path.glb|obj|stl>              Export game-ready 3D asset (PBR + rig + anim + morphs)
   karv bench                                  Benchmark core operations"
     );

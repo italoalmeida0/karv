@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_PORT: u16 = 4719;
+pub const DEFAULT_PORT: u16 = 4729;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -430,8 +430,20 @@ pub fn send_request(port: u16, path: &str, json_body: Option<&Value>) -> Result<
 }
 
 pub fn ensure_daemon_running(port: u16, projects_dir: Option<&Path>, strict_sandbox: bool) -> Result<(), String> {
-    if let Ok((200, body)) = send_request(port, "/health", None) {
+    if let Ok((status, body)) = send_request(port, "/health", None) {
+        if status != 200 {
+            return Err(format!(
+                "port {port} is occupied by another HTTP service (GET /health returned HTTP {status}); use --port or KARV_PORT"
+            ));
+        }
         if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            let daemon_name = v.get("daemon").and_then(|x| x.as_str()).unwrap_or("");
+            if daemon_name != "karv" {
+                return Err(format!(
+                    "port {port} is occupied by another service ('{}') instead of karv daemon; use --port or KARV_PORT",
+                    if daemon_name.is_empty() { "unknown" } else { daemon_name }
+                ));
+            }
             let run_sb = v.get("strict_sandbox").and_then(|x| x.as_bool()).unwrap_or(false);
             if strict_sandbox && !run_sb {
                 return Err(format!("running daemon on port {port} does not have --sandbox enabled; stop it or use another --port"));
@@ -444,8 +456,9 @@ pub fn ensure_daemon_running(port: u16, projects_dir: Option<&Path>, strict_sand
                     return Err(format!("running daemon on port {port} uses projects_dir '{run_dir}' instead of '{}'; stop it or use another --port", req_dir.display()));
                 }
             }
+            return Ok(());
         }
-        return Ok(());
+        return Err(format!("port {port} responded to /health with non-karv payload; use --port or KARV_PORT"));
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
@@ -500,8 +513,12 @@ pub fn ensure_daemon_running(port: u16, projects_dir: Option<&Path>, strict_sand
     }
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(40));
-        if send_request(port, "/health", None).is_ok() {
-            return Ok(());
+        if let Ok((200, body)) = send_request(port, "/health", None) {
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                if v.get("daemon").and_then(|x| x.as_str()) == Some("karv") {
+                    return Ok(());
+                }
+            }
         }
     }
     Err("timed out waiting for karv daemon to start".into())

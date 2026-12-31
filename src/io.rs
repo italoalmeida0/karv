@@ -135,24 +135,30 @@ pub fn save_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(),
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
-/// Decode PNG or JPEG reference image into RGBA8.
-pub fn load_image_rgba(path: &Path) -> Result<CachedImage, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "png" || bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+/// Decode PNG or JPEG bytes into `(width, height, rgba8)` with magic-byte sniffing & pixel-budget safety cap.
+pub fn decode_image_bytes(bytes: &[u8], hint: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    const MAX_DIM: u32 = 4096;
+    const MAX_PIXELS: u64 = 4096 * 4096;
+    // Sniff magic bytes first (never let a directory/filename substring like "png_textures/brick.jpg" misroute JPEG!)
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
+        let hdr = reader.info();
+        let (w, h) = (hdr.width, hdr.height);
+        if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM || (w as u64).saturating_mul(h as u64) > MAX_PIXELS {
+            return Err(format!("PNG dimensions {w}x{h} exceed safety limit ({MAX_DIM}x{MAX_DIM})"));
+        }
+        let buf_sz = reader.output_buffer_size().unwrap_or(0);
+        if buf_sz > (MAX_PIXELS as usize).saturating_mul(4) {
+            return Err(format!("PNG decoded buffer ({buf_sz} bytes) exceeds safety limit"));
+        }
+        let mut buf = vec![0u8; buf_sz];
         let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
         let data = &buf[..info.buffer_size()];
         let w = info.width;
         let h = info.height;
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let mut rgba = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(4));
         match info.color_type {
             png::ColorType::Rgba => rgba.extend_from_slice(data),
             png::ColorType::Rgb => {
@@ -172,31 +178,28 @@ pub fn load_image_rgba(path: &Path) -> Result<CachedImage, String> {
             }
             _ => return Err("unsupported PNG color type".into()),
         }
-        return Ok(CachedImage::new(
-            path.display().to_string(),
-            w,
-            h,
-            rgba,
-        ));
+        return Ok((w, h, rgba));
     }
-    // Validate JPEG SOI magic bytes before decoding so text/corrupt files report a clear format error
     if !bytes.starts_with(&[0xFF, 0xD8]) {
         return Err(format!(
             "unrecognized image format for '{}' (expected PNG or JPEG)",
-            path.display()
+            hint
         ));
     }
-    // JPEG via zune-jpeg
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::bytestream::ZCursor;
-    let mut decoder = JpegDecoder::new(ZCursor::new(&bytes));
-    let pixels = decoder.decode().map_err(|e| format!("jpeg decode failed: {e:?}"))?;
+    let mut decoder = JpegDecoder::new(ZCursor::new(bytes));
+    decoder.decode_headers().map_err(|e| format!("jpeg header decode failed: {e:?}"))?;
     let info = decoder.info().ok_or("missing jpeg info")?;
     let w = info.width as u32;
     let h = info.height as u32;
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    let expected_rgb = (w * h * 3) as usize;
-    let expected_gray = (w * h) as usize;
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM || (w as u64).saturating_mul(h as u64) > MAX_PIXELS {
+        return Err(format!("JPEG dimensions {w}x{h} exceed safety limit ({MAX_DIM}x{MAX_DIM})"));
+    }
+    let pixels = decoder.decode().map_err(|e| format!("jpeg decode failed: {e:?}"))?;
+    let mut rgba = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(4));
+    let expected_rgb = (w as usize) * (h as usize) * 3;
+    let expected_gray = (w as usize) * (h as usize);
     if pixels.len() == expected_rgb {
         for c in pixels.chunks_exact(3) {
             rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
@@ -210,12 +213,54 @@ pub fn load_image_rgba(path: &Path) -> Result<CachedImage, String> {
             rgba.extend_from_slice(c);
         }
     }
-    Ok(CachedImage::new(
-        path.display().to_string(),
-        w,
-        h,
-        rgba,
-    ))
+    Ok((w, h, rgba))
+}
+
+/// Decode PNG or JPEG reference image into RGBA8.
+pub fn load_image_rgba(path: &Path) -> Result<CachedImage, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let (w, h, rgba) = decode_image_bytes(&bytes, &path.display().to_string())?;
+    Ok(CachedImage::new(path.display().to_string(), w, h, rgba))
+}
+
+/// Pure-Rust Base64 decoder (ignores ASCII whitespace; supports standard and URL-safe alphabets).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' => vals.push(b - b'A'),
+            b'a'..=b'z' => vals.push(b - b'a' + 26),
+            b'0'..=b'9' => vals.push(b - b'0' + 52),
+            b'+' | b'-' => vals.push(62),
+            b'/' | b'_' => vals.push(63),
+            b'=' | b' ' | b'\n' | b'\r' | b'\t' => {}
+            _ => return Err(format!("invalid base64 byte: 0x{b:02x}")),
+        }
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk.len() >= 3 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+        }
+        if chunk.len() == 4 {
+            out.push((chunk[2] << 6) | chunk[3]);
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+pub fn linear_to_srgb_f32(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 /// Pure-Rust Base64 encoder (for inline MCP image responses).
@@ -248,6 +293,7 @@ pub fn save_project(path: &Path, scene: &SceneData) -> Result<(), String> {
 pub fn load_project(path: &Path) -> Result<SceneData, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut scene: SceneData = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    scene.decode_textures();
     for (pname, p) in scene.parts.iter_mut() {
         p.mesh.validate_and_sanitize(pname)?;
         p.mesh.compute_normals();
@@ -314,7 +360,8 @@ pub fn export_obj(path: &Path, raw_scene: &SceneData) -> Result<(), String> {
         }
         if has_uv {
             for &[u, v] in &part.mesh.uvs {
-                writeln!(f, "vt {:.5} {:.5}", u, v).map_err(|e| e.to_string())?;
+                // OBJ V=0 is bottom-left; flip back from Karv/glTF top-left origin so OBJ round-trips identically!
+                writeln!(f, "vt {:.5} {:.5}", u, 1.0 - v).map_err(|e| e.to_string())?;
             }
         }
         if has_vn {
@@ -452,7 +499,8 @@ fn bake_procedural_pbr_maps(mat: &crate::scene::Material) -> Result<(Vec<u8>, Ve
             let h0 = heights[(y * sz + x) as usize];
             let dx = (heights[(y * sz + xp) as usize] - heights[(y * sz + xm) as usize]) * str_n;
             let dy = (heights[(yp * sz + x) as usize] - heights[(ym * sz + x) as usize]) * str_n;
-            let n = crate::math::Vec3::new(-dx, -dy, 1.0).norm();
+            // glTF 2.0 OpenGL tangent-space normal map (+Y points up = -V = decreasing row y)
+            let n = crate::math::Vec3::new(-dx, dy, 1.0).norm();
             let p = ((y * sz + x) * 4) as usize;
             nrm_rgba[p] = ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
             nrm_rgba[p + 1] = ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
@@ -491,6 +539,7 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
     let mut textures_json = Vec::new();
     let mut extensions_used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut mat_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut emb_tex_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     let push_bytes = |bin: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
         while bin.len() % 4 != 0 {
@@ -575,7 +624,7 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
         }
     }
 
-    // Helper: get or create glTF PBR material (with optional baked procedural Normal + MetallicRoughness maps!)
+    // Helper: get or create glTF PBR material (preserving imported embedded textures OR baking procedural maps!)
     let mut get_or_add_mat = |mat: &crate::scene::Material,
                               bin: &mut Vec<u8>,
                               buffer_views: &mut Vec<serde_json::Value>,
@@ -585,10 +634,13 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
                               extensions_used: &mut std::collections::BTreeSet<String>|
      -> Result<(usize, bool), String> {
         let key = mat.signature_key();
-        let has_proc_tex = (!mat.bump_type.is_empty() && mat.bump_type != "none" && mat.bump_strength > 1e-4)
-            || mat.roughness_var > 1e-4;
+        let has_emb_tex = mat.has_textures();
+        let has_proc_tex = !has_emb_tex
+            && ((!mat.bump_type.is_empty() && mat.bump_type != "none" && mat.bump_strength > 1e-4)
+                || mat.roughness_var > 1e-4);
+        let need_uvs = has_emb_tex || has_proc_tex;
         if let Some(&idx) = mat_map.get(&key) {
-            return Ok((idx, has_proc_tex));
+            return Ok((idx, need_uvs));
         }
         let idx = materials_json.len();
         let mut pbr = serde_json::json!({
@@ -600,6 +652,48 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
             "name": format!("mat_{}_{}", idx, mat.preset),
             "doubleSided": mat.double_sided,
         });
+        let mut add_embedded_tex = |tex_key: &str,
+                                    bin: &mut Vec<u8>,
+                                    buffer_views: &mut Vec<serde_json::Value>,
+                                    images_json: &mut Vec<serde_json::Value>,
+                                    textures_json: &mut Vec<serde_json::Value>|
+         -> Option<usize> {
+            if let Some(&ti) = emb_tex_map.get(tex_key) {
+                return Some(ti);
+            }
+            let tex = scene.textures.get(tex_key)?;
+            let raw = tex.encoded_bytes()?;
+            let mime = if tex.mime_type.is_empty() { "image/png" } else { tex.mime_type.as_str() };
+            let (off, len) = push_bytes(bin, &raw);
+            let bv = buffer_views.len();
+            buffer_views.push(serde_json::json!({ "buffer": 0, "byteOffset": off, "byteLength": len }));
+            let img_i = images_json.len();
+            images_json.push(serde_json::json!({ "bufferView": bv, "mimeType": mime }));
+            let tex_i = textures_json.len();
+            textures_json.push(serde_json::json!({ "sampler": 0, "source": img_i }));
+            emb_tex_map.insert(tex_key.to_string(), tex_i);
+            Some(tex_i)
+        };
+        if let Some(ref k) = mat.albedo_tex {
+            if let Some(ti) = add_embedded_tex(k, bin, buffer_views, images_json, textures_json) {
+                pbr["baseColorTexture"] = serde_json::json!({ "index": ti });
+            }
+        }
+        if let Some(ref k) = mat.mr_tex {
+            if let Some(ti) = add_embedded_tex(k, bin, buffer_views, images_json, textures_json) {
+                pbr["metallicRoughnessTexture"] = serde_json::json!({ "index": ti });
+            }
+        }
+        if let Some(ref k) = mat.normal_tex {
+            if let Some(ti) = add_embedded_tex(k, bin, buffer_views, images_json, textures_json) {
+                m_obj["normalTexture"] = serde_json::json!({ "index": ti, "scale": 1.0 });
+            }
+        }
+        if let Some(ref k) = mat.emissive_tex {
+            if let Some(ti) = add_embedded_tex(k, bin, buffer_views, images_json, textures_json) {
+                m_obj["emissiveTexture"] = serde_json::json!({ "index": ti });
+            }
+        }
         if has_proc_tex {
             let (nrm_png, mr_png) = bake_procedural_pbr_maps(mat)?;
             let (no, nl) = push_bytes(bin, &nrm_png);
@@ -625,7 +719,10 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
         }
         m_obj["pbrMetallicRoughness"] = pbr;
 
-        if mat.opacity < 0.99 {
+        if mat.alpha_mode == "MASK" {
+            m_obj["alphaMode"] = serde_json::json!("MASK");
+            m_obj["alphaCutoff"] = serde_json::json!(mat.alpha_cutoff.clamp(0.0, 1.0));
+        } else if mat.alpha_mode == "BLEND" || mat.opacity < 0.99 {
             m_obj["alphaMode"] = serde_json::json!("BLEND");
         }
         if mat.emissive_strength > 1e-4 {
@@ -673,6 +770,7 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
         }
         materials_json.push(m_obj);
         mat_map.insert(key, idx);
+        // Only auto-box-unwrap for procedural maps (never scramble UV-authored imported textures onto box UVs!)
         Ok((idx, has_proc_tex))
     };
 
@@ -681,7 +779,7 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
         if !part.visible || part.mesh.is_empty() {
             continue;
         }
-        let (mat_idx, need_uvs) = get_or_add_mat(
+        let (mat_idx, need_proc_uvs) = get_or_add_mat(
             &part.material,
             &mut bin,
             &mut buffer_views,
@@ -693,7 +791,7 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
 
         let mut mm = part.mesh.clone();
         mm.ensure_normals();
-        if (need_uvs || !mm.uvs.is_empty()) && mm.uvs.len() != mm.positions.len() {
+        if need_proc_uvs && mm.uvs.len() != mm.positions.len() {
             crate::modeling::uv_unwrap_mesh(&mut mm, "box", 1.0);
         }
         let has_uvs = mm.uvs.len() == mm.positions.len();

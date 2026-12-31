@@ -11,7 +11,7 @@
 
 use crate::math::{Aabb, Vec3};
 use crate::modeling::eval_procedural_height_filtered;
-use crate::scene::{Material, SceneData};
+use crate::scene::{EmbeddedTexture, Material, SceneData};
 
 #[derive(Clone, Debug)]
 struct RtMat {
@@ -30,10 +30,22 @@ struct RtMat {
     bump_strength: f32,
     roughness_var: f32,
     double_sided: bool,
+    albedo_tex: Option<u16>,
+    mr_tex: Option<u16>,
+    normal_tex: Option<u16>,
+    emissive_tex: Option<u16>,
+    /// 0 = OPAQUE, 1 = MASK, 2 = BLEND
+    alpha_mode: u8,
+    alpha_cutoff: f32,
 }
 
-impl From<&Material> for RtMat {
-    fn from(m: &Material) -> Self {
+impl RtMat {
+    fn from_mat(m: &Material, tex_lookup: &mut dyn FnMut(&str) -> Option<u16>) -> Self {
+        let alpha_mode = match m.alpha_mode.as_str() {
+            "MASK" => 1,
+            "BLEND" => 2,
+            _ => 0,
+        };
         Self {
             metallic: m.metallic.clamp(0.0, 1.0),
             roughness: m.roughness.clamp(0.03, 1.0),
@@ -50,6 +62,12 @@ impl From<&Material> for RtMat {
             bump_strength: m.bump_strength.clamp(0.0, 1.5),
             roughness_var: m.roughness_var.clamp(0.0, 0.5),
             double_sided: m.double_sided,
+            albedo_tex: m.albedo_tex.as_deref().and_then(|k| tex_lookup(k)),
+            mr_tex: m.mr_tex.as_deref().and_then(|k| tex_lookup(k)),
+            normal_tex: m.normal_tex.as_deref().and_then(|k| tex_lookup(k)),
+            emissive_tex: m.emissive_tex.as_deref().and_then(|k| tex_lookup(k)),
+            alpha_mode,
+            alpha_cutoff: m.alpha_cutoff.clamp(0.0, 1.0),
         }
     }
 }
@@ -64,10 +82,35 @@ struct RtTri {
     nb: Vec3,
     nc: Vec3,
     smooth: bool,
-    color: [f32; 3],
+    ca: [f32; 3],
+    cb: [f32; 3],
+    cc: [f32; 3],
+    uva: [f32; 2],
+    uvb: [f32; 2],
+    uvc: [f32; 2],
+    tangent: Vec3,
+    tangent_sign: f32,
+    has_uv: bool,
+    has_tangent: bool,
     mat_idx: u16,
     center: Vec3,
     bbox: Aabb,
+}
+
+#[derive(Clone, Copy)]
+pub struct RtHit {
+    pub dist: f32,
+    pub hp: Vec3,
+    pub gn: Vec3,
+    pub sn: Vec3,
+    pub color: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub opacity: f32,
+    pub mat_idx: u16,
+    pub front_face: bool,
+    pub edge_world_dist: f32,
 }
 
 struct BvhNode {
@@ -82,6 +125,7 @@ pub struct SceneBvh {
     tris: Vec<RtTri>,
     nodes: Vec<BvhNode>,
     mats: Vec<RtMat>,
+    textures: Vec<EmbeddedTexture>,
 }
 
 impl SceneBvh {
@@ -89,6 +133,8 @@ impl SceneBvh {
         let mut tris = Vec::new();
         let mut mats: Vec<RtMat> = Vec::new();
         let mut mat_map: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
+        let mut textures: Vec<EmbeddedTexture> = Vec::new();
+        let mut tex_map: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
 
         for (name, part) in &scene.parts {
             if !part.visible { continue; }
@@ -102,7 +148,23 @@ impl SceneBvh {
             } else {
                 let idx = mats.len().min(u16::MAX as usize) as u16;
                 if (idx as usize) == mats.len() {
-                    mats.push(RtMat::from(&part.material));
+                    let mut lookup = |tk: &str| -> Option<u16> {
+                        if let Some(&ti) = tex_map.get(tk) {
+                            return Some(ti);
+                        }
+                        let mut t = scene.textures.get(tk)?.clone();
+                        t.ensure_decoded();
+                        if t.rgba.is_empty() {
+                            return None;
+                        }
+                        let ti = textures.len().min(u16::MAX as usize) as u16;
+                        if (ti as usize) == textures.len() {
+                            textures.push(t);
+                        }
+                        tex_map.insert(tk.to_string(), ti);
+                        Some(ti)
+                    };
+                    mats.push(RtMat::from_mat(&part.material, &mut lookup));
                 }
                 mat_map.insert(key, idx);
                 idx
@@ -110,6 +172,7 @@ impl SceneBvh {
 
             let has_fc = m.face_colors.len() == m.indices.len();
             let has_vn = m.normals.len() == m.positions.len();
+            let has_uv = m.uvs.len() == m.positions.len();
             let smooth = !m.flat_shading && has_vn;
             for (ti, &[ia, ib, ic]) in m.indices.iter().enumerate() {
                 let a = m.positions[ia as usize];
@@ -131,30 +194,67 @@ impl SceneBvh {
                 };
                 let mut bb = Aabb::empty();
                 bb.expand(a); bb.expand(b); bb.expand(c);
-                let col = if has_fc {
-                    m.face_colors[ti]
+                let (ca, cb, cc) = if has_fc {
+                    let fc = m.face_colors[ti];
+                    (fc, fc, fc)
+                } else if smooth {
+                    (m.colors[ia as usize], m.colors[ib as usize], m.colors[ic as usize])
                 } else {
-                    let ca = m.colors[ia as usize];
-                    let cb = m.colors[ib as usize];
-                    let cc = m.colors[ic as usize];
-                    [(ca[0] + cb[0] + cc[0]) / 3.0, (ca[1] + cb[1] + cc[1]) / 3.0, (ca[2] + cb[2] + cc[2]) / 3.0]
+                    let c0 = m.colors[ia as usize];
+                    let c1 = m.colors[ib as usize];
+                    let c2 = m.colors[ic as usize];
+                    let avg = [(c0[0] + c1[0] + c2[0]) / 3.0, (c0[1] + c1[1] + c2[1]) / 3.0, (c0[2] + c1[2] + c2[2]) / 3.0];
+                    (avg, avg, avg)
+                };
+                let (uva, uvb, uvc, tangent, tangent_sign, has_tangent) = if has_uv {
+                    let ua = m.uvs[ia as usize];
+                    let ub = m.uvs[ib as usize];
+                    let uc = m.uvs[ic as usize];
+                    let du1 = ub[0] - ua[0];
+                    let dv1 = ub[1] - ua[1];
+                    let du2 = uc[0] - ua[0];
+                    let dv2 = uc[1] - ua[1];
+                    let det = du1 * dv2 - du2 * dv1;
+                    if det.abs() > 1e-14 {
+                        let inv_det = 1.0 / det;
+                        let tan = Vec3::new(
+                            (e1.x * dv2 - e2.x * dv1) * inv_det,
+                            (e1.y * dv2 - e2.y * dv1) * inv_det,
+                            (e1.z * dv2 - e2.z * dv1) * inv_det,
+                        );
+                        let bitan = Vec3::new(
+                            (e2.x * du1 - e1.x * du2) * inv_det,
+                            (e2.y * du1 - e1.y * du2) * inv_det,
+                            (e2.z * du1 - e1.z * du2) * inv_det,
+                        );
+                        let tn = tan.norm_or(Vec3::X);
+                        let sign = if normal.cross(tn).dot(bitan) < 0.0 { -1.0 } else { 1.0 };
+                        (ua, ub, uc, tn, sign, true)
+                    } else {
+                        (ua, ub, uc, Vec3::X, 1.0, false)
+                    }
+                } else {
+                    ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0], Vec3::X, 1.0, false)
                 };
                 tris.push(RtTri {
-                    a, e1, e2, normal, na, nb, nc, smooth, color: col, mat_idx,
+                    a, e1, e2, normal, na, nb, nc, smooth, ca, cb, cc,
+                    uva, uvb, uvc, tangent, tangent_sign, has_uv, has_tangent,
+                    mat_idx,
                     center: (a + b + c) * (1.0 / 3.0),
                     bbox: bb,
                 });
             }
         }
         if mats.is_empty() {
-            mats.push(RtMat::from(&Material::default()));
+            let mut none_lookup = |_: &str| None;
+            mats.push(RtMat::from_mat(&Material::default(), &mut none_lookup));
         }
         let mut nodes = Vec::with_capacity(tris.len().max(1) * 2);
         if !tris.is_empty() {
             let n = tris.len();
             Self::build_node(&mut tris, &mut nodes, 0, n);
         }
-        Self { tris, nodes, mats }
+        Self { tris, nodes, mats, textures }
     }
 
     fn build_node(tris: &mut [RtTri], nodes: &mut Vec<BvhNode>, start: usize, count: usize) -> usize {
@@ -213,7 +313,7 @@ impl SceneBvh {
         let v = f * dir.dot(q);
         if v < 0.0 || u + v > 1.0 { return None; }
         let dist = f * t.e2.dot(q);
-        if dist > 1e-6 && dist < t_max { Some((dist, u, v)) } else { None }
+        if dist > 1e-7 && dist < t_max { Some((dist, u, v)) } else { None }
     }
 
     /// Any-hit occlusion query (skips highly transparent glass so shadows pass cleanly through windows!).
@@ -231,10 +331,27 @@ impl SceneBvh {
             if !Self::ray_aabb(&n.bbox, orig, inv, t_max) { continue; }
             if n.count > 0 {
                 for t in &self.tris[n.start..n.start + n.count] {
-                    if self.mats[t.mat_idx as usize].opacity < 0.35 {
+                    let mat = &self.mats[t.mat_idx as usize];
+                    if mat.opacity < 0.35 && mat.alpha_mode == 0 {
                         continue;
                     }
-                    if Self::ray_tri(t, orig, dir, t_max).is_some() {
+                    if let Some((_, u, v)) = Self::ray_tri(t, orig, dir, t_max) {
+                        if (mat.alpha_mode == 1 || mat.alpha_mode == 2) && t.has_uv {
+                            if let Some(ti) = mat.albedo_tex {
+                                let w = (1.0 - u - v).max(0.0);
+                                let uv0 = t.uva[0] * w + t.uvb[0] * u + t.uvc[0] * v;
+                                let uv1 = t.uva[1] * w + t.uvb[1] * u + t.uvc[1] * v;
+                                let a = self.textures[ti as usize].sample_bilinear(uv0, uv1)[3];
+                                if mat.alpha_mode == 1 && a < mat.alpha_cutoff {
+                                    continue;
+                                }
+                                if mat.alpha_mode == 2 && (mat.opacity * a) < 0.35 {
+                                    continue;
+                                }
+                            }
+                        } else if mat.alpha_mode == 2 && mat.opacity < 0.35 {
+                            continue;
+                        }
                         return true;
                     }
                 }
@@ -246,8 +363,8 @@ impl SceneBvh {
         false
     }
 
-    /// Closest-hit ray query returning `(dist, hit_pos, geom_normal, shading_normal, color, mat_idx, front_face, edge_bary)`.
-    pub fn trace(&self, orig: Vec3, dir: Vec3, t_max: f32) -> Option<(f32, Vec3, Vec3, Vec3, [f32; 3], u16, bool, f32)> {
+    /// Closest-hit ray query returning full PBR-sampled `RtHit` (including albedo/MR/normal/emissive textures & alpha cutout).
+    pub fn trace(&self, orig: Vec3, dir: Vec3, t_max: f32) -> Option<RtHit> {
         if self.nodes.is_empty() { return None; }
         let inv = Vec3::new(
             if dir.x.abs() > 1e-8 { 1.0 / dir.x } else if dir.x < 0.0 { -1e9 } else { 1e9 },
@@ -255,7 +372,7 @@ impl SceneBvh {
             if dir.z.abs() > 1e-8 { 1.0 / dir.z } else if dir.z < 0.0 { -1e9 } else { 1e9 },
         );
         let mut best_t = t_max;
-        let mut hit = None;
+        let mut hit: Option<RtHit> = None;
         let mut stack: Vec<usize> = Vec::with_capacity(64);
         stack.push(0);
         while let Some(ni) = stack.pop() {
@@ -264,8 +381,68 @@ impl SceneBvh {
             if n.count > 0 {
                 for t in &self.tris[n.start..n.start + n.count] {
                     if let Some((d, u, v)) = Self::ray_tri(t, orig, dir, best_t) {
-                        best_t = d;
+                        let mat = &self.mats[t.mat_idx as usize];
                         let w = (1.0 - u - v).max(0.0);
+                        let uv = if t.has_uv {
+                            [
+                                t.uva[0] * w + t.uvb[0] * u + t.uvc[0] * v,
+                                t.uva[1] * w + t.uvb[1] * u + t.uvc[1] * v,
+                            ]
+                        } else {
+                            [0.0, 0.0]
+                        };
+                        let mut color = [
+                            t.ca[0] * w + t.cb[0] * u + t.cc[0] * v,
+                            t.ca[1] * w + t.cb[1] * u + t.cc[1] * v,
+                            t.ca[2] * w + t.cb[2] * u + t.cc[2] * v,
+                        ];
+                        let mut opacity = mat.opacity;
+                        if t.has_uv {
+                            if let Some(ti) = mat.albedo_tex {
+                                let s = self.textures[ti as usize].sample_bilinear(uv[0], uv[1]);
+                                if mat.alpha_mode == 1 && s[3] < mat.alpha_cutoff {
+                                    continue;
+                                }
+                                color[0] *= s[0];
+                                color[1] *= s[1];
+                                color[2] *= s[2];
+                                if mat.alpha_mode == 2 {
+                                    let eff = (opacity * s[3]).clamp(0.0, 1.0);
+                                    if eff < 0.01 {
+                                        continue;
+                                    }
+                                    opacity = eff;
+                                }
+                            }
+                        }
+                        best_t = d;
+                        let mut metallic = mat.metallic;
+                        let mut roughness = mat.roughness;
+                        let mut emissive = if mat.emissive_tex.is_some() {
+                            // Never flood unmapped white emissive if UVs were stripped while emissive_tex remained set
+                            [0.0, 0.0, 0.0]
+                        } else {
+                            [
+                                mat.emissive[0] * mat.emissive_strength,
+                                mat.emissive[1] * mat.emissive_strength,
+                                mat.emissive[2] * mat.emissive_strength,
+                            ]
+                        };
+                        if t.has_uv {
+                            if let Some(ti) = mat.mr_tex {
+                                let s = self.textures[ti as usize].sample_bilinear(uv[0], uv[1]);
+                                roughness = (roughness * s[1]).clamp(0.03, 1.0);
+                                metallic = (metallic * s[2]).clamp(0.0, 1.0);
+                            }
+                            if let Some(ti) = mat.emissive_tex {
+                                let s = self.textures[ti as usize].sample_bilinear(uv[0], uv[1]);
+                                emissive = [
+                                    mat.emissive[0] * s[0] * mat.emissive_strength,
+                                    mat.emissive[1] * s[1] * mat.emissive_strength,
+                                    mat.emissive[2] * s[2] * mat.emissive_strength,
+                                ];
+                            }
+                        }
                         // Exact perpendicular world-space distance from hit point to nearest triangle edge
                         let a2 = t.e1.cross(t.e2).len();
                         let d_ab = v * a2 / t.e1.len().max(1e-6);
@@ -274,7 +451,7 @@ impl SceneBvh {
                         let edge_world_dist = d_ab.min(d_ca).min(d_bc);
                         let flipped = t.normal.dot(dir) > 0.0;
                         let gn = if flipped { -t.normal } else { t.normal };
-                        let sn = if t.smooth {
+                        let mut sn = if t.smooth {
                             let interp = (t.na * w + t.nb * u + t.nc * v).norm_or(t.normal);
                             let mut s = if flipped { -interp } else { interp };
                             if s.dot(gn) < 0.05 { s = gn; }
@@ -282,7 +459,36 @@ impl SceneBvh {
                         } else {
                             gn
                         };
-                        hit = Some((d, orig + dir * d, gn, sn, t.color, t.mat_idx, !flipped, edge_world_dist));
+                        if t.has_uv && t.has_tangent {
+                            if let Some(ti) = mat.normal_tex {
+                                let s = self.textures[ti as usize].sample_bilinear(uv[0], uv[1]);
+                                let nx = s[0] * 2.0 - 1.0;
+                                let ny = s[1] * 2.0 - 1.0;
+                                let nz = (s[2] * 2.0 - 1.0).max(0.05);
+                                let t_orth = (t.tangent - sn * sn.dot(t.tangent)).norm_or(Vec3::X);
+                                let sign = if flipped { -t.tangent_sign } else { t.tangent_sign };
+                                let b_orth = sn.cross(t_orth) * sign;
+                                // glTF 2.0 OpenGL normal map: +Y (green) points toward -V (-b_orth)
+                                let mapped = (t_orth * nx - b_orth * ny + sn * nz).norm_or(sn);
+                                if mapped.dot(gn) >= 0.05 {
+                                    sn = mapped;
+                                }
+                            }
+                        }
+                        hit = Some(RtHit {
+                            dist: d,
+                            hp: orig + dir * d,
+                            gn,
+                            sn,
+                            color,
+                            metallic,
+                            roughness,
+                            emissive,
+                            opacity,
+                            mat_idx: t.mat_idx,
+                            front_face: !flipped,
+                            edge_world_dist,
+                        });
                     }
                 }
             } else {
@@ -469,8 +675,8 @@ fn sample_env(dir: Vec3, rig: &LightingRig) -> [f32; 3] {
 /// Perturb shading normal + roughness using footprint-filtered procedural 3D micro-detail.
 /// Automatically band-limits high-frequency patterns (like brick mortar) at far/grazing angles to prevent moiré!
 #[inline]
-fn apply_procedural_bump(hp: Vec3, n: Vec3, mat: &RtMat, px_world: f32) -> (Vec3, f32) {
-    let mut rough = mat.roughness;
+fn apply_procedural_bump(hp: Vec3, n: Vec3, mat: &RtMat, base_rough: f32, px_world: f32) -> (Vec3, f32) {
+    let mut rough = base_rough;
     if mat.bump_strength <= 1e-4 && mat.roughness_var <= 1e-4 {
         return (n, rough);
     }
@@ -541,6 +747,7 @@ fn eval_pbr_direct(
     lcol: [f32; 3],
     albedo: [f32; 3],
     mat: &RtMat,
+    metallic: f32,
     rough: f32,
     f0: [f32; 3],
 ) -> [f32; 3] {
@@ -556,7 +763,7 @@ fn eval_pbr_direct(
     } else {
         ndl
     };
-    let kd = 1.0 - mat.metallic;
+    let kd = 1.0 - metallic;
     let mut out = [
         albedo[0] * kd * diff_term * lcol[0] * 0.62,
         albedo[1] * kd * diff_term * lcol[1] * 0.62,
@@ -604,46 +811,49 @@ fn eval_pbr_direct(
 fn shade_secondary_hit(
     bvh: &SceneBvh,
     dir: Vec3,
-    hp: Vec3,
-    gn: Vec3,
-    sn: Vec3,
-    albedo: [f32; 3],
+    hit: &RtHit,
     mat: &RtMat,
     rig: &LightingRig,
     shadow_max: f32,
     px_world: f32,
+    ray_eps: f32,
 ) -> [f32; 3] {
-    let (n, rough) = apply_procedural_bump(hp, sn, mat, px_world);
+    let (n, rough) = apply_procedural_bump(hit.hp, hit.sn, mat, hit.roughness, px_world);
     let v = -dir;
-    let orig = hp + gn * 0.002;
+    let orig = hit.hp + hit.gn * ray_eps;
     let sh = if bvh.occluded(orig, rig.key_dir, shadow_max) { 0.45 } else { 1.0 };
     let die_f0 = ((mat.ior - 1.0) / (mat.ior + 1.0)).powi(2).clamp(0.02, 0.25);
+    let albedo = hit.color;
     let f0 = [
-        die_f0 + (albedo[0] - die_f0) * mat.metallic,
-        die_f0 + (albedo[1] - die_f0) * mat.metallic,
-        die_f0 + (albedo[2] - die_f0) * mat.metallic,
+        die_f0 + (albedo[0] - die_f0) * hit.metallic,
+        die_f0 + (albedo[1] - die_f0) * hit.metallic,
+        die_f0 + (albedo[2] - die_f0) * hit.metallic,
     ];
     let key_c = [rig.key_col[0] * sh, rig.key_col[1] * sh, rig.key_col[2] * sh];
-    let direct = eval_pbr_direct(n, v, rig.key_dir, key_c, albedo, mat, rough, f0);
+    let direct = eval_pbr_direct(n, v, rig.key_dir, key_c, albedo, mat, hit.metallic, rough, f0);
+    let d_fill = eval_pbr_direct(n, v, rig.fill_dir, rig.fill_col, albedo, mat, hit.metallic, rough, f0);
+    let d_rim = eval_pbr_direct(n, v, rig.rim_dir, rig.rim_col, albedo, mat, hit.metallic, rough, f0);
     let env_amb = sample_env(n, rig);
     let refl = (dir - n * (2.0 * dir.dot(n))).norm_or(n);
     let env_ref = sample_env(refl, rig);
     let fres = fresnel_schlick(n.dot(v).max(0.0), f0);
-    let kd = 1.0 - mat.metallic;
+    let kd = 1.0 - hit.metallic;
     let spec_vis = (1.0 - rough * 0.85).max(0.08);
     let mut c = [0.0f32; 3];
     for ch in 0..3 {
         c[ch] = direct[ch]
-            + albedo[ch] * kd * env_amb[ch] * 0.48 * rig.ambient_boost
+            + d_fill[ch]
+            + d_rim[ch]
+            + albedo[ch] * kd * env_amb[ch] * 0.54 * rig.ambient_boost
             + env_ref[ch] * fres[ch] * spec_vis * 0.72
-            + mat.emissive[ch] * mat.emissive_strength;
+            + hit.emissive[ch];
     }
     // Transparent/gem surfaces hit by secondary reflection/refraction rays should transmit sky tint
-    // rather than rendering as dark opaque matte blocks along folded facets!
-    if mat.opacity < 0.98 {
+    // (skip for straight alphaMode=BLEND cards which composite over real geometry behind them!)
+    if mat.alpha_mode != 2 && hit.opacity < 0.98 {
         let cos_i = n.dot(v).clamp(0.0, 1.0);
         let fres_g = (0.04 + 0.96 * (1.0 - cos_i).powi(5)).clamp(0.04, 0.92);
-        let glass_alpha = (mat.opacity * 0.45 + fres_g * 0.65).clamp(0.08, 0.94);
+        let glass_alpha = (hit.opacity * 0.45 + fres_g * 0.65).clamp(0.08, 0.94);
         let behind = sample_env(dir, rig);
         for ch in 0..3 {
             let tinted = behind[ch] * (0.65 + 0.35 * albedo[ch]);
@@ -735,12 +945,14 @@ pub fn render_studio_with_bvh(
             let bvh_ref = bvh;
             sc.spawn(move || {
                 let shade_sample = |dir: Vec3, seed_base: u32, bg_r: f32, bg_g: f32, bg_b: f32, samples: u32| -> [f32; 3] {
-                    if let Some((hit_d, hp, gn, sn, base_col, mat_idx, front_face, edge_world_dist)) = bvh_ref.trace(eye, dir, max_t) {
-                        let mat = &bvh_ref.mats[mat_idx as usize];
+                    if let Some(hit) = bvh_ref.trace(eye, dir, max_t) {
+                        let mat = &bvh_ref.mats[hit.mat_idx as usize];
+                        let (hit_d, hp, gn, sn, base_col, front_face, edge_world_dist) =
+                            (hit.dist, hit.hp, hit.gn, hit.sn, hit.color, hit.front_face, hit.edge_world_dist);
                         let view_d = -dir;
                         let ndv_fp = gn.dot(view_d).abs().max(0.18);
                         let px_world = (2.0 * hit_d * half_h) / (h.max(1) as f32 * ndv_fp);
-                        let (hn, rough) = apply_procedural_bump(hp, sn, mat, px_world);
+                        let (hn, rough) = apply_procedural_bump(hp, sn, mat, hit.roughness, px_world);
                         let ray_eps = (diag * 0.0005).clamp(1e-6, 0.002);
                         let orig = hp + gn * ray_eps;
 
@@ -754,14 +966,14 @@ pub fn render_studio_with_bvh(
                             let u1 = (s as f32 * inv_s + cp1).fract();
                             let u2 = (s.reverse_bits() as f32 * 2.3283064e-10 + cp2).fract();
                             let ao_d = cosine_hemisphere(hn, u1, u2);
-                            if let Some((hd, _, _, _, hc, hm_idx, _, _)) = bvh_ref.trace(orig, ao_d, ao_dist) {
-                                let fall = (hd / ao_dist).clamp(0.0, 1.0);
-                                open += fall * fall;
-                                let hm = &bvh_ref.mats[hm_idx as usize];
-                                let bw = (1.0 - fall) * 0.24;
-                                bounce[0] += (hc[0] + hm.emissive[0] * hm.emissive_strength * 0.8) * bw;
-                                bounce[1] += (hc[1] + hm.emissive[1] * hm.emissive_strength * 0.8) * bw;
-                                bounce[2] += (hc[2] + hm.emissive[2] * hm.emissive_strength * 0.8) * bw;
+                            if let Some(hh) = bvh_ref.trace(orig, ao_d, ao_dist) {
+                                let fall = (hh.dist / ao_dist).clamp(0.0, 1.0);
+                                let occ_w = hh.opacity.clamp(0.0, 1.0);
+                                open += 1.0 - (1.0 - fall * fall) * occ_w;
+                                let bw = (1.0 - fall) * 0.24 * occ_w;
+                                bounce[0] += (hh.color[0] + hh.emissive[0] * 0.8) * bw;
+                                bounce[1] += (hh.color[1] + hh.emissive[1] * 0.8) * bw;
+                                bounce[2] += (hh.color[2] + hh.emissive[2] * 0.8) * bw;
                             } else {
                                 open += 1.0;
                             }
@@ -787,24 +999,24 @@ pub fn render_studio_with_bvh(
                         // 3) Full Cook-Torrance PBR Direct (Key + Fill + Rim) + Environment IBL
                         let die_f0 = ((mat.ior - 1.0) / (mat.ior + 1.0)).powi(2).clamp(0.02, 0.25);
                         let f0 = [
-                            die_f0 + (base_col[0] - die_f0) * mat.metallic,
-                            die_f0 + (base_col[1] - die_f0) * mat.metallic,
-                            die_f0 + (base_col[2] - die_f0) * mat.metallic,
+                            die_f0 + (base_col[0] - die_f0) * hit.metallic,
+                            die_f0 + (base_col[1] - die_f0) * hit.metallic,
+                            die_f0 + (base_col[2] - die_f0) * hit.metallic,
                         ];
                         let key_l = [rig.key_col[0] * shadow, rig.key_col[1] * shadow, rig.key_col[2] * shadow];
-                        let d_key = eval_pbr_direct(hn, view_d, rig.key_dir, key_l, base_col, mat, rough, f0);
-                        let d_fill = eval_pbr_direct(hn, view_d, rig.fill_dir, rig.fill_col, base_col, mat, rough, f0);
-                        let d_rim = eval_pbr_direct(hn, view_d, rig.rim_dir, rig.rim_col, base_col, mat, rough, f0);
+                        let d_key = eval_pbr_direct(hn, view_d, rig.key_dir, key_l, base_col, mat, hit.metallic, rough, f0);
+                        let d_fill = eval_pbr_direct(hn, view_d, rig.fill_dir, rig.fill_col, base_col, mat, hit.metallic, rough, f0);
+                        let d_rim = eval_pbr_direct(hn, view_d, rig.rim_dir, rig.rim_col, base_col, mat, hit.metallic, rough, f0);
 
                         let ndv = hn.dot(view_d).max(0.0);
                         let fres = fresnel_schlick(ndv, f0);
-                        let kd = 1.0 - mat.metallic;
+                        let kd = 1.0 - hit.metallic;
                         let env_diff = sample_env(hn, &rig);
 
                         // 4) Real 1-bounce BVH Specular Reflection for metallic / glossy / clearcoat surfaces!
                         let refl_dir = (dir - hn * (2.0 * dir.dot(hn))).norm_or(hn);
                         let spec_strength = (1.0 - rough * 0.85).clamp(0.05, 1.0);
-                        let need_bvh_refl = mat.metallic > 0.30 || mat.clearcoat > 0.22 || rough < 0.30 || mat.opacity < 0.98;
+                        let need_bvh_refl = hit.metallic > 0.30 || mat.clearcoat > 0.22 || rough < 0.30 || (mat.alpha_mode != 2 && hit.opacity < 0.98);
                         let refl_col = if need_bvh_refl {
                             let j_r = rough * rough * 0.22;
                             let rdir = if j_r > 0.004 {
@@ -815,14 +1027,14 @@ pub fn render_studio_with_bvh(
                             } else {
                                 refl_dir
                             };
-                            if let Some((rd, rhp, rgn, rsn, rcol, rmat_i, rfront, _)) = bvh_ref.trace(orig, rdir, max_t * 0.5) {
+                            if let Some(rh) = bvh_ref.trace(orig, rdir, max_t * 0.5) {
                                 // Skip micro-distance back-face crease self-hits on folded flat-shaded meshes
-                                if !rfront && rd < ray_eps * 8.0 {
+                                if !rh.front_face && rh.dist < ray_eps * 8.0 {
                                     sample_env(rdir, &rig)
                                 } else {
-                                    let rmat = &bvh_ref.mats[rmat_i as usize];
-                                    let r_px = (2.0 * (hit_d + rd) * half_h) / h.max(1) as f32;
-                                    shade_secondary_hit(bvh_ref, rdir, rhp, rgn, rsn, rcol, rmat, &rig, shadow_max, r_px)
+                                    let rmat = &bvh_ref.mats[rh.mat_idx as usize];
+                                    let r_px = (2.0 * (hit_d + rh.dist) * half_h) / h.max(1) as f32;
+                                    shade_secondary_hit(bvh_ref, rdir, &rh, rmat, &rig, shadow_max, r_px, ray_eps)
                                 }
                             } else {
                                 sample_env(rdir, &rig)
@@ -843,20 +1055,54 @@ pub fn render_studio_with_bvh(
                             let gi = base_col[c] * kd * [br, bgc, bb][c];
                             let spec_env = refl_col[c] * fres[c] * spec_strength * (0.45 + 0.55 * ao);
                             let cc_env = refl_col[c] * cc_fres * 0.90;
-                            let em = mat.emissive[c] * mat.emissive_strength;
-                            col[c] = amb + gi + d_key[c] + d_fill[c] * ao + d_rim[c] * ao + spec_env + cc_env + em;
+                            col[c] = amb + gi + d_key[c] + d_fill[c] * ao + d_rim[c] * ao + spec_env + cc_env + hit.emissive[c];
                         }
 
-                        // 5) Real multi-interface BVH Glass / Water / Gem Refraction (handles solid closed dielectrics,
-                        // nested transparent volumes, AND single-sheet double-sided glass windows cleanly!)
-                        if mat.opacity < 0.98 {
+                        // 5) Transparency:
+                        //    A) Straight glTF alphaMode="BLEND" (decals, foliage cards, soft fades) -> unrefracted straight-through alpha compositing!
+                        //    B) Refractive dielectric glass / water / gems / KHR_materials_transmission -> multi-interface Snell refraction + pure Fresnel specular!
+                        if mat.alpha_mode == 2 && hit.opacity < 0.99 {
+                            let pass_eps = (diag * 0.0012).clamp(2e-6, 0.003);
+                            let mut cur_orig = hp + dir * pass_eps;
+                            let mut acc_col = [col[0] * hit.opacity, col[1] * hit.opacity, col[2] * hit.opacity];
+                            let mut rem_trans = 1.0 - hit.opacity;
+                            let mut hit_bg = true;
+                            let mut total_d = hit_d;
+                            for _step in 0..4 {
+                                if rem_trans < 0.01 {
+                                    hit_bg = false;
+                                    break;
+                                }
+                                if let Some(th) = bvh_ref.trace(cur_orig, dir, max_t * 0.6) {
+                                    total_d += th.dist;
+                                    let tmat = &bvh_ref.mats[th.mat_idx as usize];
+                                    let r_px = (2.0 * total_d * half_h) / h.max(1) as f32;
+                                    let layer = shade_secondary_hit(bvh_ref, dir, &th, tmat, &rig, shadow_max, r_px, ray_eps);
+                                    if tmat.alpha_mode == 2 && th.opacity < 0.99 {
+                                        let a = th.opacity.clamp(0.0, 1.0);
+                                        for c in 0..3 { acc_col[c] += layer[c] * a * rem_trans; }
+                                        rem_trans *= 1.0 - a;
+                                        cur_orig = th.hp + dir * pass_eps;
+                                        continue;
+                                    }
+                                    for c in 0..3 { acc_col[c] += layer[c] * rem_trans; }
+                                    rem_trans = 0.0;
+                                    hit_bg = false;
+                                    break;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if hit_bg && rem_trans > 0.005 {
+                                for c in 0..3 { acc_col[c] += [bg_r, bg_g, bg_b][c] * rem_trans; }
+                            }
+                            col = acc_col;
+                        } else if hit.opacity < 0.98 {
                             let hn_refr = sn.lerp(hn, 0.25).norm_or(sn);
                             let cos_i = (-dir.dot(hn_refr)).clamp(0.0, 1.0);
                             let refr_eps = (diag * 0.0018).clamp(3e-6, 0.004);
-                            // Check if this surface is a thin open sheet (no matching back-face exit inside solid)
                             let mut cur_ior = 1.0f32;
                             let mut refr_dir = if !front_face && mat.double_sided {
-                                // Back-side of a single-sheet double-sided window in open air: thin-plate transmission (no false TIR!)
                                 dir
                             } else {
                                 let eta = if front_face { 1.0 / mat.ior } else { mat.ior };
@@ -868,7 +1114,6 @@ pub fn render_studio_with_bvh(
                                     dir
                                 }
                             };
-                            // Frosted glass scatter scales visibly with roughness (roughness=0 -> razor-sharp crystal!)
                             let frost_j = rough * rough * 0.28;
                             if frost_j > 0.0004 {
                                 let fu1 = hash_u32(seed_base.wrapping_add(521)) - 0.5;
@@ -876,38 +1121,33 @@ pub fn render_studio_with_bvh(
                                 let (ft1, ft2) = crate::math::basis_from_tangent(refr_dir);
                                 refr_dir = (refr_dir + ft1 * (fu1 * frost_j) + ft2 * (fu2 * frost_j)).norm_or(refr_dir);
                             }
-                            // Advance strictly along refr_dir (not -gn!) so rays near sharp 90° folded creases
-                            // stay cleanly inside the crystal instead of poking out the adjacent wall!
                             let mut refr_orig = hp + refr_dir * refr_eps;
                             let mut behind = [bg_r, bg_g, bg_b];
                             let mut hit_opaque = false;
                             let mut total_refr_d = hit_d;
                             for _step in 0..4 {
-                                if let Some((td, thp, tgn, tsn, tcol, tmat_i, tfront, _)) = bvh_ref.trace(refr_orig, refr_dir, max_t * 0.6) {
-                                    total_refr_d += td;
-                                    let tmat = &bvh_ref.mats[tmat_i as usize];
-                                    if tmat.opacity < 0.95 {
-                                        let next_ior = if tfront { tmat.ior } else { 1.0 };
+                                if let Some(th) = bvh_ref.trace(refr_orig, refr_dir, max_t * 0.6) {
+                                    total_refr_d += th.dist;
+                                    let tmat = &bvh_ref.mats[th.mat_idx as usize];
+                                    if th.opacity < 0.95 {
+                                        let next_ior = if th.front_face { tmat.ior } else { 1.0 };
                                         let eta2 = cur_ior / next_ior.max(1e-3);
-                                        let ci2 = (-refr_dir.dot(tsn)).clamp(0.0, 1.0);
+                                        let ci2 = (-refr_dir.dot(th.sn)).clamp(0.0, 1.0);
                                         let k2 = 1.0 - eta2 * eta2 * (1.0 - ci2 * ci2);
                                         if k2 >= 0.0 {
-                                            refr_dir = (refr_dir * eta2 + tsn * (eta2 * ci2 - k2.sqrt())).norm_or(refr_dir);
+                                            refr_dir = (refr_dir * eta2 + th.sn * (eta2 * ci2 - k2.sqrt())).norm_or(refr_dir);
                                             cur_ior = next_ior;
-                                            refr_orig = thp + refr_dir * refr_eps;
+                                            refr_orig = th.hp + refr_dir * refr_eps;
                                         } else {
-                                            // Total internal reflection inside faceted gem/glass
-                                            refr_dir = (refr_dir - tsn * (2.0 * refr_dir.dot(tsn))).norm_or(refr_dir);
-                                            refr_orig = thp + refr_dir * refr_eps;
+                                            refr_dir = (refr_dir - th.sn * (2.0 * refr_dir.dot(th.sn))).norm_or(refr_dir);
+                                            refr_orig = th.hp + refr_dir * refr_eps;
                                         }
                                         continue;
                                     }
-                                    // Crisp full-contrast background geometry seen through transparent dielectric!
                                     let r_px = (2.0 * total_refr_d * half_h) / h.max(1) as f32;
-                                    behind = shade_secondary_hit(bvh_ref, refr_dir, thp, tgn, tsn, tcol, tmat, &rig, shadow_max, r_px);
+                                    behind = shade_secondary_hit(bvh_ref, refr_dir, &th, tmat, &rig, shadow_max, r_px, ray_eps);
                                     hit_opaque = true;
                                 } else {
-                                    // Ray exited cleanly into environment sky dome (if single-sheet pane never hit a back face, sample straight dir)
                                     let env_dir = if _step == 0 && mat.double_sided && cur_ior > 1.01 { dir } else { refr_dir };
                                     behind = sample_env(env_dir, &rig);
                                     hit_opaque = true;
@@ -915,21 +1155,38 @@ pub fn render_studio_with_bvh(
                                 break;
                             }
                             if !hit_opaque {
-                                // Trapped internal reflection (gem internal brilliance)
                                 let env_in = sample_env(refr_dir, &rig);
                                 behind = [env_in[0] * 0.85, env_in[1] * 0.85, env_in[2] * 0.85];
                             }
-                            // Physical dielectric Fresnel reflection + opacity-weighted tint & transmission
-                            // (low opacity + low roughness stays crystal clear without milky diffuse haze!)
+                            // Pure specular GGX glint on glass surface (never leaks diffuse washout onto clear glass!)
+                            let ga = (rough * rough).max(0.003);
+                            let ga2 = ga * ga;
+                            let ndv_c = ndv.max(1e-4);
+                            let key_ndl = hn.dot(rig.key_dir).max(0.0);
+                            let key_spec = if key_ndl > 1e-4 {
+                                let kh = (rig.key_dir + view_d).norm_or(hn);
+                                let d = ggx_d(hn.dot(kh).max(0.0), ga2);
+                                let g = smith_g(ndv_c, key_ndl, rough);
+                                let f = die_f0 + (1.0 - die_f0) * (1.0 - view_d.dot(kh).max(0.0)).powi(5);
+                                (d * g / (4.0 * ndv_c * key_ndl).max(0.02)).min(8.0) * f * key_ndl * shadow * 0.55
+                            } else { 0.0 };
+                            let rim_ndl = hn.dot(rig.rim_dir).max(0.0);
+                            let rim_spec = if rim_ndl > 1e-4 {
+                                let rh = (rig.rim_dir + view_d).norm_or(hn);
+                                let d = ggx_d(hn.dot(rh).max(0.0), ga2);
+                                let g = smith_g(ndv_c, rim_ndl, rough);
+                                let f = die_f0 + (1.0 - die_f0) * (1.0 - view_d.dot(rh).max(0.0)).powi(5);
+                                (d * g / (4.0 * ndv_c * rim_ndl).max(0.02)).min(6.0) * f * rim_ndl * 0.40
+                            } else { 0.0 };
                             let fres_g = (die_f0 + (1.0 - die_f0) * (1.0 - cos_i).powi(5)).clamp(0.03, 0.94);
-                            let body_opa = (mat.opacity * (0.28 + 0.55 * rough)).clamp(0.0, 0.88);
+                            let body_opa = (hit.opacity * (0.16 + 0.68 * rough)).clamp(0.0, 0.88);
                             let trans_w = (1.0 - fres_g) * (1.0 - body_opa);
-                            let tint_str = (0.14 + 0.62 * mat.opacity).clamp(0.14, 0.80);
+                            let tint_str = (0.12 + 0.56 * hit.opacity).clamp(0.12, 0.78);
                             let spec_add_k = (1.0 - rough * 0.72).clamp(0.12, 1.0);
                             for c in 0..3 {
                                 let tint = 1.0 - (1.0 - base_col[c]) * tint_str;
                                 let transmitted = behind[c] * tint;
-                                let spec_surf = refl_col[c] * fres_g * spec_add_k + (d_key[c] + d_rim[c]) * (0.35 + 0.65 * fres_g);
+                                let spec_surf = refl_col[c] * fres_g * spec_add_k + rig.key_col[c] * key_spec + rig.rim_col[c] * rim_spec;
                                 col[c] = transmitted * trans_w + col[c] * body_opa + spec_surf * (1.0 - body_opa);
                             }
                         }
@@ -945,8 +1202,10 @@ pub fn render_studio_with_bvh(
                             }
                         }
 
-                        // Clean ACES filmic tone mapping
-                        if is_studio && mat.metallic < 0.3 && mat.emissive_strength < 0.1 && mat.clearcoat < 0.4 {
+                        // Clean ACES filmic tone mapping (match studio curve on semi-transparent BLEND cards so low-alpha borders stay seamless!)
+                        let em_max = hit.emissive[0].max(hit.emissive[1]).max(hit.emissive[2]);
+                        let use_studio_curve = is_studio && ((mat.alpha_mode == 2 && hit.opacity < 0.65) || (hit.metallic < 0.3 && em_max < 0.1 && mat.clearcoat < 0.4));
+                        if use_studio_curve {
                             [
                                 (col[0] / (0.84 + col[0] * 0.24)).clamp(0.0, 1.0) * 255.0,
                                 (col[1] / (0.84 + col[1] * 0.24)).clamp(0.0, 1.0) * 255.0,
@@ -970,13 +1229,14 @@ pub fn render_studio_with_bvh(
                                 let fp = eye + dir * t_fl;
                                 let dist_c = ((fp.x - target.x).powi(2) + (fp.z - target.z).powi(2)).sqrt();
                                 if dist_c < diag * 0.85 {
+                                    let fl_eps = (diag * 0.0005).clamp(1e-6, 0.002);
                                     let mut occ = 0.0f32;
                                     let fl_samples = if ssaa { 3u32 } else { 6u32 };
                                     for s in 0..fl_samples {
                                         let u1 = hash_u32(seed_base.wrapping_add(s * 19 + 41));
                                         let u2 = hash_u32(seed_base.wrapping_add(s * 29 + 83));
                                         let sd = cosine_hemisphere(Vec3::Y, u1 * 0.7, u2);
-                                        if bvh_ref.occluded(fp + Vec3::Y * 0.002, sd, ao_dist * 1.4) {
+                                        if bvh_ref.occluded(fp + Vec3::Y * fl_eps, sd, ao_dist * 1.4) {
                                             occ += 1.0;
                                         }
                                     }

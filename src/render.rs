@@ -397,26 +397,41 @@ fn camera_from_ref(rc: &crate::scene::RefCamera, aspect: f32) -> Camera {
     }
 }
 
+fn fit_perspective_dist(bounds: Aabb, dir: Vec3, fov_deg: f32, aspect: f32, min_dist: f32) -> f32 {
+    let forward = (-dir).norm_or(Vec3::new(0.0, 0.0, -1.0));
+    let right = forward.cross(Vec3::Y).norm_or(Vec3::X);
+    let up = right.cross(forward).norm_or(Vec3::Y);
+    let he = bounds.size() * 0.5;
+    let proj_x = he.x * right.x.abs() + he.y * right.y.abs() + he.z * right.z.abs();
+    let proj_y = he.x * up.x.abs() + he.y * up.y.abs() + he.z * up.z.abs();
+    let proj_z = he.x * forward.x.abs() + he.y * forward.y.abs() + he.z * forward.z.abs();
+    let tan_y = (fov_deg.to_radians() * 0.5).tan().max(1e-3);
+    let tan_x = tan_y * aspect.max(0.1);
+    let need = (proj_y / tan_y).max(proj_x / tan_x) * 1.16 + proj_z;
+    min_dist.max(need)
+}
+
 fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>, pitch_opt: Option<f32>, fov_opt: Option<f32>, custom_cam: Option<&crate::scene::RefCamera>) -> Camera {
     if let Some(rc) = custom_cam {
         return camera_from_ref(rc, aspect);
     }
     let center = bounds.center();
     let sz = bounds.size();
-    // Scale-invariant camera framing down to sub-millimeter parts (bolts, jewelry, buttons, eyes)!
+    // Scale-invariant camera framing down to sub-millimeter parts AND fitting tall/wide aspect ratios cleanly!
     let radius = (sz.len() * 0.5).max(1e-4);
     let pad_h = (sz.y * 0.5).max(sz.x.max(sz.z) * 0.45 / aspect.max(0.5)).max(1e-4) * 1.32;
-    let dist = radius * 3.2;
-    let near_p = (dist - radius * 2.5).max(radius * 0.05).max(1e-5);
+    let base_dist = radius * 3.2;
     let near_o = (radius * 0.05).max(1e-5);
 
     if let (Some(yaw), Some(pitch)) = (yaw_opt, pitch_opt) {
         let yr = yaw.to_radians();
         let pr = pitch.clamp(-85.0, 85.0).to_radians();
         let dir = Vec3::new(yr.sin() * pr.cos(), pr.sin(), yr.cos() * pr.cos()).norm();
+        let fov = fov_opt.unwrap_or(34.0).clamp(8.0, 110.0);
+        let dist = fit_perspective_dist(bounds, dir, fov, aspect, base_dist);
+        let near_p = (dist - radius * 2.5).max(radius * 0.05).max(1e-5);
         let eye = center + dir * dist;
         let view = Mat4::look_at(eye, center, Vec3::Y);
-        let fov = fov_opt.unwrap_or(34.0).clamp(8.0, 110.0);
         let proj = Mat4::perspective(fov, aspect, near_p, dist + radius * 4.0);
         return Camera {
             eye,
@@ -434,58 +449,72 @@ fn make_camera(bounds: Aabb, view_name: &str, aspect: f32, yaw_opt: Option<f32>,
 
     match view_name.to_ascii_lowercase().as_str() {
         "front" | "+z" => {
+            let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
+            let dist = fit_perspective_dist(bounds, Vec3::Z, fov, aspect, base_dist);
             let eye = center + Vec3::new(0.0, 0.0, dist);
             let hh = (sz.y * 0.5).max(sz.x * 0.5 / aspect).max(1e-4) * 1.24;
             let hw = hh * aspect;
             let view = Mat4::look_at(eye, center, Vec3::Y);
             let proj = Mat4::ortho(-hw, hw, -hh, hh, near_o, dist * 2.5);
-            Camera { eye, target: center, ortho: true, half_h: hh, fov_deg: 32.0, aspect, vp: proj.mul_mat(&view), label: "FRONT +Z".into(), right_axis: ('X', 1.0), up_axis: ('Y', 1.0) }
+            Camera { eye, target: center, ortho: true, half_h: hh, fov_deg: fov, aspect, vp: proj.mul_mat(&view), label: "FRONT +Z".into(), right_axis: ('X', 1.0), up_axis: ('Y', 1.0) }
         }
         "back" | "-z" => {
+            let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
+            let dist = fit_perspective_dist(bounds, -Vec3::Z, fov, aspect, base_dist);
             let eye = center + Vec3::new(0.0, 0.0, -dist);
             let hh = (sz.y * 0.5).max(sz.x * 0.5 / aspect).max(1e-4) * 1.24;
             let hw = hh * aspect;
             let view = Mat4::look_at(eye, center, Vec3::Y);
             let proj = Mat4::ortho(-hw, hw, -hh, hh, near_o, dist * 2.5);
-            Camera { eye, target: center, ortho: true, half_h: hh, fov_deg: 32.0, aspect, vp: proj.mul_mat(&view), label: "BACK -Z".into(), right_axis: ('X', -1.0), up_axis: ('Y', 1.0) }
+            Camera { eye, target: center, ortho: true, half_h: hh, fov_deg: fov, aspect, vp: proj.mul_mat(&view), label: "BACK -Z".into(), right_axis: ('X', -1.0), up_axis: ('Y', 1.0) }
         }
         "right" | "+x" => {
+            let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
+            let dist = fit_perspective_dist(bounds, Vec3::X, fov, aspect, base_dist);
             let eye = center + Vec3::new(dist, 0.0, 0.0);
             let hh = (sz.y * 0.5).max(sz.z * 0.5 / aspect).max(1e-4) * 1.24;
             let hw = hh * aspect;
             let view = Mat4::look_at(eye, center, Vec3::Y);
             let proj = Mat4::ortho(-hw, hw, -hh, hh, near_o, dist * 2.5);
-            Camera { eye, target: center, ortho: true, half_h: hh, fov_deg: 32.0, aspect, vp: proj.mul_mat(&view), label: "RIGHT +X".into(), right_axis: ('Z', -1.0), up_axis: ('Y', 1.0) }
+            Camera { eye, target: center, ortho: true, half_h: hh, fov_deg: fov, aspect, vp: proj.mul_mat(&view), label: "RIGHT +X".into(), right_axis: ('Z', -1.0), up_axis: ('Y', 1.0) }
         }
         "left" | "-x" => {
+            let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
+            let dist = fit_perspective_dist(bounds, -Vec3::X, fov, aspect, base_dist);
             let eye = center + Vec3::new(-dist, 0.0, 0.0);
             let hh = (sz.y * 0.5).max(sz.z * 0.5 / aspect).max(1e-4) * 1.24;
             let hw = hh * aspect;
             let view = Mat4::look_at(eye, center, Vec3::Y);
             let proj = Mat4::ortho(-hw, hw, -hh, hh, near_o, dist * 2.5);
-            Camera { eye, target: center, ortho: true, half_h: hh, fov_deg: 32.0, aspect, vp: proj.mul_mat(&view), label: "LEFT -X".into(), right_axis: ('Z', 1.0), up_axis: ('Y', 1.0) }
+            Camera { eye, target: center, ortho: true, half_h: hh, fov_deg: fov, aspect, vp: proj.mul_mat(&view), label: "LEFT -X".into(), right_axis: ('Z', 1.0), up_axis: ('Y', 1.0) }
         }
         "top" | "+y" => {
+            let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
+            let dist = fit_perspective_dist(bounds, Vec3::new(0.0, 1.0, 0.001).norm(), fov, aspect, base_dist);
             let eye = center + Vec3::new(0.0, dist, radius * 0.001);
             let hh = (sz.z * 0.5).max(sz.x * 0.5 / aspect).max(1e-4) * 1.24;
             let hw = hh * aspect;
             let view = Mat4::look_at(eye, center, Vec3::new(0.0, 0.0, -1.0));
             let proj = Mat4::ortho(-hw, hw, -hh, hh, near_o, dist * 2.5);
-            Camera { eye, target: center, ortho: true, half_h: hh, fov_deg: 32.0, aspect, vp: proj.mul_mat(&view), label: "TOP +Y".into(), right_axis: ('X', 1.0), up_axis: ('Z', -1.0) }
+            Camera { eye, target: center, ortho: true, half_h: hh, fov_deg: fov, aspect, vp: proj.mul_mat(&view), label: "TOP +Y".into(), right_axis: ('X', 1.0), up_axis: ('Z', -1.0) }
         }
         "angle" | "3/4-back" => {
             let dir = Vec3::new(-0.62, 0.28, -0.73).norm();
+            let fov = fov_opt.unwrap_or(33.0).clamp(8.0, 110.0);
+            let dist = fit_perspective_dist(bounds, dir, fov, aspect, base_dist);
+            let near_p = (dist - radius * 2.5).max(radius * 0.05).max(1e-5);
             let eye = center + dir * dist;
             let view = Mat4::look_at(eye, center, Vec3::Y);
-            let fov = fov_opt.unwrap_or(33.0).clamp(8.0, 110.0);
             let proj = Mat4::perspective(fov, aspect, near_p, dist + radius * 4.0);
             Camera { eye, target: center, ortho: false, half_h: pad_h, fov_deg: fov, aspect, vp: proj.mul_mat(&view), label: "3/4 BACK".into(), right_axis: ('X', -1.0), up_axis: ('Y', 1.0) }
         }
         _ => {
             let dir = Vec3::new(0.46, 0.16, 0.87).norm();
+            let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
+            let dist = fit_perspective_dist(bounds, dir, fov, aspect, base_dist);
+            let near_p = (dist - radius * 2.5).max(radius * 0.05).max(1e-5);
             let eye = center + dir * dist;
             let view = Mat4::look_at(eye, center, Vec3::Y);
-            let fov = fov_opt.unwrap_or(32.0).clamp(8.0, 110.0);
             let proj = Mat4::perspective(fov, aspect, near_p, dist + radius * 4.0);
             Camera { eye, target: center, ortho: false, half_h: pad_h, fov_deg: fov, aspect, vp: proj.mul_mat(&view), label: "3/4 HERO".into(), right_axis: ('X', 1.0), up_axis: ('Y', 1.0) }
         }
@@ -510,7 +539,7 @@ impl ShadowMap {
         let mut depth = vec![1.0f32; size * size];
 
         for (name, part) in &scene.parts {
-            if !part.visible {
+            if !part.visible || part.material.opacity < 0.35 || part.material.alpha_mode == "BLEND" {
                 continue;
             }
             if let Some(only) = only_part {
@@ -524,6 +553,12 @@ impl ShadowMap {
                 }
             }
             let m = &part.mesh;
+            let mask_tex = if part.material.alpha_mode == "MASK" && m.uvs.len() == m.positions.len() {
+                part.material.albedo_tex.as_deref().and_then(|k| scene.textures.get(k)).filter(|t| !t.rgba.is_empty())
+            } else {
+                None
+            };
+            let cutoff = part.material.alpha_cutoff;
             for &[a, b, c] in &m.indices {
                 let (ca, wa) = vp.transform_point(m.positions[a as usize]);
                 let (cb, wb) = vp.transform_point(m.positions[b as usize]);
@@ -552,6 +587,16 @@ impl ShadowMap {
                         let w1 = ((p2.0 - px) * (p0.1 - py) - (p0.0 - px) * (p2.1 - py)) * inv_a;
                         let w2 = 1.0 - w0 - w1;
                         if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                            if let Some(mt) = mask_tex {
+                                let ua = m.uvs[a as usize];
+                                let ub = m.uvs[b as usize];
+                                let uc = m.uvs[c as usize];
+                                let u = w0 * ua[0] + w1 * ub[0] + w2 * uc[0];
+                                let v = w0 * ua[1] + w1 * ub[1] + w2 * uc[1];
+                                if mt.sample_bilinear(u, v)[3] < cutoff {
+                                    continue;
+                                }
+                            }
                             let z = w0 * p0.2 + w1 * p1.2 + w2 * p2.2;
                             let idx = y as usize * size + x as usize;
                             if z >= 0.0 && z < depth[idx] {
@@ -738,7 +783,8 @@ fn render_view(
                 continue;
             }
         }
-        let is_trans = matches!(opts.mode, RenderMode::Shaded | RenderMode::Flat) && part.material.opacity < 0.98;
+        let is_blend = part.material.alpha_mode == "BLEND";
+        let is_trans = matches!(opts.mode, RenderMode::Shaded | RenderMode::Flat) && (part.material.opacity < 0.98 || is_blend);
         if (trans_pass == 0 && is_trans) || (trans_pass == 1 && !is_trans) {
             continue;
         }
@@ -750,6 +796,24 @@ fn render_view(
         let flat = m.flat_shading || matches!(opts.mode, RenderMode::Flat);
         let zc = zone_color(p_idx);
         let p_diff = diff_map.and_then(|dm| dm.get(name));
+        let has_uv = m.uvs.len() == m.positions.len();
+        let albedo_tex = if has_uv {
+            pmat.albedo_tex.as_deref().and_then(|k| scene.textures.get(k)).filter(|t| !t.rgba.is_empty())
+        } else {
+            None
+        };
+        let mr_tex = if has_uv {
+            pmat.mr_tex.as_deref().and_then(|k| scene.textures.get(k)).filter(|t| !t.rgba.is_empty())
+        } else {
+            None
+        };
+        let em_tex = if has_uv {
+            pmat.emissive_tex.as_deref().and_then(|k| scene.textures.get(k)).filter(|t| !t.rgba.is_empty())
+        } else {
+            None
+        };
+        let alpha_mask = pmat.alpha_mode == "MASK";
+        let cam_fwd = (cam.target - cam.eye).norm_or(Vec3::new(0.0, 0.0, -1.0));
 
         for (ti, &[a, b, c]) in m.indices.iter().enumerate() {
             let pa = m.positions[a as usize];
@@ -822,6 +886,14 @@ fn render_view(
             } else {
                 (0.0, 0.0, 0.0)
             };
+            let (uva, uvb, uvc, inv_za, inv_zb, inv_zc) = if has_uv && (albedo_tex.is_some() || mr_tex.is_some() || em_tex.is_some()) {
+                let iza = if cam.ortho { 1.0 } else { 1.0 / (pa - cam.eye).dot(cam_fwd).max(1e-4) };
+                let izb = if cam.ortho { 1.0 } else { 1.0 / (pb - cam.eye).dot(cam_fwd).max(1e-4) };
+                let izc = if cam.ortho { 1.0 } else { 1.0 / (pc - cam.eye).dot(cam_fwd).max(1e-4) };
+                (m.uvs[a as usize], m.uvs[b as usize], m.uvs[c as usize], iza, izb, izc)
+            } else {
+                ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0], 1.0, 1.0, 1.0)
+            };
 
             let x0 = sa.0.min(sb.0).min(sc.0).floor().max(0.0) as i32;
             let x1 = sa.0.max(sb.0).max(sc.0).ceil().min((w - 1) as f32) as i32;
@@ -847,10 +919,36 @@ fn render_view(
                     if z >= fb.depth[idx] {
                         continue;
                     }
-                    if !is_trans {
+                    let mut tex_uv = [0.0f32, 0.0f32];
+                    let mut tex_rgba = [1.0f32, 1.0, 1.0, 1.0];
+                    if albedo_tex.is_some() || mr_tex.is_some() || em_tex.is_some() {
+                        let iw = w0 * inv_za + w1 * inv_zb + w2 * inv_zc;
+                        let inv_iw = if iw > 1e-8 { 1.0 / iw } else { 1.0 };
+                        tex_uv = [
+                            (w0 * uva[0] * inv_za + w1 * uvb[0] * inv_zb + w2 * uvc[0] * inv_zc) * inv_iw,
+                            (w0 * uva[1] * inv_za + w1 * uvb[1] * inv_zb + w2 * uvc[1] * inv_zc) * inv_iw,
+                        ];
+                        if let Some(at) = albedo_tex {
+                            tex_rgba = at.sample_bilinear(tex_uv[0], tex_uv[1]);
+                            if alpha_mask && tex_rgba[3] < pmat.alpha_cutoff {
+                                continue;
+                            }
+                        }
+                    }
+                    let eff_alpha = if is_blend {
+                        (pmat.opacity * tex_rgba[3]).clamp(0.0, 1.0)
+                    } else {
+                        pmat.opacity.clamp(0.12, 0.98)
+                    };
+                    if is_blend && eff_alpha < (if is_trans { 0.01 } else { 0.5 }) {
+                        continue;
+                    }
+                    if !is_trans || eff_alpha >= 0.98 {
                         fb.depth[idx] = z;
                     }
-                    fb.sil_mask[idx] = true;
+                    if !is_trans || eff_alpha >= 0.25 {
+                        fb.sil_mask[idx] = true;
+                    }
 
                     let wp = pa * w0 + pb * w1 + pc * w2;
                     let n = (na * w0 + nb * w1 + nc * w2).norm_or(tri_n);
@@ -883,7 +981,7 @@ fn render_view(
                                     }
                                 }
                                 _ => {
-                                    if flat || has_fc {
+                                    let vc = if flat || has_fc {
                                         flat_col
                                     } else {
                                         [
@@ -891,7 +989,8 @@ fn render_view(
                                             w0 * ca[1] + w1 * cb[1] + w2 * cc[1],
                                             w0 * ca[2] + w1 * cb[2] + w2 * cc[2],
                                         ]
-                                    }
+                                    };
+                                    [vc[0] * tex_rgba[0], vc[1] * tex_rgba[1], vc[2] * tex_rgba[2]]
                                 }
                             };
 
@@ -910,8 +1009,29 @@ fn render_view(
                             // Fast real-time PBR lighting (metallic, GGX-like specular, clearcoat, sheen, SSS, emissive!)
                             let is_shaded = matches!(opts.mode, RenderMode::Shaded | RenderMode::Flat);
                             let (mut r, mut g, mut b) = if is_shaded {
-                                let metal = pmat.metallic.clamp(0.0, 1.0);
-                                let rough = pmat.roughness.clamp(0.04, 1.0);
+                                let (mut metal, mut rough) = (pmat.metallic.clamp(0.0, 1.0), pmat.roughness.clamp(0.04, 1.0));
+                                if let Some(mt) = mr_tex {
+                                    let ms = mt.sample_bilinear(tex_uv[0], tex_uv[1]);
+                                    rough = (rough * ms[1]).clamp(0.04, 1.0);
+                                    metal = (metal * ms[2]).clamp(0.0, 1.0);
+                                }
+                                let em_rgb = if let Some(et) = em_tex {
+                                    let es = et.sample_bilinear(tex_uv[0], tex_uv[1]);
+                                    [
+                                        pmat.emissive[0] * es[0] * pmat.emissive_strength,
+                                        pmat.emissive[1] * es[1] * pmat.emissive_strength,
+                                        pmat.emissive[2] * es[2] * pmat.emissive_strength,
+                                    ]
+                                } else if pmat.emissive_tex.is_some() {
+                                    // Never flood unmapped white emissive if UVs were stripped while emissive_tex remained set
+                                    [0.0, 0.0, 0.0]
+                                } else {
+                                    [
+                                        pmat.emissive[0] * pmat.emissive_strength,
+                                        pmat.emissive[1] * pmat.emissive_strength,
+                                        pmat.emissive[2] * pmat.emissive_strength,
+                                    ]
+                                };
                                 let sss = pmat.subsurface.clamp(0.0, 1.0);
                                 let diff_term = if sss > 0.01 {
                                     ((ndl_raw + sss * 0.55) / (1.0 + sss * 0.55)).max(0.0)
@@ -929,7 +1049,9 @@ fn render_view(
                                 let ndh = n.dot(half_v).max(0.0);
                                 let shininess = (2.0 / (rough * rough).max(0.004) - 2.0).clamp(4.0, 220.0);
                                 let spec_pow = ndh.powf(shininess) * (0.15 + 0.85 * (1.0 - rough)) * shadow;
-                                let fres = 0.04 + 0.96 * (1.0 - ndv).powi(5);
+                                // Metallic-aware Fresnel so conductive metals (Suzanne iron, gold, chrome) reflect bright studio env instead of rendering jet black!
+                                let f0_m = 0.04 + 0.78 * metal;
+                                let fres = f0_m + (1.0 - f0_m) * (1.0 - ndv).powi(5);
                                 let refl_y = (n.y * 2.0 * ndv - view_dir.y).clamp(-1.0, 1.0) * 0.5 + 0.5;
                                 let env_r = 0.42 + 0.65 * refl_y;
                                 let env_g = 0.46 + 0.62 * refl_y;
@@ -937,14 +1059,14 @@ fn render_view(
 
                                 let cc = if pmat.clearcoat > 0.01 {
                                     let cp = (2.0 / (pmat.clearcoat_roughness * pmat.clearcoat_roughness).max(0.002)).clamp(24.0, 320.0);
-                                    (ndh.powf(cp) * 1.25 * shadow + fres * 0.45) * pmat.clearcoat
+                                    (ndh.powf(cp) * 1.25 * shadow + (0.04 + 0.96 * (1.0 - ndv).powi(5)) * 0.45) * pmat.clearcoat
                                 } else { 0.0 };
                                 let sh = if pmat.sheen > 0.01 { (1.0 - ndv).powi(3) * pmat.sheen * 0.32 } else { 0.0 };
-                                let spec_w = (fres * (1.0 - rough * 0.75) * (0.30 + 0.70 * metal)) + spec_pow * (0.28 + 0.72 * metal);
+                                let spec_w = (fres * (1.0 - rough * 0.68) * (0.35 + 0.65 * metal)) + spec_pow * (0.28 + 0.72 * metal);
 
-                                let sr = base_col[0] * (lr * kd) + (base_col[0] * metal + (1.0 - metal)) * (spec_pow * 0.72 + env_r * spec_w * 0.45) + cc + (base_col[0] * 0.6 + 0.4) * sh + pmat.emissive[0] * pmat.emissive_strength;
-                                let sg = base_col[1] * (lg * kd) + (base_col[1] * metal + (1.0 - metal)) * (spec_pow * 0.72 + env_g * spec_w * 0.45) + cc + (base_col[1] * 0.6 + 0.4) * sh + pmat.emissive[1] * pmat.emissive_strength;
-                                let sb = base_col[2] * (lb * kd) + (base_col[2] * metal + (1.0 - metal)) * (spec_pow * 0.72 + env_b * spec_w * 0.45) + cc + (base_col[2] * 0.6 + 0.4) * sh + pmat.emissive[2] * pmat.emissive_strength;
+                                let sr = base_col[0] * (lr * kd) + (base_col[0] * metal + (1.0 - metal)) * (spec_pow * 0.72 + env_r * spec_w * (0.45 + 0.45 * metal)) + cc + (base_col[0] * 0.6 + 0.4) * sh + em_rgb[0];
+                                let sg = base_col[1] * (lg * kd) + (base_col[1] * metal + (1.0 - metal)) * (spec_pow * 0.72 + env_g * spec_w * (0.45 + 0.45 * metal)) + cc + (base_col[1] * 0.6 + 0.4) * sh + em_rgb[1];
+                                let sb = base_col[2] * (lb * kd) + (base_col[2] * metal + (1.0 - metal)) * (spec_pow * 0.72 + env_b * spec_w * (0.45 + 0.45 * metal)) + cc + (base_col[2] * 0.6 + 0.4) * sh + em_rgb[2];
                                 (sr, sg, sb)
                             } else {
                                 let bounce = (1.0 - hemi).powi(2) * 0.20;
@@ -982,7 +1104,7 @@ fn render_view(
                     };
                     let p4 = idx * 4;
                     if is_trans {
-                        let a = pmat.opacity.clamp(0.12, 0.98);
+                        let a = eff_alpha;
                         let ia = 1.0 - a;
                         fb.rgba[p4] = (fb.rgba[p4] as f32 * ia + rgb[0] as f32 * a) as u8;
                         fb.rgba[p4 + 1] = (fb.rgba[p4 + 1] as f32 * ia + rgb[1] as f32 * a) as u8;

@@ -31,7 +31,7 @@ WORKDIR /workspace
 ENV KARV_PROJECTS_DIR=/workspace \
     KARV_HOST=0.0.0.0
 
-EXPOSE 4719
+EXPOSE 4729
 
 ENTRYPOINT ["karv"]
 CMD ["--help"]

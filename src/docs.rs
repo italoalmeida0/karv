@@ -1,7 +1,9 @@
 use serde_json::{Value, json};
 
-/// Compact startup instructions (< 1,100 chars — fits well inside Claude Code's 4,096-char Contract Zone).
-pub const MCP_INSTRUCTIONS: &str = "karv 3D modeling, sculpting, PBR, rigging & animation studio (stylized low-poly to photorealistic AAA assets & full dioramas).
+/// Compact startup instructions (< 1,300 chars — fits well inside Claude Code's 4,096-char Contract Zone).
+pub const MCP_INSTRUCTIONS: &str = "karv real-time 3D sculpting, PBR, rigging, animation & asset-repair studio (low-poly to AAA models & dioramas).
+
+Why work iteratively here: edits, sculpts & renders run in milliseconds with pre-digested visual feedback (orthographic sheets, rulers, silhouettes, contact strips, diagnostics) and zero tool friction. Don't try to blind-dump a complex model in one script — sculpt part-by-part, inspect visually, critique, and refine fast. 5-10x faster iteration loops yield dramatically better final art.
 
 Coordinates: right-handed Y-up, meters, +Z faces camera, +X=viewer right, -X=viewer left, Y=0 ground, yaw>0 orbits toward +X.
 Batch modeling runs fastest via karv_script (`import karv`; isolated Python 3, 512MB/120s, atomic rollback on error).
@@ -14,8 +16,10 @@ Progressive docs (call on demand instead of guessing parameters):
 - Inside Python scripts: karv.docs(topic=..., query=..., cmd=...) or karv.schema(cmd).";
 
 /// Full guide text (returned by `karv guide` / `docs(topic="workflow")`).
-pub const GUIDE_TEXT: &str = "karv 3D modeling, sculpting, PBR, rigging & animation studio (CLI + HTTP daemon + MCP + sandboxed Python 3).
-Supports any fidelity: stylized low-poly, high-res organic characters, hard-surface vehicles/weapons/architecture, and full game-ready dioramas.
+pub const GUIDE_TEXT: &str = "karv real-time 3D sculpting, PBR, rigging, animation & asset-repair studio (CLI + HTTP daemon + MCP + sandboxed Python 3).
+Supports any fidelity: stylized low-poly, high-res organic characters, hard-surface vehicles/weapons/architecture, full dioramas, and importing/fixing external .glb/.gltf/.obj/.stl assets.
+
+Workflow advantage: every edit, sculpt, and multi-view inspect finishes in milliseconds with zero operational friction — work like a sculptor (block -> inspect -> critique -> refine per part) instead of blind one-shot code generation. Faster loops produce dramatically higher quality.
 
 Coordinates: right-handed Y-up, meters, +Z faces camera, +X=viewer right, -X=viewer left, Y=0 ground, yaw>0 orbits toward +X.
 new keeps loaded ref image (clear_ref=true to drop) and saved script prelude (clear_prelude=true to clear), while resetting scene parts, calibration, camera, and traces.
@@ -65,7 +69,8 @@ const TOPIC_DOCS: &[(&str, &str)] = &[
 - Direct vertex edit: move_verts(part, ids[], delta, sym_x)."),
 
     ("materials", "AAA PBR Materials, Painting & Weathering:
-- set_material(part|parts[]|group|'all', preset=..., metallic, roughness, roughness_var, clearcoat, clearcoat_roughness, subsurface, sheen, opacity, ior, emissive, emissive_strength, bump_type, bump_scale, bump_strength, double_sided).
+- set_material(part|parts[]|group|'all', preset=..., metallic, roughness, roughness_var, clearcoat, clearcoat_roughness, subsurface, sheen, opacity, ior, emissive, emissive_strength, bump_type, bump_scale, bump_strength, double_sided, clear_textures=false).
+  Presets preserve imported PBR textures unless clear_textures=true.
   Presets: matte, metal, steel, chrome, gold, brass, brushed_metal, car_paint, metallic_paint, carbon_fiber, fabric, fur, leather, skin, realistic_skin, hair, plastic, porcelain, rubber, tire, wood, stone, concrete, asphalt, wet_asphalt, brick, foliage, glass, water, gem, eye, emissive.
   bump_type (real-time 3D raytraced micro-normals + auto-baked into .glb normal/roughness PNG textures!): none, skin_pores, fabric_weave, leather_grain, wood_grain, brushed_metal, concrete, rock, carbon_fiber, asphalt, brick, water_ripples, scales.
 - paint_fill(part|parts[]|'all', color, color2, mix_mode='random'|'noise'|'height'|'radial'|'normal'|'checker', jitter=0.015..0.035, faces[]?, box_min/max?, normal_dir?).
@@ -110,14 +115,16 @@ const TOPIC_DOCS: &[(&str, &str)] = &[
 - Activate: morph_set(part, name='smile', weight=0.8) or morph_set(part, weights={'smile':0.8, 'blink':0.5}).
 - Inspect: morph_list(part). Active weights render automatically in shaded/studio AND export to glTF 2.0 primitives[0].targets + weights."),
 
-    ("export", "Game-Engine Export (.glb / .obj / .stl):
+    ("export", "External Import & Game-Engine Export (.glb / .gltf / .obj / .stl):
+- Import external 3D models to inspect, repair, sculpt, retexture, rig & animate:
+  * import_mesh(path='model.glb'|'model.gltf'|'model.obj'|'model.stl', replace=false, name?, group?, normalize_height?, scale=1.0, ground=false, center=false, rotate_deg?, merge_primitives=false, import_rig=true, import_animations=true, import_textures=true, bake_vertex_colors=false, split_islands=false).
+  * Preserves embedded glTF/GLB PBR textures (albedo, metallicRoughness, normal, emissive, alpha MASK/BLEND), UVs, morph targets, skins/bones & animations across render and re-export!
+  * External cleanup toolkit: mesh_diagnose(part?) -> islands/holes/non-manifold/winding/signed_volume report; mesh_repair(part?, weld=true, remove_degenerate=true, fix_normals=true, fill_holes=false, max_hole_edges=64, ground=false, recenter=false); split_islands(part, min_tris=1, prefix?, group?, delete_source=true) -> separates multi-island imports into editable parts; bake_textures(part?, clear_all_maps=false) -> bakes albedo_tex to vertex colors for free repainting/remeshing.
 - export(path='model.glb'|'model.obj'|'model.stl', format?, bake_pose=false).
 - Active poses: by default `.glb` exports rest-pose geometry with the skeletal rig and animations (warning if a pose is active). Pass `bake_pose=true` to freeze the current active pose into static `.glb` geometry (rig stripped to prevent double-transform).
 - glTF 2.0 (.glb) exports:
-  * Deduplicated PBR materials (baseColorFactor, metallic, roughness, alphaMode BLEND, emissiveFactor) + Khronos extensions (KHR_materials_clearcoat, KHR_materials_sheen, KHR_materials_ior, KHR_materials_emissive_strength).
-  * Automatically baked seamless 256x256 PNG normalTexture + metallicRoughnessTexture embedded in BIN buffer whenever bump_type or roughness_var is used, plus TEXCOORD_0.
-  * Morph targets (primitives[0].targets + weights + targetNames).
-  * Full skeletal rig (bone nodes — prefixed `bone_<name>` when a bone name collides with a mesh part name — skins[0] inverseBindMatrices, JOINTS_0 UNSIGNED_SHORT, WEIGHTS_0 FLOAT for both smooth-skinned and rigidly bound parts) and animations[] (LINEAR quaternion rotation + translation + scale)."),
+  * Deduplicated PBR materials (baseColorFactor, metallic, roughness, alphaMode OPAQUE/MASK/BLEND, emissiveFactor) + preserved embedded textures OR baked 256x256 procedural normal/metallicRoughness maps + Khronos extensions (KHR_materials_clearcoat, KHR_materials_sheen, KHR_materials_ior, KHR_materials_emissive_strength).
+  * Morph targets (primitives[0].targets + weights + targetNames), TEXCOORD_0, full skeletal rig & animations[]."),
 
     ("script", "In-Process Python 3 Scripting (`karv_script` / `karv run file.py` / `karv eval`):
 - `import karv` exposes every command as `karv.<cmd>(...)` plus `karv.exec({...})`, `karv.docs(...)`, `karv.schema(cmd)`.
@@ -262,7 +269,7 @@ pub fn schema_json() -> Value {
         ("ribbon", "name, points[[x,y,z]|[x,y,z,w,t,twist?]], width(0.05), thickness(0.012), samples?, twist_deg(0), closed(false), up_hint?, color, group, flat(true), mirror_x(false)"),
         ("spike", "name, base[x,y,z], tip[x,y,z], r_base(0.045), r_mid?, r_tip(0.002), width?, thickness?, mid[x,y,z]?, bend[dx,dy,dz]?, samples(6), sides(5), profile('blade'), twist_deg(0), up_hint?, color, group, flat(true), mirror_x(false)"),
         ("mirror_part", "part, to?(auto _L<->_R or _mirror), axis('x'|'y'|'z'), color?, group?, overwrite(true)"),
-        ("set_material", "part|parts[]|group|'all', preset?(matte|metal|steel|chrome|gold|brass|brushed_metal|car_paint|metallic_paint|carbon_fiber|fabric|fur|leather|skin|realistic_skin|hair|plastic|porcelain|rubber|tire|wood|stone|concrete|asphalt|wet_asphalt|brick|foliage|glass|water|gem|eye|emissive), color?, use_preset_color?(false), metallic?, roughness?, roughness_var?, clearcoat?, clearcoat_roughness?, subsurface?, sheen?, opacity?, ior?, emissive?, emissive_strength?, bump_type?(none|skin_pores|fabric_weave|leather_grain|wood_grain|brushed_metal|concrete|rock|carbon_fiber|asphalt|brick|water_ripples|scales), bump_scale?, bump_strength?, double_sided? (note: gold/brass/chrome adjust PBR response; pass use_preset_color=true or color to tint albedo)"),
+        ("set_material", "part|parts[]|group|'all', preset?(matte|metal|steel|chrome|gold|brass|brushed_metal|car_paint|metallic_paint|carbon_fiber|fabric|fur|leather|skin|realistic_skin|hair|plastic|porcelain|rubber|tire|wood|stone|concrete|asphalt|wet_asphalt|brick|foliage|glass|water|gem|eye|emissive), color?, use_preset_color?(false), clear_textures?(false), metallic?, roughness?, roughness_var?, clearcoat?, clearcoat_roughness?, subsurface?, sheen?, opacity?, ior?, emissive?, emissive_strength?, bump_type?(none|skin_pores|fabric_weave|leather_grain|wood_grain|brushed_metal|concrete|rock|carbon_fiber|asphalt|brick|water_ripples|scales), bump_scale?, bump_strength?, double_sided? (note: presets preserve imported PBR textures unless clear_textures=true; pass use_preset_color=true or color to tint albedo)"),
         ("boolean", "part (or a), other (or b), op('union'|'subtract'|'intersect'), to? (keeps source part when to != part), res(48), smooth_k(0.0), decimate_tris?, keep_dense(false), keep_other(false), flat?, color?, group?"),
         ("bevel", "part, width(0.015), segments(2; 1..4), angle_deg(32.0), clamp_overlap(true)"),
         ("shell", "part, thickness(0.02), offset(0.0; -1 inward..+1 outward) -> solidifies thin panels with stitched rim"),
@@ -339,11 +346,16 @@ pub fn schema_json() -> Value {
         ("fit_to_ref", "part, ref_crop, color?, tolerance(42), strength(1.0), sym_x(true), scale_z(true)"),
         ("part_compare", "only_part|parts[], ref_crop, mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, width, height"),
         ("ref_compare", "align('auto'|'camera'|'bbox'), mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, exclude_groups[]?, exclude_parts[]?, parts[]?, width, height"),
-        ("inspect", "out?, sheet, view(hero|front|back|left|right|top|angle|ref), use_ref_camera(false), fov_deg?, zoom_part, zoom_box[6], only_part, parts[], exclude_groups[], exclude_parts[], mode(shaded|studio|clay|flat|wire|normal|depth|zones|diff), lighting(studio|daylight|miami|sunset|night_neon|dramatic), ao_rays(4..32), skeleton(false), wire, bbox, grid, rulers, handles, lattice, faces, verts, ssaa, width(<=4096 w/ out, <=2048 inline), height, verbose(false)"),
+        ("inspect", "out?, sheet, view(hero|front|back|left|right|top|angle|ref), use_ref_camera(false), fov_deg?, zoom_part, zoom_box[6], only_part|only, parts[], exclude_groups[], exclude_parts[], mode(shaded|studio|clay|flat|wire|normal|depth|zones|diff), lighting(studio|daylight|miami|sunset|night_neon|dramatic), ao_rays(4..32), skeleton(false), wire, bbox, grid, rulers, handles, lattice, faces, verts, ssaa, width(<=4096 w/ out, <=2048 inline), height, verbose(false)"),
         ("diff", "snapshot?|baseline?, out?, width, height -> before/after displacement heatmap vs last op or named snapshot"),
         ("batch", "commands[], atomic(true), render?, sheet?, mode?, out?"),
         ("script", "code, no_prelude(false), render?, out? (isolated Python 3 sandbox; `import karv`; 512MB, 250k karv.* calls, 120s; rolls back on error)"),
-        ("export", "path (.glb|.obj|.stl), format?, bake_pose(false) (GLB exports rest-pose + rig/skins/animations by default; bake_pose=true freezes active pose into static geometry; also exports PBR + clearcoat/sheen/IOR/emissive + baked normal/roughness maps + UVs + morph targets)"),
+        ("export", "path (.glb|.obj|.stl), format?, bake_pose(false) (GLB exports rest-pose + rig/skins/animations by default; bake_pose=true freezes active pose into static geometry; preserves imported PBR textures OR bakes procedural normal/roughness maps + UVs + morph targets)"),
+        ("import_mesh", "path (.glb|.gltf|.obj|.stl), replace(false), name?/prefix?, group?, normalize_height?|height?, scale(1.0), ground(false), center(false), rotate_deg[rx,ry,rz]?, merge_primitives(false), import_rig(true), import_animations(true), import_textures(true), bake_vertex_colors(false), split_islands(false) -> imports external 3D asset with PBR textures, UVs, morphs, skeleton & animations"),
+        ("mesh_diagnose", "part? -> topology & health report (islands, boundary holes, non-manifold edges, winding conflicts, degenerate tris, duplicate verts, signed volume / inside-out, UVs, textures, skinning, actionable warnings)"),
+        ("mesh_repair", "part?, weld(true), weld_eps?, remove_degenerate(true), fix_normals(true), fill_holes(false), max_hole_edges(64), ground(false), recenter(false) -> welds duplicate verts, removes degenerate tris, fixes face winding/orientation, caps open boundary holes via centroid fan (warns if hole loop is strongly non-planar)"),
+        ("split_islands", "part, min_tris(1), prefix?, group?, delete_source(true), weld_check(true) -> splits disconnected islands into individual editable parts preserving UVs, textures, skinning & morphs"),
+        ("bake_textures", "part?, clear_all_maps(false) -> samples albedo_tex into per-vertex colors and detaches texture map for free vertex painting/remeshing"),
     ];
     let mut map = serde_json::Map::with_capacity(entries.len());
     for &(k, v) in entries {

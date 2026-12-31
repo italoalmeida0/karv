@@ -1042,6 +1042,66 @@ pub fn boolean_meshes(
 
 /// True polygonal edge Bevel (chamfer / rounded fillet) on sharp edges (`dihedral_angle >= angle_deg`)!
 /// Offsets every face meeting sharp edges inward cleanly, connects bevel strips across every sharp edge,
+/// Weld position-coincident vertices for topological ops (`bevel`/`shell`/`decimate`) on unwelded imports (e.g. BoxTextured.glb, Fox.glb).
+pub(crate) fn weld_positions_for_topology(mesh: &Mesh) -> (Mesh, usize) {
+    let n = mesh.positions.len();
+    let diag = mesh.bbox().size().len().max(1e-4);
+    // Scale-proportional weld epsilon (no tiny 1e-4 cap that breaks cm-scale glTF imports like Fox.glb!)
+    let eps = (diag * 2e-5).max(1e-6);
+    let inv = 1.0 / eps;
+    let mut map: HashMap<(i64, i64, i64), u32> = HashMap::with_capacity(n);
+    let mut remap = vec![0u32; n];
+    let mut out = Mesh::new();
+    out.flat_shading = mesh.flat_shading;
+    for i in 0..n {
+        let p = mesh.positions[i];
+        let k = ((p.x * inv).round() as i64, (p.y * inv).round() as i64, (p.z * inv).round() as i64);
+        if let Some(&ni) = map.get(&k) {
+            remap[i] = ni;
+        } else {
+            let ni = out.add_vert(p, mesh.colors.get(i).copied().unwrap_or([0.78, 0.78, 0.78]));
+            map.insert(k, ni);
+            remap[i] = ni;
+        }
+    }
+    let has_fc = mesh.face_colors.len() == mesh.indices.len();
+    for (ti, &[a, b, c]) in mesh.indices.iter().enumerate() {
+        let (na, nb, nc) = (remap[a as usize], remap[b as usize], remap[c as usize]);
+        if na != nb && nb != nc && na != nc {
+            out.add_tri(na, nb, nc);
+            if has_fc {
+                out.face_colors.push(mesh.face_colors[ti]);
+            }
+        }
+    }
+    out.compute_normals();
+    let removed = n.saturating_sub(out.positions.len());
+    // If an unwelded split-normal mesh (like a sharp box) had 90-degree edges welded, keep flat shading so faces stay crisp!
+    if removed > 0 && !out.flat_shading && out.indices.len() <= 2048 {
+        let mut ef: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (ti, &[a, b, c]) in out.indices.iter().enumerate() {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let k = if u < v { (u, v) } else { (v, u) };
+                ef.entry(k).or_default().push(ti);
+            }
+        }
+        let mut sharp_cnt = 0usize;
+        let mut total_shared = 0usize;
+        for fs in ef.values() {
+            if fs.len() == 2 {
+                total_shared += 1;
+                if out.tri_normals[fs[0]].dot(out.tri_normals[fs[1]]) < 0.45 {
+                    sharp_cnt += 1;
+                }
+            }
+        }
+        if total_shared > 0 && sharp_cnt * 3 >= total_shared {
+            out.flat_shading = true;
+        }
+    }
+    (out, removed)
+}
+
 /// and caps corner vertices — preserving `face_colors` and watertight manifold topology!
 pub fn bevel_mesh(
     mesh: &mut Mesh,
@@ -1057,25 +1117,40 @@ pub fn bevel_mesh(
     let segs = segments.clamp(1, 4);
     let cos_thresh = angle_deg.clamp(5.0, 170.0).to_radians().cos();
     mesh.ensure_normals();
-    let has_fc = mesh.face_colors.len() == mesh.indices.len();
+    let mut has_fc = mesh.face_colors.len() == mesh.indices.len();
 
-    // Build edge -> incident faces map
-    let mut edge_faces: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
-    for (ti, &[a, b, c]) in mesh.indices.iter().enumerate() {
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            let k = if u < v { (u, v) } else { (v, u) };
-            edge_faces.entry(k).or_default().push(ti);
+    let find_sharp = |m: &Mesh| -> (HashMap<(u32, u32), Vec<usize>>, HashSet<(u32, u32)>) {
+        let mut ef: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (ti, &[a, b, c]) in m.indices.iter().enumerate() {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let k = if u < v { (u, v) } else { (v, u) };
+                ef.entry(k).or_default().push(ti);
+            }
         }
-    }
+        let mut se: HashSet<(u32, u32)> = HashSet::new();
+        for (&k, fs) in &ef {
+            if fs.len() == 2 {
+                let n0 = m.tri_normals[fs[0]];
+                let n1 = m.tri_normals[fs[1]];
+                if n0.dot(n1) < cos_thresh {
+                    se.insert(k);
+                }
+            }
+        }
+        (ef, se)
+    };
 
-    // Identify sharp edges (dihedral angle >= angle_deg)
-    let mut sharp_edges: HashSet<(u32, u32)> = HashSet::new();
-    for (&k, fs) in &edge_faces {
-        if fs.len() == 2 {
-            let n0 = mesh.tri_normals[fs[0]];
-            let n1 = mesh.tri_normals[fs[1]];
-            if n0.dot(n1) < cos_thresh {
-                sharp_edges.insert(k);
+    // Identify sharp edges (auto-weld unwelded split-normal imports like BoxTextured.glb if 0 shared sharp edges!)
+    let (mut edge_faces, mut sharp_edges) = find_sharp(mesh);
+    if sharp_edges.is_empty() && mesh.positions.len() > 3 {
+        let (welded, removed) = weld_positions_for_topology(mesh);
+        if removed > 0 {
+            let (w_ef, w_sharp) = find_sharp(&welded);
+            if !w_sharp.is_empty() {
+                *mesh = welded;
+                has_fc = mesh.face_colors.len() == mesh.indices.len();
+                edge_faces = w_ef;
+                sharp_edges = w_sharp;
             }
         }
     }
@@ -2003,7 +2078,18 @@ pub fn shell_mesh(mesh: &Mesh, thickness: f32, offset: f32) -> Result<Mesh, Stri
         return Err("shell requires non-empty mesh".into());
     }
     let thick = thickness.abs().max(1e-4);
-    let mut m = mesh.clone();
+    // Auto-weld unwelded split-normal imports so adjacent faces offset smoothly together instead of tearing apart!
+    let orig_open = count_open_edges(mesh);
+    let mut m = if orig_open > 0 {
+        let (welded, removed) = weld_positions_for_topology(mesh);
+        if removed > 0 && count_open_edges(&welded) < orig_open {
+            welded
+        } else {
+            mesh.clone()
+        }
+    } else {
+        mesh.clone()
+    };
     m.ensure_normals();
     let nv = m.positions.len();
     let nt = m.indices.len();

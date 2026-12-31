@@ -106,7 +106,7 @@ impl Vec3 {
     #[inline]
     pub fn norm(self) -> Self {
         let l = self.len();
-        if l > 1e-8 {
+        if l.is_finite() && l > 1e-18 {
             self * (1.0 / l)
         } else {
             Self::ZERO
@@ -115,7 +115,7 @@ impl Vec3 {
     #[inline]
     pub fn norm_or(self, fallback: Self) -> Self {
         let l = self.len();
-        if l > 1e-8 {
+        if l.is_finite() && l > 1e-18 {
             self * (1.0 / l)
         } else {
             fallback

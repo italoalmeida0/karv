@@ -439,6 +439,22 @@ pub fn default_char_floor_y(scene: &SceneData) -> f32 {
 /// Build a ready-to-use game rig template automatically fitted to the character's primary body cluster!
 /// Presets: `"humanoid"` | `"chibi"` | `"biped"` | `"quadruped"` | `"humanoid_fingers"` | `"chibi_fingers"`.
 /// Set `fingers = true` to include 5 articulated fingers (2 phalanges each = 20 bones) on both hands.
+/// Held weapons/long tools that bind to hands but should NOT stretch skeleton auto-fit height/center!
+fn is_held_weapon_part(name: &str, group: &str) -> bool {
+    let gl = group.to_ascii_lowercase();
+    if matches!(gl.as_str(), "weapon" | "weapons") {
+        return true;
+    }
+    let toks = extract_word_tokens(&format!("{name} {gl}"));
+    toks.iter().any(|t| matches!(
+        t.as_str(),
+        "sword" | "blade" | "spear" | "polearm" | "halberd" | "lance" | "bow" | "longbow"
+        | "crossbow" | "katana" | "saber" | "axe" | "hammer" | "dagger" | "wand" | "staff"
+        | "shield" | "weapon" | "weapons" | "gun" | "rifle" | "pistol" | "torch" | "lantern"
+        | "club" | "bat" | "wrench" | "tool" | "quiver"
+    ))
+}
+
 pub fn build_rig_template(
     scene: &SceneData,
     preset: &str,
@@ -446,7 +462,16 @@ pub fn build_rig_template(
     floor_y_opt: Option<f32>,
     fingers: bool,
 ) -> RigData {
-    let (body_parts, disconnected_parts) = detect_primary_body_parts(scene);
+    let (all_body_parts, disconnected_parts) = detect_primary_body_parts(scene);
+    // Exclude tall held weapons (spear, bow, staff, sword, polearm...) from auto-fit body height/center/arm-reach!
+    let non_weapon_body: std::collections::HashSet<String> = all_body_parts
+        .iter()
+        .filter(|name| {
+            scene.parts.get(*name).map(|p| !is_held_weapon_part(name, &p.group)).unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    let body_parts = if !non_weapon_body.is_empty() { non_weapon_body } else { all_body_parts };
     let mut char_bb = Aabb::empty();
     for name in &body_parts {
         if let Some(p) = scene.parts.get(name) {
@@ -1487,20 +1512,28 @@ pub fn auto_bind_parts(scene: &mut SceneData, mode: &str, joint_blend: f32, incl
         let toks = extract_word_tokens(&format!("{pname} {grp_low}"));
         let has_tok = |w: &str| toks.iter().any(|t| t == w);
 
-        // Rigid props/gear (backpacks, goggles, boots, buckles, collars, zippers, pockets, belts) NEVER smooth-stretch!
+        // Rigid props/gear (backpacks, goggles, boots, buckles, collars, zippers, pockets, belts, weapons, capes) NEVER smooth-stretch!
         let is_rigid_gear = matches!(
             grp_low.as_str(),
-            "pack" | "backpack" | "goggles" | "boots" | "shoes" | "hair" | "face" | "head" | "props"
+            "pack" | "backpack" | "goggles" | "boots" | "shoes" | "hair" | "face" | "head" | "props" | "weapon" | "weapons"
         ) || toks.iter().any(|t| matches!(
             t.as_str(),
             "pack" | "backpack" | "bag" | "goggle" | "goggles" | "helmet" | "hat" | "boot" | "boots"
             | "shoe" | "sole" | "belt" | "waistband" | "waist" | "wb" | "rib" | "buckle" | "zip"
             | "zipper" | "collar" | "pocket" | "button" | "badge"
+            | "sword" | "blade" | "shield" | "weapon" | "staff" | "gun" | "rifle"
+            | "spear" | "polearm" | "halberd" | "lance" | "bow" | "longbow" | "crossbow"
+            | "katana" | "saber" | "axe" | "hammer" | "dagger" | "wand"
+            | "pistol" | "torch" | "lantern" | "club" | "bat" | "wrench" | "tool" | "quiver"
+            | "cape" | "cloak"
         ));
 
-        // Decide rigid vs joint-weighted skinning (scale-invariant span threshold!)
+        // Decide rigid vs joint-weighted skinning (scale-invariant span threshold; also auto-skins unrigged continuous single-mesh imports!)
+        let straddles_center_x = bb.min.x < rig_cx - rig_h * 0.04 && bb.max.x > rig_cx + rig_h * 0.04;
+        let is_continuous_body = (primary_body.len() == 1 && span > rig_h * 0.35)
+            || (bb.size().y > rig_h * 0.55 && straddles_center_x && !is_rigid_gear);
         let want_joints = !is_rigid_gear && (mode == "joints" || mode == "smooth"
-            || (mode == "auto" && span > rig_h * 0.16 && (has_tok("body") || has_tok("torso") || has_tok("pants") || has_tok("arm") || has_tok("leg") || has_tok("jacket"))));
+            || (mode == "auto" && (is_continuous_body || (span > rig_h * 0.16 && (has_tok("body") || has_tok("torso") || has_tok("pants") || has_tok("arm") || has_tok("leg") || has_tok("jacket"))))));
 
         if want_joints {
             // Scope allowed bones by anatomical region so jacket/torso NEVER pulls with raised arms!

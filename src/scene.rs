@@ -4,6 +4,108 @@ use crate::sculpt::{LatticeCage, SurfaceHandle, compute_surface_handles};
 use crate::sdf::SdfStack;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+/// Embedded PBR image texture stored compactly as base64 PNG/JPEG in `.karv.json`
+/// and cached as decoded RGBA8 inside an `Arc` so scene clones (undo/redo/snapshots) are O(1)!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EmbeddedTexture {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub data_b64: String,
+    #[serde(skip)]
+    pub rgba: Arc<Vec<u8>>,
+}
+
+impl EmbeddedTexture {
+    pub fn from_encoded_bytes(bytes: &[u8], mime_hint: &str) -> Result<Self, String> {
+        let (w, h, rgba) = crate::io::decode_image_bytes(bytes, mime_hint)?;
+        let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+            "image/png".to_string()
+        } else if bytes.starts_with(&[0xFF, 0xD8]) {
+            "image/jpeg".to_string()
+        } else if !mime_hint.is_empty() {
+            mime_hint.to_string()
+        } else {
+            "image/png".to_string()
+        };
+        Ok(Self {
+            width: w,
+            height: h,
+            mime_type: mime,
+            data_b64: crate::io::base64_encode(bytes),
+            rgba: Arc::new(rgba),
+        })
+    }
+
+    pub fn ensure_decoded(&mut self) {
+        let need = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        if self.rgba.len() == need && need > 0 {
+            return;
+        }
+        if self.data_b64.is_empty() {
+            return;
+        }
+        if let Ok(bytes) = crate::io::base64_decode(&self.data_b64) {
+            if let Ok((w, h, rgba)) = crate::io::decode_image_bytes(&bytes, &self.mime_type) {
+                self.width = w;
+                self.height = h;
+                self.rgba = Arc::new(rgba);
+            }
+        }
+    }
+
+    pub fn encoded_bytes(&self) -> Option<Vec<u8>> {
+        if !self.data_b64.is_empty() {
+            if let Ok(b) = crate::io::base64_decode(&self.data_b64) {
+                return Some(b);
+            }
+        }
+        if !self.rgba.is_empty() && self.width > 0 && self.height > 0 {
+            return crate::io::encode_png_bytes(self.width, self.height, &self.rgba).ok();
+        }
+        None
+    }
+
+    /// Bilinear RGBA sample `[0..1]` with glTF repeat wrapping (`u, v` in `[0, 1]`, top-left origin).
+    #[inline]
+    pub fn sample_bilinear(&self, u: f32, v: f32) -> [f32; 4] {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || self.rgba.len() < w * h * 4 || !u.is_finite() || !v.is_finite() {
+            return [1.0, 1.0, 1.0, 1.0];
+        }
+        let uf = u.rem_euclid(1.0) * w as f32 - 0.5;
+        let vf = v.rem_euclid(1.0) * h as f32 - 0.5;
+        let x0 = (uf.floor() as isize).rem_euclid(w as isize) as usize;
+        let y0 = (vf.floor() as isize).rem_euclid(h as isize) as usize;
+        let x1 = (x0 + 1) % w;
+        let y1 = (y0 + 1) % h;
+        let tx = uf - uf.floor();
+        let ty = vf - vf.floor();
+        let px = &self.rgba;
+        let i00 = (y0 * w + x0) * 4;
+        let i10 = (y0 * w + x1) * 4;
+        let i01 = (y1 * w + x0) * 4;
+        let i11 = (y1 * w + x1) * 4;
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+        const INV255: f32 = 1.0 / 255.0;
+        [
+            (px[i00] as f32 * w00 + px[i10] as f32 * w10 + px[i01] as f32 * w01 + px[i11] as f32 * w11) * INV255,
+            (px[i00 + 1] as f32 * w00 + px[i10 + 1] as f32 * w10 + px[i01 + 1] as f32 * w01 + px[i11 + 1] as f32 * w11) * INV255,
+            (px[i00 + 2] as f32 * w00 + px[i10 + 2] as f32 * w10 + px[i01 + 2] as f32 * w01 + px[i11 + 2] as f32 * w11) * INV255,
+            (px[i00 + 3] as f32 * w00 + px[i10 + 3] as f32 * w10 + px[i01 + 3] as f32 * w01 + px[i11 + 3] as f32 * w11) * INV255,
+        ]
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Material {
@@ -41,6 +143,20 @@ pub struct Material {
     pub roughness_var: f32,
     #[serde(default = "default_true")]
     pub double_sided: bool,
+    /// Optional embedded texture keys in `SceneData.textures` (preserved across import/render/export!)
+    #[serde(default)]
+    pub albedo_tex: Option<String>,
+    #[serde(default)]
+    pub mr_tex: Option<String>,
+    #[serde(default)]
+    pub normal_tex: Option<String>,
+    #[serde(default)]
+    pub emissive_tex: Option<String>,
+    /// glTF 2.0 alpha mode: "OPAQUE" | "MASK" | "BLEND"
+    #[serde(default = "default_alpha_mode")]
+    pub alpha_mode: String,
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
 }
 
 fn default_mat_preset() -> String { "default".into() }
@@ -50,6 +166,8 @@ fn default_bump_scale() -> f32 { 18.0 }
 fn default_opacity() -> f32 { 1.0 }
 fn default_ior() -> f32 { 1.5 }
 fn default_true() -> bool { true }
+fn default_alpha_mode() -> String { "OPAQUE".into() }
+fn default_alpha_cutoff() -> f32 { 0.5 }
 
 impl Default for Material {
     fn default() -> Self {
@@ -70,6 +188,12 @@ impl Default for Material {
             bump_strength: 0.0,
             roughness_var: 0.0,
             double_sided: true,
+            albedo_tex: None,
+            mr_tex: None,
+            normal_tex: None,
+            emissive_tex: None,
+            alpha_mode: "OPAQUE".into(),
+            alpha_cutoff: 0.5,
         }
     }
 }
@@ -229,7 +353,7 @@ impl Material {
 
     pub fn signature_key(&self) -> String {
         format!(
-            "{}|{:.3}|{:.3}|{:.3},{:.3},{:.3}|{:.3}|{:.3}|{:.3}|{:.2}|{:.2}|{:.2}|{:.2}|{}|{:.2}|{:.2}|{:.2}|{}",
+            "{}|{:.3}|{:.3}|{:.3},{:.3},{:.3}|{:.3}|{:.3}|{:.3}|{:.2}|{:.2}|{:.2}|{:.2}|{}|{:.2}|{:.2}|{:.2}|{}|{}|{}|{}|{}|{}|{:.3}",
             self.preset,
             self.metallic,
             self.roughness,
@@ -245,8 +369,36 @@ impl Material {
             self.bump_scale,
             self.bump_strength,
             self.roughness_var,
-            self.double_sided as u8
+            self.double_sided as u8,
+            self.albedo_tex.as_deref().unwrap_or(""),
+            self.mr_tex.as_deref().unwrap_or(""),
+            self.normal_tex.as_deref().unwrap_or(""),
+            self.emissive_tex.as_deref().unwrap_or(""),
+            self.alpha_mode,
+            self.alpha_cutoff,
         )
+    }
+
+    pub fn has_textures(&self) -> bool {
+        self.albedo_tex.is_some()
+            || self.mr_tex.is_some()
+            || self.normal_tex.is_some()
+            || self.emissive_tex.is_some()
+    }
+
+    pub fn clear_textures(&mut self) {
+        if self.emissive_tex.is_some() {
+            // glTF emissiveFactor is a multiplier for emissiveTexture; clearing it must not flood the mesh solid white!
+            self.emissive = [0.0, 0.0, 0.0];
+            self.emissive_strength = 0.0;
+        }
+        if self.alpha_mode == "MASK" {
+            self.alpha_mode = "OPAQUE".into();
+        }
+        self.albedo_tex = None;
+        self.mr_tex = None;
+        self.normal_tex = None;
+        self.emissive_tex = None;
     }
 }
 
@@ -420,6 +572,8 @@ pub struct SceneData {
     #[serde(default)]
     pub animations: BTreeMap<String, AnimClip>,
     #[serde(default)]
+    pub textures: BTreeMap<String, EmbeddedTexture>,
+    #[serde(default)]
     pub approved_parts: BTreeMap<String, f32>,
     #[serde(default)]
     pub plan_stages: Vec<String>,
@@ -451,6 +605,7 @@ impl SceneData {
             rig: None,
             active_pose: BTreeMap::new(),
             animations: BTreeMap::new(),
+            textures: BTreeMap::new(),
             approved_parts: BTreeMap::new(),
             plan_stages: vec![
                 "1_measure_and_palette".into(),
@@ -463,6 +618,12 @@ impl SceneData {
             current_stage: 0,
             history: Vec::new(),
             revision: 0,
+        }
+    }
+
+    pub fn decode_textures(&mut self) {
+        for tex in self.textures.values_mut() {
+            tex.ensure_decoded();
         }
     }
 
