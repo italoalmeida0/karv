@@ -2010,6 +2010,7 @@ pub fn render_anim_video(
                 focus_dist_override: extra.focus_dist,
                 frame_index: f as u32,
                 crop_rect: None,
+                transparent_bg: false,
             };
             let rgba_slice: &[u8] = if let Some(c) = clip {
                 let anim_t = (f as f32 / fps as f32) * speed;

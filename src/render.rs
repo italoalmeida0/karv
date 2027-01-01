@@ -84,6 +84,9 @@ pub struct RenderOptions {
     pub custom_mask: Option<CachedImage>,
     pub shadow_reject: bool,
     pub render_region: Option<[f32; 4]>, // Optional normalized [x0, y0, x1, y1] sub-frame region for fast surgical renders
+    pub transparent_bg: bool,            // Straight-alpha transparent background (game inventory icons, sprites, UI cutouts)
+    pub outline_px: u32,                 // Optional anti-aliased silhouette outline radius in pixels when transparent_bg=true
+    pub outline_color: [u8; 3],          // Outline color RGB when outline_px > 0
     pub title: Option<String>,
 }
 
@@ -135,6 +138,9 @@ impl Default for RenderOptions {
             custom_mask: None,
             shadow_reject: true,
             render_region: None,
+            transparent_bg: false,
+            outline_px: 0,
+            outline_color: [16, 18, 24],
             title: None,
         }
     }
@@ -197,11 +203,16 @@ impl Framebuffer {
         if x >= 0 && y >= 0 && (x as u32) < self.w && (y as u32) < self.h {
             let p = ((y as u32 * self.w + x as u32) * 4) as usize;
             let a = alpha.clamp(0.0, 1.0);
-            let ia = 1.0 - a;
-            self.rgba[p] = (self.rgba[p] as f32 * ia + rgb[0] as f32 * a) as u8;
-            self.rgba[p + 1] = (self.rgba[p + 1] as f32 * ia + rgb[1] as f32 * a) as u8;
-            self.rgba[p + 2] = (self.rgba[p + 2] as f32 * ia + rgb[2] as f32 * a) as u8;
-            self.rgba[p + 3] = 255;
+            let da = self.rgba[p + 3] as f32 / 255.0;
+            let out_a = a + da * (1.0 - a);
+            if out_a > 1e-4 {
+                let inv = 1.0 / out_a;
+                let dw = da * (1.0 - a);
+                self.rgba[p] = ((rgb[0] as f32 * a + self.rgba[p] as f32 * dw) * inv).clamp(0.0, 255.0) as u8;
+                self.rgba[p + 1] = ((rgb[1] as f32 * a + self.rgba[p + 1] as f32 * dw) * inv).clamp(0.0, 255.0) as u8;
+                self.rgba[p + 2] = ((rgb[2] as f32 * a + self.rgba[p + 2] as f32 * dw) * inv).clamp(0.0, 255.0) as u8;
+                self.rgba[p + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
 
@@ -717,20 +728,24 @@ fn render_view(
     diff_map: Option<&BTreeMap<String, Vec<f32>>>,
 ) -> Framebuffer {
     let mut fb = Framebuffer::new(w, h, [224, 236, 246]);
-    match opts.mode {
-        RenderMode::Normal | RenderMode::Depth | RenderMode::Diff => {
-            fb.fill_vertical_gradient([28, 32, 42], [44, 50, 64]);
-        }
-        RenderMode::Wire => {
-            fb.fill_vertical_gradient([214, 224, 236], [234, 240, 246]);
-        }
-        _ => {
-            match opts.lighting.trim().to_ascii_lowercase().as_str() {
-                "daylight" | "miami" | "sun" | "outdoor" => fb.fill_vertical_gradient([92, 168, 245], [206, 232, 252]),
-                "sunset" | "golden" | "vice" => fb.fill_vertical_gradient([62, 56, 122], [244, 148, 96]),
-                "night_neon" | "neon" | "cyber" | "night" => fb.fill_vertical_gradient([8, 10, 26], [24, 16, 46]),
-                "dramatic" | "hero" | "dark" => fb.fill_vertical_gradient([20, 25, 36], [42, 46, 62]),
-                _ => fb.fill_vertical_gradient([218, 232, 245], [238, 244, 249]),
+    if opts.transparent_bg {
+        fb.rgba.fill(0);
+    } else {
+        match opts.mode {
+            RenderMode::Normal | RenderMode::Depth | RenderMode::Diff => {
+                fb.fill_vertical_gradient([28, 32, 42], [44, 50, 64]);
+            }
+            RenderMode::Wire => {
+                fb.fill_vertical_gradient([214, 224, 236], [234, 240, 246]);
+            }
+            _ => {
+                match opts.lighting.trim().to_ascii_lowercase().as_str() {
+                    "daylight" | "miami" | "sun" | "outdoor" => fb.fill_vertical_gradient([92, 168, 245], [206, 232, 252]),
+                    "sunset" | "golden" | "vice" => fb.fill_vertical_gradient([62, 56, 122], [244, 148, 96]),
+                    "night_neon" | "neon" | "cyber" | "night" => fb.fill_vertical_gradient([8, 10, 26], [24, 16, 46]),
+                    "dramatic" | "hero" | "dark" => fb.fill_vertical_gradient([20, 25, 36], [42, 46, 62]),
+                    _ => fb.fill_vertical_gradient([218, 232, 245], [238, 244, 249]),
+                }
             }
         }
     }
@@ -1335,12 +1350,17 @@ fn render_view(
                     };
                     let p4 = idx * 4;
                     if is_trans {
-                        let a = eff_alpha;
-                        let ia = 1.0 - a;
-                        fb.rgba[p4] = (fb.rgba[p4] as f32 * ia + rgb[0] as f32 * a) as u8;
-                        fb.rgba[p4 + 1] = (fb.rgba[p4 + 1] as f32 * ia + rgb[1] as f32 * a) as u8;
-                        fb.rgba[p4 + 2] = (fb.rgba[p4 + 2] as f32 * ia + rgb[2] as f32 * a) as u8;
-                        fb.rgba[p4 + 3] = 255;
+                        let a = eff_alpha.clamp(0.0, 1.0);
+                        let da = fb.rgba[p4 + 3] as f32 / 255.0;
+                        let out_a = a + da * (1.0 - a);
+                        if out_a > 1e-4 {
+                            let inv = 1.0 / out_a;
+                            let dw = da * (1.0 - a);
+                            fb.rgba[p4] = ((rgb[0] as f32 * a + fb.rgba[p4] as f32 * dw) * inv).clamp(0.0, 255.0) as u8;
+                            fb.rgba[p4 + 1] = ((rgb[1] as f32 * a + fb.rgba[p4 + 1] as f32 * dw) * inv).clamp(0.0, 255.0) as u8;
+                            fb.rgba[p4 + 2] = ((rgb[2] as f32 * a + fb.rgba[p4 + 2] as f32 * dw) * inv).clamp(0.0, 255.0) as u8;
+                            fb.rgba[p4 + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
                     } else {
                         fb.rgba[p4] = rgb[0];
                         fb.rgba[p4 + 1] = rgb[1];
@@ -1451,6 +1471,11 @@ fn render_view(
                     fb.rgba[p4 + 1] = (v as f32 * 0.97) as u8;
                     fb.rgba[p4 + 2] = (v as f32 * 0.93) as u8;
                     fb.rgba[p4 + 3] = 255;
+                } else if opts.transparent_bg {
+                    fb.rgba[p4] = 0;
+                    fb.rgba[p4 + 1] = 0;
+                    fb.rgba[p4 + 2] = 0;
+                    fb.rgba[p4 + 3] = 0;
                 } else {
                     fb.rgba[p4] = 8;
                     fb.rgba[p4 + 1] = 10;
@@ -1466,8 +1491,8 @@ fn render_view(
         draw_view_annotations(&mut fb, scene, opts, &cam, bounds, w, h);
     }
 
-    // Subtle border (skip during ref_compare/part_compare so frame edges don't bleed into anaglyph/Sobel metrics!)
-    if !opts.ref_compare && !opts.part_compare {
+    // Subtle border (skip during ref_compare/part_compare/transparent_bg so icons & comparisons have clean transparent edges!)
+    if !opts.ref_compare && !opts.part_compare && !opts.transparent_bg {
         for x in 0..w as i32 {
             fb.blend_px(x, 0, [110, 125, 145], 0.5);
             fb.blend_px(x, h as i32 - 1, [110, 125, 145], 0.5);
@@ -1561,8 +1586,8 @@ fn draw_view_annotations(fb: &mut Framebuffer, scene: &SceneData, opts: &RenderO
         fb.draw_pill_label(4, 24, &format!("{v_ax}"), [140, 230, 160], [24, 30, 40], 1);
     }
 
-    // Small world XYZ axis triad in bottom-right corner (skip during ref_compare/part_compare!)
-    if !opts.ref_compare && !opts.part_compare {
+    // Small world XYZ axis triad in bottom-right corner (skip during ref_compare/part_compare/transparent_bg!)
+    if !opts.ref_compare && !opts.part_compare && !opts.transparent_bg {
         let triad_x = w as i32 - 36;
         let triad_y = h as i32 - 42;
         let ori = cam.project(bounds.center(), w, h).unwrap_or((0.0, 0.0, 0.0));
@@ -1608,11 +1633,33 @@ fn downsample_2x(src: &Framebuffer) -> Framebuffer {
             let p2 = p0 + (src.w * 4) as usize;
             let p3 = p2 + 4;
             let dp = ((y * w + x) * 4) as usize;
-            for c in 0..3 {
-                let sum = src.rgba[p0 + c] as u32 + src.rgba[p1 + c] as u32 + src.rgba[p2 + c] as u32 + src.rgba[p3 + c] as u32;
-                dst.rgba[dp + c] = (sum / 4) as u8;
+            let a0 = src.rgba[p0 + 3] as u32;
+            let a1 = src.rgba[p1 + 3] as u32;
+            let a2 = src.rgba[p2 + 3] as u32;
+            let a3 = src.rgba[p3 + 3] as u32;
+            let a_sum = a0 + a1 + a2 + a3;
+            if a_sum == 0 {
+                dst.rgba[dp] = 0;
+                dst.rgba[dp + 1] = 0;
+                dst.rgba[dp + 2] = 0;
+                dst.rgba[dp + 3] = 0;
+            } else if a_sum == 1020 {
+                for c in 0..3 {
+                    let sum = src.rgba[p0 + c] as u32 + src.rgba[p1 + c] as u32 + src.rgba[p2 + c] as u32 + src.rgba[p3 + c] as u32;
+                    dst.rgba[dp + c] = (sum / 4) as u8;
+                }
+                dst.rgba[dp + 3] = 255;
+            } else {
+                // Coverage-weighted straight-alpha box filter: zero dark background halo on transparent silhouettes!
+                for c in 0..3 {
+                    let sum = src.rgba[p0 + c] as u32 * a0
+                        + src.rgba[p1 + c] as u32 * a1
+                        + src.rgba[p2 + c] as u32 * a2
+                        + src.rgba[p3 + c] as u32 * a3;
+                    dst.rgba[dp + c] = ((sum + a_sum / 2) / a_sum).min(255) as u8;
+                }
+                dst.rgba[dp + 3] = ((a_sum + 2) / 4).min(255) as u8;
             }
-            dst.rgba[dp + 3] = 255;
             let s0 = (y * 2 * src.w + x * 2) as usize;
             let s1 = s0 + 1;
             let s2 = s0 + src.w as usize;
@@ -2252,6 +2299,7 @@ pub fn render_scene(
                         focus_dist_override: opts.focus_dist,
                         frame_index: 0,
                         crop_rect: None,
+                        transparent_bg: false,
                     };
                     crate::pathtrace::render_pathtraced_with_bvh(
                         scene, &bvh, bounds, cam.eye, cam.target, cam.fov_deg, &pt_cfg, None,
@@ -2379,6 +2427,7 @@ pub fn render_scene(
             focus_dist_override: opts.focus_dist,
             frame_index: 0,
             crop_rect,
+            transparent_bg: opts.transparent_bg,
         };
         let rgba = crate::pathtrace::render_pathtraced(
             scene,
@@ -2422,6 +2471,9 @@ pub fn render_scene(
         };
         if crop_rect.is_none() {
             draw_scene_overlays(&mut fb, scene, opts, &pt_cam, opts.width, opts.height);
+        }
+        if opts.transparent_bg && opts.outline_px > 0 {
+            apply_alpha_outline(&mut fb, opts.outline_px, opts.outline_color);
         }
         if opts.show_labels {
             let ltag = if crop_rect.is_some() {
@@ -2469,6 +2521,7 @@ pub fn render_scene(
             opts.filter_parts.as_deref(),
             opts.show_wire,
             opts.ssaa,
+            opts.transparent_bg,
         );
         let mut fb = Framebuffer {
             w: out_w,
@@ -2502,6 +2555,9 @@ pub fn render_scene(
         };
         if crop_rect.is_none() {
             draw_scene_overlays(&mut fb, scene, opts, &studio_cam, opts.width, opts.height);
+        }
+        if opts.transparent_bg && opts.outline_px > 0 {
+            apply_alpha_outline(&mut fb, opts.outline_px, opts.outline_color);
         }
         if opts.show_labels {
             let base_tag = if opts.lighting.is_empty() || opts.lighting == "studio" {
@@ -2542,11 +2598,14 @@ pub fn render_scene(
         } else {
             render_view(scene, opts, bounds, &opts.view, opts.width, opts.height, shadow_map.as_ref(), diff_map_opt.as_ref())
         };
-        let fb = if let Some(cr) = crop_rect {
+        let mut fb = if let Some(cr) = crop_rect {
             crop_framebuffer(&full_fb, cr)
         } else {
             full_fb
         };
+        if opts.transparent_bg && opts.outline_px > 0 {
+            apply_alpha_outline(&mut fb, opts.outline_px, opts.outline_color);
+        }
         let mut meta = serde_json::json!({
             "mode": format!("{:?}", opts.mode),
             "sheet": false,
@@ -2564,6 +2623,68 @@ pub fn render_scene(
             meta["full_height"] = serde_json::json!(opts.height);
         }
         (fb, meta)
+    }
+}
+
+fn apply_alpha_outline(fb: &mut Framebuffer, radius_px: u32, col: [u8; 3]) {
+    let r = radius_px.clamp(1, 12) as i32;
+    let w = fb.w as i32;
+    let h = fb.h as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let src = fb.rgba.clone();
+    let rf = r as f32;
+    let r_outer2 = (rf + 0.85) * (rf + 0.85);
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            let o = idx * 4;
+            let fg_a = src[o + 3] as f32 / 255.0;
+            if fg_a >= 0.996 {
+                continue;
+            }
+            // Order-independent max radial coverage: symmetric outline on all 4 silhouette directions!
+            let mut out_cov = 0.0f32;
+            let y0 = (y - r - 1).max(0);
+            let y1 = (y + r + 1).min(h - 1);
+            let x0 = (x - r - 1).max(0);
+            let x1 = (x + r + 1).min(w - 1);
+            'outer: for ny in y0..=y1 {
+                let dy = (ny - y) as f32;
+                let dy2 = dy * dy;
+                if dy2 > r_outer2 { continue; }
+                let row = (ny * w) as usize;
+                for nx in x0..=x1 {
+                    let na = src[(row + nx as usize) * 4 + 3];
+                    if na == 0 { continue; }
+                    let dx = (nx - x) as f32;
+                    let d2 = dx * dx + dy2;
+                    if d2 <= r_outer2 {
+                        let cov = (rf + 0.65 - d2.sqrt()).clamp(0.0, 1.0) * (na as f32 / 255.0);
+                        if cov > out_cov {
+                            out_cov = cov;
+                            if out_cov >= 0.999 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+            if out_cov <= 1e-3 {
+                continue;
+            }
+            // Composite foreground (straight alpha) OVER outline (straight alpha)
+            let out_a = fg_a + out_cov * (1.0 - fg_a);
+            if out_a > 1e-4 {
+                let inv = 1.0 / out_a;
+                let bg_w = out_cov * (1.0 - fg_a);
+                fb.rgba[o] = ((src[o] as f32 * fg_a + col[0] as f32 * bg_w) * inv).round().clamp(0.0, 255.0) as u8;
+                fb.rgba[o + 1] = ((src[o + 1] as f32 * fg_a + col[1] as f32 * bg_w) * inv).round().clamp(0.0, 255.0) as u8;
+                fb.rgba[o + 2] = ((src[o + 2] as f32 * fg_a + col[2] as f32 * bg_w) * inv).round().clamp(0.0, 255.0) as u8;
+                fb.rgba[o + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
     }
 }
 

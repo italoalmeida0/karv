@@ -76,7 +76,7 @@ const TOPIC_DOCS: &[(&str, &str)] = &[
   bump_type (real-time 3D raytraced micro-normals + auto-baked into .glb normal/roughness PNG textures!): none, skin_pores, fabric_weave, leather_grain, wood_grain, brushed_metal, concrete, rock, carbon_fiber, asphalt, brick, water_ripples, scales.
 - paint_fill(part|parts[]|'all', color, color2, mix_mode='random'|'noise'|'height'|'radial'|'normal'|'checker', jitter=0.015..0.035, faces[]?, box_min/max?, normal_dir?).
 - paint_wear(part|'all', cavity_color, cavity_strength, edge_color, edge_strength): automatic curvature-based edge-wear + crevice grime/AO.
-- uv_unwrap(part|'all', mode='world_box'|'slope'|'roof'|'box'|'planar'|'planar_x'|'planar_y'|'planar_z'|'cylindrical'|'spherical', tile_size=1.0, uv_scale=[1,1], uv_offset=[0,0], uv_rotate_deg=0, flip_u=false, flip_v=false): seam-split zero-smear TEXCOORD_0. Use mode='world_box' for constant brick/stone density across walls, and mode='slope'/'roof' so roof shingles flow strictly downhill! Check alignment with inspect(mode='uv').
+- uv_unwrap(part|'all', mode='atlas'|'world_box'|'slope'|'roof'|'box'|'planar'|'planar_x'|'planar_y'|'planar_z'|'cylindrical'|'spherical', tile_size=1.0, uv_scale=[1,1], uv_offset=[0,0], uv_rotate_deg=0, flip_u=false, flip_v=false): seam-split zero-smear TEXCOORD_0. Use mode='atlas' for non-overlapping 6-face unique baking (tex_bake_mesh), mode='world_box' for constant brick/stone density across walls, and mode='slope'/'roof' so roof shingles flow strictly downhill! Check alignment with inspect(mode='uv').
 - uv_transform(part, uv_scale?, uv_offset?, uv_rotate_deg?, flip_u?, flip_v?): nudge/scale/rotate existing UVs in place."),
 
     ("textures", "Procedural 2D PBR Texture Studio & Image Canvas (Pure-Rust tiny-skia, 6 synchronized channels):
@@ -95,8 +95,11 @@ Workflow:
      tex_scatter(kind='blade'|'brush'|'moss_tuft'|'pebble'|'leaf'|'clover'|'circle', grid=26|count=400|centers=[[x,y,rx,ry]], wind_freq=4, wind_amp=100, colors=[...], len=[16,30], width=[4,8], height=[0.4,0.85], rough=[0.6,0.95], seed=1) -> fast Rust-side dense scattering!
    - Procedural periodic noise & pixel formula shader (runs in ~10ms in Rust — never write 512x512 pixel loops in Python!):
      tex_noise(kind='fbm'|'ridged'|'voronoi_dist'|'voronoi_edge'|'voronoi_cell'|'wood'|'weave'|'waves'|'checker'|'bricks', channel='albedo'|'height'|'rough'|'metallic'|'ao'|'emissive'|'alpha', freq, octaves, warp_amp, ramp=[...], blend, preserve_alpha=auto)
-     tex_expr(channel='albedo'|'height'|'rough'|..., expr='mix(#244c12, #729e1c, clamp(fbm(u,v,4,4,1)*1.15, 0, 1))', preserve_alpha=auto) -> auto-preserves cutout alpha on transparent canvases unless rgba()/#rrggbbaa is used! Vars: u,v,x,y,w,h,r,g,b,a,height,rough,metallic,ao; fns: fbm, ridged, voronoi_edge/dist/cell, sd_circle/box/round_box/segment, mix/lerp, smoothstep, clamp, rgb, rgba, hsl, #hex!
+     tex_expr(channel='albedo'|'height'|'rough'|..., expr='mix(#244c12, #729e1c, clamp(fbm(u,v,4,4,1)*1.15, 0, 1))', preserve_alpha=auto) -> auto-preserves cutout alpha on transparent canvases unless rgba()/#rrggbbaa is used! Vars: u,v,x,y,w,h,r,g,b,a,height,rough,metallic,ao,curv,grad_y; fns: fbm, ridged, voronoi_edge/dist/cell, sd_circle/box/round_box/segment, mix/lerp, smoothstep, clamp, rgb, rgba, hsl, #hex!
      tex_fbm(u, v, freq, octaves, seed) / tex_voronoi(u, v, freq, seed) -> scalar helpers for Python loops.
+   - 3D Mesh Baking (Substance-style smart materials on lightweight meshes!):
+     karv.uv_unwrap('chestplate', mode='atlas') -> clean non-overlapping 6-face UV atlas!
+     karv.tex_bake_mesh('armor', part='chestplate', ao_rays=24, padding=8) -> bakes raytraced 3D Ambient Occlusion (into ao), welded 3D Curvature (curv: 0.5 flat, >0.5 convex edge, <0.5 concave crevice), and vertical height gradient (grad_y: 0..1) into UV space! Immediately powers tex_expr ('curv', 'grad_y', 'ao') and upgrades tex_filter('edge_wear' / 'cavity_tint')!
    - Clipping, layers & filters:
      tex_clip / tex_unclip, tex_transform / tex_pop_transform / tex_reset_transform, tex_layer_begin / tex_layer_end(opacity, blend, blur),
      tex_filter(filter='blur'|'sharpen'|'invert'|'levels'|'hsv'|'grain'|'edge_wear'|'cavity_tint', channel, radius, strength, color).
@@ -111,8 +114,9 @@ Workflow:
    karv.tex_uv_guide('head', size=512, out='head_uv.png') -> wireframe guide for UV-exact painting!"),
 
     ("lighting", "Inspection, Studio Raytracer, Monte Carlo Path Tracer & Physical Lighting:
-- inspect(mode='shaded'|'toon'|'studio'|'pathtrace'|'clay'|'flat'|'wire'|'normal'|'depth'|'zones'|'diff', sheet=bool, view='hero'|'front'|'back'|'left'|'right'|'top'|'angle'|'ref', yaw?, pitch?, fov_deg?, target?, dist?, region=[x0,y0,x1,y1]?, samples=32, bounces=5, denoise=true, exposure?, aperture?, focus_dist?, zoom_part?, zoom_box?, only_part?, parts[]?, exclude_groups[]?, skeleton=bool, width, height, out?).
+- inspect(mode='shaded'|'toon'|'studio'|'pathtrace'|'clay'|'flat'|'wire'|'normal'|'depth'|'zones'|'diff', sheet=bool, view='hero'|'front'|'back'|'left'|'right'|'top'|'angle'|'ref', yaw?, pitch?, fov_deg?, target?, dist?, region=[x0,y0,x1,y1]?, transparent_bg=false, outline_px=0, outline_color='#101218', samples=32, bounces=5, denoise=true, exposure?, aperture?, focus_dist?, zoom_part?, zoom_box?, only_part?, parts[]?, exclude_groups[]?, skeleton=bool, width, height, out?).
   TIP: Pass region=[x0,y0,x1,y1] (normalized 0..1 or pixels) to render only a small sub-frame crop at full camera density (5-15x faster surgical 64SPP pathtrace checks!).
+  TIP: Pass transparent_bg=True (plus optional outline_px=2, outline_color='#141820') to render clean straight-alpha transparent PNGs for game inventory icons, UI cards, and sprites (works in pathtrace, studio, shaded, toon).
 - Cel/Anime Toon Renderer (mode='toon'): crisp 2-tone cel shading with chromatic colored shadows (rosy skin, cool lavender white cloth, deep indigo darks), anime shine band, Fresnel rim, and constant-pixel tinted ink outline — works in inspect, anim_sheet, and anim_video!
 - Monte Carlo Path Tracer (mode='pathtrace'): full multi-bounce GI, GGX VNDF, NEE + Veach MIS, physical glass/water Snell refraction + Beer-Lambert absorption, thin-lens DoF, SVGF wavelet + temporal denoiser, AgX-neutral tone map.
 - Custom physical lighting for pathtrace: light_add(name, kind='area'|'disk'|'point'|'sun', pos, target?, color?, intensity, size, height?, visible?), light_list(), light_delete(name), light_clear(), set_environment(env_top?, env_bot?, env_strength?, floor_enabled?, floor_y?, floor_color?, floor_roughness?, floor_metallic?, exposure?, aperture?, focus_dist?).
@@ -136,6 +140,8 @@ Workflow:
   rig_bind_part(part|parts[]|group, bone) OR rig_auto_bind(mode='rigid'|'auto', only_unbound=false, floating_parts[]?).
 - Tier 2 (Smooth skinning focused at joints — shoulder/elbow/hip/knee/neck/waist for continuous meshes):
   rig_skin_part(part, mode='joints'|'smooth', joint_radius=0.18, bones[]?) + surgical rig_set_weights(part, bone, verts[]|center+radius, weight).
+- Modular Equipment / Clothing Weight Transfer (armor, tunics, capes sharing a base body rig):
+  rig_transfer_weights(part|parts[]|group, source='body'|sources[]|source_group?, k=6, smooth_iters=2, max_dist?) transfers smooth skin weights from a rigged body mesh onto modular gear with normal-aware proximity and seam-safe smoothing.
 - Verify visually: inspect(skeleton=true) draws posed bones & joints on top of mesh (works in shaded & studio).
 - Posing: pose_set(bone, rot_deg, pos?, scale? | poses:{...}), pose_reset()."),
 
@@ -313,7 +319,7 @@ pub fn schema_json() -> Value {
         ("shell", "part, thickness(0.02), offset(0.0; -1 inward..+1 outward) -> solidifies thin panels with stitched rim"),
         ("inset_extrude", "part, faces[]? | (dir[x,y,z]?, angle_deg(35), center?, radius?), inset(0.15), extrude(0.04), individual(false)"),
         ("array", "part, to?, count(4; 1..256), offset[dx,dy,dz]?, rotate_deg[rx,ry,rz]?, radial_axis('x'|'y'|'z')?, radial_center[x,y,z]?, radial_angle_deg(360)"),
-        ("uv_unwrap", "part|parts[]|group|'all', mode('world_box'|'slope'|'roof'|'box'|'planar'|'planar_x'|'planar_y'|'planar_z'|'cylindrical'|'spherical'), tile_size(1.0), uv_scale[su,sv]|scale(1.0), uv_offset[ou,ov], uv_rotate_deg(0), flip_u(false), flip_v(false) -> seam-split zero-smear TEXCOORD_0"),
+        ("uv_unwrap", "part|parts[]|group|'all', mode('atlas'|'world_box'|'slope'|'roof'|'box'|'planar'|'planar_x'|'planar_y'|'planar_z'|'cylindrical'|'spherical'), tile_size(1.0), uv_scale[su,sv]|scale(1.0), uv_offset[ou,ov], uv_rotate_deg(0), flip_u(false), flip_v(false) -> seam-split zero-smear TEXCOORD_0"),
         ("uv_transform", "part|parts[]|group|'all', uv_scale[su,sv]|scale, uv_offset[ou,ov], uv_rotate_deg, flip_u, flip_v -> transforms existing UVs in place"),
         ("tex_new", "name, size(512) | width+height (16..2048), tile(true), bg('#1f242e'), alpha(1.0), bg_height(0.05), rough(0.78), metallic(0.0), emissive? -> creates 6-channel PBR texture canvas"),
         ("tex_load", "name, path(.png|.jpg), channel('albedo'|'normal'|'height'|'rough'|'metallic'|'orm'|'ao'|'emissive'), tile(true) -> loads external PNG/JPG into a texture set"),
@@ -343,6 +349,7 @@ pub fn schema_json() -> Value {
         ("tex_expr", "name, channel('albedo'|'height'|'rough'|'metallic'|'ao'|'emissive'|'alpha'), expr('...'), blend('replace'), alpha(1.0), preserve_alpha?(auto-true on cutout albedo canvases unless rgba()/#rrggbbaa is used) -> fast compiled Rust per-pixel math/noise/SDF shader"),
         ("tex_filter", "name, filter('blur'|'sharpen'|'invert'|'levels'|'hsv'|'grain'|'edge_wear'|'cavity_tint'), channel('albedo'|'height'|'rough'|'metallic'|'ao'), radius, strength, min, max, gamma, hue, sat, light, color, freq, seed"),
         ("tex_bake", "name, normal_strength(2.5), normal_format('opengl'|'directx'), smooth_height(1), ao_strength(0.55), ao_radius(5), ao_to_albedo(0.0), micro_grain(0.0), alpha_bleed(8) -> bakes Scharr Normal Map, Height AO, ORM, cutout alpha-bleed edge padding & registers into scene"),
+        ("tex_bake_mesh", "name, part|parts[]|group, ao_rays(24), ao_dist?, self_only(false), write_ao(true), curvature_channel?, gradient_channel?, padding(8), curvature_contrast(1.0), seed(1) -> bakes 3D raytraced AO, welded mesh curvature (curv) & vertical gradient (grad_y) into UV space for smart materials"),
         ("tex_inspect", "name, view('sheet'|'lit'|'albedo'|'normal'|'height'|'rough'|'metallic'|'ao'|'emissive'), tile_2x2(true), light('sun'|'torch'|'moon'|'magic'), light_pos[0.35,0.28,0.28], spec(0.38), normal_strength?, size(384), out? -> 4-panel diagnostic PNG + seam_error"),
         ("tex_apply", "name, part|parts[]|group, normal_scale(1.0), roughness_scale|roughness(1.0; MULTIPLIER on canvas ORM roughness map — leave 1.0 to use painted roughness directly!), metallic_scale|metallic(1.0; MULTIPLIER on ORM metallic map), emissive_strength(1.2), alpha_mode?, tint?, keep_vertex_color(false), uv_mode?, tile_size(1.0), uv_scale?, uv_offset?, uv_rotate_deg?, flip_u?, flip_v?, render? -> binds PBR texture set to 3D mesh(es)"),
         ("tex_export", "name, dir?+prefix?+maps[]? | path+map?, size?, normal_format('opengl'|'directx')? -> exports standalone PNGs (albedo, normal, roughness, height, metallic, ao, orm, emissive)"),
@@ -364,6 +371,7 @@ pub fn schema_json() -> Value {
         ("rig_bind_part", "part|parts[]|group, bone('' to unbind) -> rigid per-part attachment"),
         ("rig_auto_bind", "mode('rigid'|'auto'), joint_blend(0.14), include_base(false), only_unbound(false), floating_parts[]? -> semantic + spatial auto-binding"),
         ("rig_skin_part", "part, mode('joints'|'smooth'), joint_radius(0.18), bones[]? -> smooth skinning weights (JOINTS_0/WEIGHTS_0)"),
+        ("rig_transfer_weights", "part|parts[]|group, source?|sources[]?|source_group?, k(6), smooth_iters(2), max_dist? -> transfers smooth skin weights from rigged body/source parts onto modular armor/clothing (seam-safe)"),
         ("rig_set_weights", "part, bone, verts[]? | (center+radius), weight(1.0)"),
         ("pose_set", "bone+rot_deg/pos/scale OR poses:{'bone':{'rot_deg':[...]}}, clear(false)"),
         ("pose_reset", "no args -> clears active pose back to rest"),
@@ -388,7 +396,9 @@ pub fn schema_json() -> Value {
         ("transform", "part, translate|delta|offset[dx,dy,dz], rotate_deg|rot[rx,ry,rz], scale[sx,sy,sz]|scalar"),
         ("recolor", "part, color"),
         ("subdivide", "part, levels(1), smooth(true), crease_angle_deg? (preserves sharp creases + face_colors + skin weights)"),
-        ("decimate", "part, target_tris(200)"),
+        ("decimate", "part, target_tris(200) -> QEM simplification preserving UVs, textures & skin weights"),
+        ("make_lods", "part?|parts[]?|group?, ratios([1.0,0.5,0.2]), out_dir?, prefix?, tex_max_sizes?, keep_in_scene?, export_glb? -> generates multi-level LODs preserving UVs, textures, rig & skinning + optional downscaled LOD GLB export"),
+        ("game_budget", "part?|parts[]?|group? -> reports tris, verts, unique materials/draw calls, texture count, estimated RGBA/BC7 VRAM MB, tier & optimization hints"),
         ("move_verts", "part, ids[], delta[dx,dy,dz], sym_x(bool)"),
         ("conform", "part, target, mode(decal|project|closest), dir([0,0,-1]), surface_offset|offset(scalar), strength(1.0)"),
         ("conform_group", "parts[], target, dir([0,0,-1]), surface_offset|offset(scalar), layer_step"),

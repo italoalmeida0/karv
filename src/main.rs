@@ -1716,4 +1716,259 @@ mod tests {
             "cmd": "inspect", "mode": "pathtrace", "region": [0.5, 0.5, 0.5, 0.8]
         })).is_err());
     }
+
+    #[test]
+    fn test_gamedev_transparent_icons_weight_transfer_mesh_bake_and_lods() {
+        let mut st = test_state("gamedev_suite");
+
+        let decode_rgba = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let dec = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = dec.read_info().unwrap();
+            let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut buf).unwrap();
+            assert_eq!(info.color_type, png::ColorType::Rgba, "expected RGBA PNG");
+            buf.truncate((info.width * info.height * 4) as usize);
+            (info.width, info.height, buf)
+        };
+
+        // 1) Transparent-background PNG icons + optional silhouette outline across pathtrace, studio & shaded!
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "gem_icon", "shape": "sphere", "size": [0.8, 0.8, 0.8], "color": "#e8a832"
+        })).unwrap();
+        for mode in ["pathtrace", "studio", "shaded"] {
+            let r = engine::execute(&mut st, &json!({
+                "cmd": "inspect", "mode": mode, "view": "front",
+                "transparent_bg": true, "width": 200, "height": 200, "samples": 4, "ao_rays": 4, "ssaa": true
+            })).unwrap();
+            let (w, h, rgba) = decode_rgba(r.png_bytes.as_ref().unwrap());
+            assert_eq!((w, h), (200, 200));
+            let corner_a = rgba[(2 * 200 + 2) * 4 + 3];
+            let center_a = rgba[(100 * 200 + 100) * 4 + 3];
+            assert_eq!(corner_a, 0, "{mode} transparent_bg corner must have alpha=0");
+            assert_eq!(center_a, 255, "{mode} transparent_bg center must have alpha=255");
+        }
+        let r_out = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "shaded", "view": "front",
+            "transparent_bg": true, "outline_px": 3, "outline_color": "#ff2020",
+            "width": 200, "height": 200
+        })).unwrap();
+        let (_, _, out_rgba) = decode_rgba(r_out.png_bytes.as_ref().unwrap());
+        assert_eq!(out_rgba[(2 * 200 + 2) * 4 + 3], 0, "far corner must stay transparent with outline_px");
+        let red_outline_px = out_rgba.chunks_exact(4).filter(|px| px[3] > 180 && px[0] > 200 && px[1] < 80 && px[2] < 80).count();
+        assert!(red_outline_px > 50, "outline_px=3 must paint crisp red outline pixels around silhouette (got {red_outline_px})");
+
+        // 2) Modular equipment rig_transfer_weights (seam-safe smooth weights + rigid source support!)
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "modular_rig" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "torso", "shape": "cylinder",
+            "r_bot": 0.20, "r_top": 0.22, "height": 0.70, "sides": 16, "rings": 8, "pos": [0.0, 1.15, 0.0], "group": "body"
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "legs", "shape": "cylinder",
+            "r_bot": 0.16, "r_top": 0.18, "height": 0.80, "sides": 12, "rings": 6, "pos": [0.0, 0.40, 0.0], "group": "body"
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "head", "shape": "sphere",
+            "size": [0.28, 0.30, 0.28], "pos": [0.0, 1.68, 0.0], "group": "body"
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_template", "preset": "humanoid", "auto_fit": true })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_skin_part", "part": "torso", "mode": "smooth" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_bind_part", "part": "head", "bone": "head" })).unwrap();
+
+        // Create modular chestplate + modular helmet (unwrapped with UV seam!) and transfer weights from body!
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "armor_chest", "shape": "cylinder",
+            "r_bot": 0.22, "r_top": 0.24, "height": 0.62, "sides": 18, "rings": 6, "pos": [0.0, 1.15, 0.0], "group": "armor"
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "armor_chest", "mode": "cylindrical" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "helm", "shape": "sphere",
+            "size": [0.32, 0.32, 0.32], "pos": [0.0, 1.68, 0.0], "group": "armor"
+        })).unwrap();
+
+        let tr_c = engine::execute(&mut st, &json!({
+            "cmd": "rig_transfer_weights", "part": "armor_chest", "source": "torso", "k": 6, "smooth_iters": 2
+        })).unwrap();
+        assert_eq!(tr_c.json["ok"], json!(true));
+        assert!(tr_c.json["transferred_verts"].as_u64().unwrap() > 50);
+        let ac = &st.scene.parts["armor_chest"].mesh;
+        assert_eq!(ac.skin_weights.len(), ac.positions.len());
+        for w in &ac.skin_weights {
+            let s: f32 = w.iter().sum();
+            assert!((s - 1.0).abs() < 1e-3, "transferred skin weights must sum to 1.0 (got {s})");
+        }
+        // Transferring from a rigidly-bound part ("head") must also work!
+        let tr_h = engine::execute(&mut st, &json!({
+            "cmd": "rig_transfer_weights", "part": "helm", "source": "head"
+        })).unwrap();
+        assert_eq!(tr_h.json["ok"], json!(true));
+        assert_eq!(tr_h.json["bones_used"], json!(["head"]));
+
+        // 3) 3D Mesh Baking (tex_bake_mesh: raytraced AO + welded Curvature + Vertical Gradient -> smart material!)
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "bake_3d" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "chest", "shape": "box", "size": [1.0, 0.8, 0.6], "segs": 4, "pos": [0.0, 0.4, 0.0]
+        })).unwrap();
+        // Add a lid/collar resting on top of the chest to cast real cross-part 3D AO into the seam!
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "collar", "shape": "box", "size": [1.08, 0.14, 0.68], "pos": [0.0, 0.87, 0.0]
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "chest", "mode": "atlas" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "chest_mat", "size": 128, "tile": false, "bg": "#5a4228" })).unwrap();
+        let bm = engine::execute(&mut st, &json!({
+            "cmd": "tex_bake_mesh", "name": "chest_mat", "part": "chest", "ao_rays": 16, "padding": 6
+        })).unwrap();
+        assert_eq!(bm.json["ok"], json!(true));
+        assert!(bm.json["covered_pct"].as_f64().unwrap() > 40.0);
+        assert!(bm.json["uv_overlap_pct"].as_f64().unwrap() < 5.0, "atlas UV mode must be non-overlapping (got {}%)", bm.json["uv_overlap_pct"]);
+        assert!(bm.json["ao_min"].as_f64().unwrap() < 0.25, "raytraced 3D AO must detect deeply occluded top under collar (ao_min={})", bm.json["ao_min"]);
+        assert!(bm.json["ao_max"].as_f64().unwrap() > 0.90, "exposed chest faces must have high AO");
+        assert!(bm.json["curv_max"].as_f64().unwrap() > 0.55, "box edges must have convex curvature > 0.55 (curv_max={})", bm.json["curv_max"]);
+
+        // Smart material formula using ao + curv + grad_y + edge_wear filter!
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_expr", "name": "chest_mat", "channel": "albedo",
+            "expr": "mix(#261c14, #8c6a44, 0.25 + 0.75 * grad_y) * (0.45 + 0.55 * ao) + max(0, curv - 0.52) * 0.45"
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_filter", "name": "chest_mat", "filter": "edge_wear", "strength": 0.3 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_apply", "name": "chest_mat", "part": "chest" })).unwrap();
+
+        // 4) UV + skin-preserving QEM decimate, game_budget & multi-level make_lods with GLB texture downscaling!
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "hero_orb", "shape": "sphere", "size": [1.0, 1.0, 1.0], "segs": 24 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "hero_orb", "mode": "spherical" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "orb_tex", "size": 256, "bg": "#336699" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_noise", "name": "orb_tex", "kind": "fbm", "channel": "albedo", "freq": 6, "ramp": ["#224466", "#88ccff"] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_apply", "name": "orb_tex", "part": "hero_orb" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_template", "preset": "biped", "auto_fit": true })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_skin_part", "part": "hero_orb", "mode": "smooth" })).unwrap();
+
+        let bud = engine::execute(&mut st, &json!({ "cmd": "game_budget" })).unwrap();
+        assert_eq!(bud.json["ok"], json!(true));
+        assert!(bud.json["total_tris"].as_u64().unwrap() > 400);
+        assert!(bud.json["texture_count"].as_u64().unwrap() >= 3);
+        assert!(bud.json["est_vram_rgba_mb"].as_f64().unwrap() > 0.0);
+
+        let lod_dir = st.projects_dir.join("lods_out");
+        let lods = engine::execute(&mut st, &json!({
+            "cmd": "make_lods", "part": "hero_orb",
+            "ratios": [1.0, 0.5, 0.2],
+            "out_dir": lod_dir.to_string_lossy(),
+            "prefix": "orb",
+            "tex_max_sizes": [256, 128, 64],
+            "keep_in_scene": true
+        })).unwrap();
+        assert_eq!(lods.json["ok"], json!(true));
+        let arr = lods.json["lods"].as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        let t0 = arr[0]["tris"].as_u64().unwrap();
+        let t1 = arr[1]["tris"].as_u64().unwrap();
+        let t2 = arr[2]["tris"].as_u64().unwrap();
+        assert!(t0 > t1 && t1 > t2, "LOD tris must strictly decrease ({t0} > {t1} > {t2})");
+        let b0 = arr[0]["glb_bytes"].as_u64().unwrap();
+        let b2 = arr[2]["glb_bytes"].as_u64().unwrap();
+        assert!(b2 < b0, "LOD2 GLB with downscaled textures must be smaller than LOD0 ({b2} < {b0})");
+        // Verify LOD1 mesh kept BOTH UVs and skinning intact!
+        let l1 = &st.scene.parts["hero_orb_lod1"];
+        assert_eq!(l1.mesh.uvs.len(), l1.mesh.positions.len(), "LOD1 must preserve UVs");
+        assert_eq!(l1.mesh.skin_weights.len(), l1.mesh.positions.len(), "LOD1 must preserve skin weights");
+        assert!(l1.material.albedo_tex.is_some(), "LOD1 must keep PBR texture bindings");
+
+        // Verify direct decimate ALSO preserves UVs & textures WITHOUT squaring vertex colors (P0 #1)!
+        let dec = engine::execute(&mut st, &json!({ "cmd": "decimate", "part": "hero_orb", "target_tris": 300 })).unwrap();
+        assert_eq!(dec.json["uvs_preserved"], json!(true));
+        assert!(st.scene.parts["hero_orb"].material.albedo_tex.is_some());
+        assert_eq!(st.scene.parts["hero_orb"].mesh.uvs.len(), st.scene.parts["hero_orb"].mesh.positions.len());
+        assert!(st.scene.parts["hero_orb"].mesh.colors.iter().all(|c| c[0] > 0.99 && c[1] > 0.99 && c[2] > 0.99),
+            "decimate must NOT bake albedo_tex into vertex colors while keeping albedo_tex (no double-darkening!)");
+    }
+
+    #[test]
+    fn test_gamedev_audit_p0_p1_regressions() {
+        let mut st = test_state("gamedev_audit");
+
+        // P0 #3: make_lods on UNTEXTURED rigged mesh with duplicate seam verts must preserve skin weights!
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "raw_limb", "shape": "cylinder",
+            "r_bot": 0.15, "r_top": 0.15, "height": 1.2, "sides": 16, "rings": 8, "pos": [0.0, 0.6, 0.0]
+        })).unwrap();
+        // Force an un-welded duplicate position seam while leaving UVs empty (triggers weld_positions_for_topology!)
+        {
+            let m = &mut st.scene.parts.get_mut("raw_limb").unwrap().mesh;
+            m.uvs.clear();
+            let dup_i = m.positions.len() as u32;
+            m.positions.push(m.positions[0]);
+            m.normals.push(m.normals[0]);
+            m.colors.push(m.colors[0]);
+            if let Some(t) = m.indices.first_mut() {
+                if t[0] == 0 { t[0] = dup_i; }
+            }
+        }
+        engine::execute(&mut st, &json!({ "cmd": "rig_template", "preset": "biped", "auto_fit": true })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_skin_part", "part": "raw_limb", "mode": "smooth" })).unwrap();
+        // Also lock raw_limb to verify P1 #9 (make_lods + game_budget work on locked hero parts!)
+        engine::execute(&mut st, &json!({ "cmd": "lock_part", "part": "raw_limb", "locked": true })).unwrap();
+        let bud = engine::execute(&mut st, &json!({ "cmd": "game_budget", "part": "raw_limb" })).unwrap();
+        assert_eq!(bud.json["ok"], json!(true));
+        let lods = engine::execute(&mut st, &json!({
+            "cmd": "make_lods", "part": "raw_limb", "ratios": [0.5], "keep_in_scene": true
+        })).unwrap();
+        assert_eq!(lods.json["ok"], json!(true));
+        let lod0_part = &st.scene.parts["raw_limb_lod0"];
+        assert_eq!(lod0_part.name, "raw_limb_lod0", "staged LOD part must update part.name");
+        assert!(!lod0_part.locked, "LOD copy must not inherit lock");
+        assert_eq!(lod0_part.mesh.skin_weights.len(), lod0_part.mesh.positions.len(), "untextured rigged LOD must preserve skin weights!");
+
+        // P0 #4 + P1 #10 & #11: mm-scale (1800-unit) rig_transfer_weights must NOT underflow to bone 0, and bad source_group must fail atomically!
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "mm_rig" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "big_body", "shape": "cylinder",
+            "r_bot": 200.0, "r_top": 200.0, "height": 1800.0, "sides": 12, "rings": 6, "pos": [0.0, 900.0, 0.0], "group": "body"
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "big_armor", "shape": "cylinder",
+            "r_bot": 240.0, "r_top": 240.0, "height": 600.0, "sides": 12, "rings": 4, "pos": [0.0, 1400.0, 0.0], "group": "gear"
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_add_bone", "name": "root", "head": [0.0, 0.0, 0.0], "tail": [0.0, 800.0, 0.0] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_add_bone", "name": "chest", "parent": "root", "head": [0.0, 800.0, 0.0], "tail": [0.0, 1800.0, 0.0] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_bind_part", "part": "big_body", "bone": "chest" })).unwrap();
+
+        let rev_before = st.scene.revision;
+        let undo_before = st.undo_stack.len();
+        assert!(engine::execute(&mut st, &json!({
+            "cmd": "rig_transfer_weights", "part": "big_armor", "source_group": "nonexistent_group"
+        })).is_err(), "empty explicit source_group must fail cleanly");
+        assert_eq!(st.scene.revision, rev_before, "failed rig_transfer_weights must not bump revision");
+        assert_eq!(st.undo_stack.len(), undo_before, "failed rig_transfer_weights must not mutate undo_stack");
+
+        let mm_ok = engine::execute(&mut st, &json!({
+            "cmd": "rig_transfer_weights", "part": "big_armor", "source": "big_body"
+        })).unwrap();
+        assert_eq!(mm_ok.json["bones_used"], json!(["chest"]), "mm-scale IDW must transfer bone 'chest' without underflowing to bone 0!");
+
+        // P0 #5: Symmetric outline coverage across top/bottom/left/right on transparent sphere icon
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "sym_icon" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "orb", "shape": "sphere", "size": [1.0, 1.0, 1.0], "color": "#44cc88" })).unwrap();
+        let r = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "shaded", "view": "front", "ssaa": true,
+            "transparent_bg": true, "outline_px": 3.0, "outline_color": "#ff1010", "width": 200, "height": 200
+        })).unwrap();
+        let dec = png::Decoder::new(std::io::Cursor::new(r.png_bytes.as_ref().unwrap()));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let (w, h) = (info.width as usize, info.height as usize);
+        let mut top_red = 0usize;
+        let mut bot_red = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                if buf[o + 3] > 200 && buf[o] > 200 && buf[o + 1] < 80 {
+                    if y < h / 2 { top_red += 1; } else { bot_red += 1; }
+                }
+            }
+        }
+        assert!(top_red > 30 && bot_red > 30, "outline must be strong on both top ({top_red}) and bottom ({bot_red})");
+        let ratio = top_red as f32 / bot_red.max(1) as f32;
+        assert!(ratio > 0.75 && ratio < 1.33, "outline must be symmetric top vs bottom (top={top_red}, bot={bot_red})");
+    }
 }

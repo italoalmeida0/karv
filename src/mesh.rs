@@ -998,11 +998,17 @@ impl Mesh {
 
     /// Quadric Error Metrics (QEM) curvature-preserving low-poly decimation.
     /// Keeps silhouettes & sharp creases intact while drastically lowering triangle count.
+    /// Preserves vertex colors, UVs (seam-safe), and skeletal skin weights across every collapse!
     pub fn decimate_qem(&mut self, target_tris: usize) {
         let target_tris = target_tris.max(4);
         if self.indices.len() <= target_tris {
             return;
         }
+        if self.uvs.len() == self.positions.len() && (self.uv_periodic_u || self.uv_periodic_v) {
+            self.resolve_periodic_uvs();
+        }
+        let has_uvs = self.uvs.len() == self.positions.len();
+        let has_skin = self.skin_joints.len() == self.positions.len() && self.skin_weights.len() == self.positions.len();
         // Symmetric 4x4 matrix stored as 10 f64s:
         // [0]=a2, [1]=ab, [2]=ac, [3]=ad, [4]=b2, [5]=bc, [6]=bd, [7]=c2, [8]=cd, [9]=d2
         #[derive(Clone, Copy, Default)]
@@ -1201,24 +1207,53 @@ impl Mesh {
             ei = ej;
         }
 
+        // Detect UV-seam twin vertices (coincident 3D positions belonging to split UV islands) so QEM never rips cracks/T-junctions!
+        let mut is_seam_v = vec![false; nv];
+        if has_uvs {
+            let q_inv = 1.0 / (diag * 1e-4).max(1e-5);
+            let mut pos_cnt: HashMap<(i64, i64, i64), u32> = HashMap::with_capacity(nv);
+            for &p in &self.positions {
+                let k = ((p.x * q_inv).round() as i64, (p.y * q_inv).round() as i64, (p.z * q_inv).round() as i64);
+                *pos_cnt.entry(k).or_insert(0) += 1;
+            }
+            for (i, &p) in self.positions.iter().enumerate() {
+                let k = ((p.x * q_inv).round() as i64, (p.y * q_inv).round() as i64, (p.z * q_inv).round() as i64);
+                if pos_cnt.get(&k).copied().unwrap_or(0) > 1 {
+                    is_seam_v[i] = true;
+                }
+            }
+        }
+
         let mut alive_v = vec![true; nv];
         let mut ver = vec![0u32; nv];
         let mut heap = BinaryHeap::with_capacity(unique_edges.len() * 2);
 
         // Edge-length & valence tie-breaker (scale-normalized by diag^2): prevents zero-cost planar "star hub" blowup!
         let inv_diag2 = 1.0 / (diag2 as f64).max(1e-18);
-        let eval_edge = |quads: &[Quad], positions: &[Vec3], v_tris: &[Vec<usize>], u: usize, v: usize| -> (Vec3, f64) {
+        let eval_edge = |quads: &[Quad], positions: &[Vec3], v_tris: &[Vec<usize>], is_seam_v: &[bool], u: usize, v: usize| -> Option<(Vec3, f64)> {
+            // Never collapse one side of a UV seam independently of its coincident twin on the adjacent UV island!
+            if is_seam_v[u] && is_seam_v[v] {
+                return None;
+            }
             let q = quads[u].add(quads[v]);
             let (pu, pv) = (positions[u], positions[v]);
-            let (pos, raw_cost) = q.solve_optimal(pu, pv);
+            // Pin interior-to-seam collapses exactly onto the seam vertex's 3D position so coincident twins stay sealed!
+            let (pos, raw_cost) = if is_seam_v[u] {
+                (pu, q.eval(pu).max(0.0))
+            } else if is_seam_v[v] {
+                (pv, q.eval(pv).max(0.0))
+            } else {
+                q.solve_optimal(pu, pv)
+            };
             let elen2 = (pu - pv).len_sq() as f64 * inv_diag2;
             let deg_pen = 1.0 + 0.15 * ((v_tris[u].len() + v_tris[v].len()) as f64);
-            (pos, raw_cost + 1e-10 * elen2 * deg_pen)
+            Some((pos, raw_cost + 1e-10 * elen2 * deg_pen))
         };
 
         for &(u, v) in &unique_edges {
-            let (pos, cost) = eval_edge(&quads, &self.positions, &v_tris, u as usize, v as usize);
-            heap.push(Entry { cost, u, v, ver_u: 0, ver_v: 0, pos });
+            if let Some((pos, cost)) = eval_edge(&quads, &self.positions, &v_tris, &is_seam_v, u as usize, v as usize) {
+                heap.push(Entry { cost, u, v, ver_u: 0, ver_v: 0, pos });
+            }
         }
 
         // O(1) stamp arrays & hoisted scratch buffers (0 heap allocations per edge pop!)
@@ -1232,7 +1267,7 @@ impl Mesh {
         while live_tri_count > target_tris {
             let Some(e) = heap.pop() else { break };
             let (u, v) = (e.u as usize, e.v as usize);
-            if !alive_v[u] || !alive_v[v] || ver[u] != e.ver_u || ver[v] != e.ver_v {
+            if !alive_v[u] || !alive_v[v] || ver[u] != e.ver_u || ver[v] != e.ver_v || (is_seam_v[u] && is_seam_v[v]) {
                 continue;
             }
 
@@ -1350,16 +1385,73 @@ impl Mesh {
                 continue;
             }
 
-            // Blend vertex color by distance to old positions
+            // Blend vertex color, UVs, and skeletal skin weights by distance to old positions (pin exact seam attributes!)
             let du = self.positions[u].dist(e.pos);
             let dv = self.positions[v].dist(e.pos);
-            let wt = if du + dv > 1e-6 { dv / (du + dv) } else { 0.5 };
+            let min_eps = (diag * 1e-7).max(1e-12);
+            let wt = if is_seam_v[u] {
+                1.0
+            } else if is_seam_v[v] {
+                0.0
+            } else if du + dv > min_eps {
+                dv / (du + dv)
+            } else {
+                0.5
+            };
+            let iv = 1.0 - wt;
             for ch in 0..3 {
-                self.colors[u][ch] = self.colors[u][ch] * wt + self.colors[v][ch] * (1.0 - wt);
+                self.colors[u][ch] = self.colors[u][ch] * wt + self.colors[v][ch] * iv;
+            }
+            if has_uvs {
+                self.uvs[u][0] = self.uvs[u][0] * wt + self.uvs[v][0] * iv;
+                self.uvs[u][1] = self.uvs[u][1] * wt + self.uvs[v][1] * iv;
+            }
+            if has_skin {
+                let mut pairs: [(u16, f32); 8] = [(0, 0.0); 8];
+                let mut np = 0usize;
+                for &(j_arr, w_arr, fac) in &[
+                    (self.skin_joints[u], self.skin_weights[u], wt),
+                    (self.skin_joints[v], self.skin_weights[v], iv),
+                ] {
+                    for m in 0..4 {
+                        let bw = w_arr[m] * fac;
+                        if bw <= 1e-6 { continue; }
+                        let bj = j_arr[m];
+                        let mut found = false;
+                        for slot in &mut pairs[..np] {
+                            if slot.0 == bj {
+                                slot.1 += bw;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found && np < 8 {
+                            pairs[np] = (bj, bw);
+                            np += 1;
+                        }
+                    }
+                }
+                pairs[..np].sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+                let mut nj = [0u16; 4];
+                let mut nw = [0.0f32; 4];
+                let mut s = 0.0f32;
+                for m in 0..4.min(np) {
+                    nj[m] = pairs[m].0;
+                    nw[m] = pairs[m].1;
+                    s += pairs[m].1;
+                }
+                if s > 1e-6 {
+                    for m in 0..4 { nw[m] /= s; }
+                } else {
+                    nw[0] = 1.0;
+                }
+                self.skin_joints[u] = nj;
+                self.skin_weights[u] = nw;
             }
             self.positions[u] = e.pos;
             quads[u] = quads[u].add(quads[v]);
             is_bnd_v[u] = is_bnd_v[u] || is_bnd_v[v];
+            is_seam_v[u] = is_seam_v[u] || is_seam_v[v];
             alive_v[v] = false;
             ver[u] = ver[u].wrapping_add(1);
 
@@ -1411,15 +1503,16 @@ impl Mesh {
                 }
             }
             for &nb in &nbrs {
-                let (pos, cost) = eval_edge(&quads, &self.positions, &v_tris, u, nb as usize);
-                heap.push(Entry {
-                    cost,
-                    u: e.u,
-                    v: nb,
-                    ver_u: ver[u],
-                    ver_v: ver[nb as usize],
-                    pos,
-                });
+                if let Some((pos, cost)) = eval_edge(&quads, &self.positions, &v_tris, &is_seam_v, u, nb as usize) {
+                    heap.push(Entry {
+                        cost,
+                        u: e.u,
+                        v: nb,
+                        ver_u: ver[u],
+                        ver_v: ver[nb as usize],
+                        pos,
+                    });
+                }
             }
         }
 
@@ -1428,6 +1521,9 @@ impl Mesh {
         let has_fc = self.face_colors.len() == tris.len();
         let mut new_pos = Vec::new();
         let mut new_col = Vec::new();
+        let mut new_uvs = if has_uvs { Vec::new() } else { Vec::new() };
+        let mut new_joints = if has_skin { Vec::new() } else { Vec::new() };
+        let mut new_weights = if has_skin { Vec::new() } else { Vec::new() };
         let mut new_tris = Vec::new();
         let mut new_fc = Vec::new();
         for (ti, &alive) in alive_tri.iter().enumerate() {
@@ -1442,6 +1538,13 @@ impl Mesh {
                     remap[vi] = new_pos.len() as u32;
                     new_pos.push(self.positions[vi]);
                     new_col.push(self.colors[vi]);
+                    if has_uvs {
+                        new_uvs.push(self.uvs[vi]);
+                    }
+                    if has_skin {
+                        new_joints.push(self.skin_joints[vi]);
+                        new_weights.push(self.skin_weights[vi]);
+                    }
                 }
                 nt[k] = remap[vi];
             }
@@ -1456,11 +1559,11 @@ impl Mesh {
         self.colors = new_col;
         self.indices = new_tris;
         self.face_colors = new_fc;
-        self.uvs.clear();
+        self.uvs = new_uvs;
         self.morph_targets.clear();
         self.morph_weights.clear();
-        self.skin_joints.clear();
-        self.skin_weights.clear();
+        self.skin_joints = new_joints;
+        self.skin_weights = new_weights;
         self.compute_normals();
     }
 

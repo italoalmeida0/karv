@@ -554,6 +554,55 @@ fn bake_procedural_pbr_maps(mat: &crate::scene::Material) -> Result<(Vec<u8>, Ve
 }
 
 pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
+    export_glb_ex(path, scene, None).map(|_| ())
+}
+
+fn downsample_rgba_box(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let swu = sw.max(1) as usize;
+    let shu = sh.max(1) as usize;
+    let dwu = dw.max(1) as usize;
+    let dhu = dh.max(1) as usize;
+    let mut out = vec![0u8; dwu * dhu * 4];
+    for dy in 0..dhu {
+        let sy0 = dy * shu / dhu;
+        let sy1 = (((dy + 1) * shu + dhu - 1) / dhu).max(sy0 + 1).min(shu);
+        for dx in 0..dwu {
+            let sx0 = dx * swu / dwu;
+            let sx1 = (((dx + 1) * swu + dwu - 1) / dwu).max(sx0 + 1).min(swu);
+            let mut sum_rgb = [0u64; 3];
+            let mut sum_a = 0u64;
+            let mut cnt = 0u64;
+            for sy in sy0..sy1 {
+                let row = sy * swu;
+                for sx in sx0..sx1 {
+                    let o = (row + sx) * 4;
+                    let a = src[o + 3] as u64;
+                    sum_rgb[0] += src[o] as u64 * a;
+                    sum_rgb[1] += src[o + 1] as u64 * a;
+                    sum_rgb[2] += src[o + 2] as u64 * a;
+                    sum_a += a;
+                    cnt += 1;
+                }
+            }
+            let cnt = cnt.max(1);
+            let oo = (dy * dwu + dx) * 4;
+            if sum_a == 0 {
+                out[oo] = 0; out[oo + 1] = 0; out[oo + 2] = 0; out[oo + 3] = 0;
+            } else {
+                // Alpha-weighted RGB box filter avoids bleeding transparent-black halo into cutout/BLEND edges!
+                for c in 0..3 {
+                    out[oo + c] = ((sum_rgb[c] + sum_a / 2) / sum_a).min(255) as u8;
+                }
+                out[oo + 3] = ((sum_a + cnt / 2) / cnt).min(255) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Export glTF 2.0 binary (`.glb`) with optional maximum texture dimension downscaling (ideal for game LODs!).
+/// Returns total GLB file size in bytes.
+pub fn export_glb_ex(path: &Path, scene: &SceneData, max_tex_dim: Option<u32>) -> Result<u64, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -694,8 +743,28 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
                 return Some(ti);
             }
             let tex = scene.textures.get(tex_key)?;
-            let raw = tex.encoded_bytes()?;
-            let mime = if tex.mime_type.is_empty() { "image/png" } else { tex.mime_type.as_str() };
+            let mut raw = tex.encoded_bytes()?;
+            let mut mime = if tex.mime_type.is_empty() { "image/png" } else { tex.mime_type.as_str() };
+            if let Some(max_d) = max_tex_dim {
+                let cap = max_d.clamp(16, 4096);
+                let (tw, th, rgba_cow): (u32, u32, std::borrow::Cow<[u8]>) = if tex.width > 0 && tex.height > 0 && tex.rgba.len() == (tex.width as usize * tex.height as usize * 4) {
+                    (tex.width, tex.height, std::borrow::Cow::Borrowed(tex.rgba.as_slice()))
+                } else if let Ok((dw, dh, buf)) = decode_image_bytes(&raw, mime) {
+                    (dw, dh, std::borrow::Cow::Owned(buf))
+                } else {
+                    (0, 0, std::borrow::Cow::Borrowed(&[]))
+                };
+                let max_wh = tw.max(th);
+                if max_wh > cap && tw > 0 && th > 0 {
+                    let nw = ((tw as u64 * cap as u64 + (max_wh as u64 / 2)) / max_wh as u64).clamp(1, tw.min(cap) as u64) as u32;
+                    let nh = ((th as u64 * cap as u64 + (max_wh as u64 / 2)) / max_wh as u64).clamp(1, th.min(cap) as u64) as u32;
+                    let scaled = downsample_rgba_box(&rgba_cow, tw, th, nw, nh);
+                    if let Ok(png_bytes) = encode_png_bytes(nw, nh, &scaled) {
+                        raw = png_bytes;
+                        mime = "image/png";
+                    }
+                }
+            }
             let (off, len) = push_bytes(bin, &raw);
             let bv = buffer_views.len();
             buffer_views.push(serde_json::json!({ "buffer": 0, "byteOffset": off, "byteLength": len }));
@@ -1371,5 +1440,5 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
         f.write_all(&0x004E4942u32.to_le_bytes()).map_err(|e| e.to_string())?;
         f.write_all(&bin).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(total_len as u64)
 }

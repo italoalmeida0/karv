@@ -1215,9 +1215,10 @@ pub fn render_studio_raytraced_region(
     filter_parts: Option<&[String]>,
     show_wire: bool,
     ssaa: bool,
+    transparent_bg: bool,
 ) -> Vec<u8> {
     let bvh = SceneBvh::build(scene, only_part, filter_parts);
-    render_studio_with_bvh_region(&bvh, bounds, eye, target, fov_y_deg, w, h, crop_rect, ao_rays, lighting_preset, only_part.is_some(), show_wire, ssaa)
+    render_studio_with_bvh_region(&bvh, bounds, eye, target, fov_y_deg, w, h, crop_rect, ao_rays, lighting_preset, only_part.is_some(), show_wire, ssaa, transparent_bg)
 }
 
 /// Render a PBR Studio frame reusing an already-built `SceneBvh` (used by 6-panel PBR `sheet=true`!).
@@ -1236,7 +1237,7 @@ pub fn render_studio_with_bvh(
     show_wire: bool,
     ssaa: bool,
 ) -> Vec<u8> {
-    render_studio_with_bvh_region(bvh, bounds, eye, target, fov_y_deg, w, h, None, ao_rays, lighting_preset, isolated_part, show_wire, ssaa)
+    render_studio_with_bvh_region(bvh, bounds, eye, target, fov_y_deg, w, h, None, ao_rays, lighting_preset, isolated_part, show_wire, ssaa, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1254,6 +1255,7 @@ pub fn render_studio_with_bvh_region(
     isolated_part: bool,
     show_wire: bool,
     ssaa: bool,
+    transparent_bg: bool,
 ) -> Vec<u8> {
     let fw = full_w.max(1);
     let fh = full_h.max(1);
@@ -1307,7 +1309,7 @@ pub fn render_studio_with_bvh_region(
             rest = tail;
             let bvh_ref = bvh;
             sc.spawn(move || {
-                let shade_sample = |dir: Vec3, seed_base: u32, bg_r: f32, bg_g: f32, bg_b: f32, samples: u32| -> [f32; 3] {
+                let shade_sample = |dir: Vec3, seed_base: u32, bg_r: f32, bg_g: f32, bg_b: f32, samples: u32| -> ([f32; 3], f32) {
                     if let Some(hit) = bvh_ref.trace(eye, dir, max_t) {
                         let mat = &bvh_ref.mats[hit.mat_idx as usize];
                         let (hit_d, hp, gn, sn, base_col, front_face, edge_world_dist) =
@@ -1453,6 +1455,7 @@ pub fn render_studio_with_bvh_region(
                         // 5) Transparency:
                         //    A) Straight glTF alphaMode="BLEND" (decals, foliage cards, soft fades) -> unrefracted straight-through alpha compositing!
                         //    B) Refractive dielectric glass / water / gems / KHR_materials_transmission -> multi-interface Snell refraction + pure Fresnel specular!
+                        let mut sample_alpha = 1.0f32;
                         if mat.alpha_mode == 2 && hit.opacity < 0.99 {
                             let pass_eps = (diag * 0.0012).clamp(2e-6, 0.003);
                             let mut cur_orig = hp + dir * pass_eps;
@@ -1486,7 +1489,18 @@ pub fn render_studio_with_bvh_region(
                                 }
                             }
                             if hit_bg && rem_trans > 0.005 {
-                                for c in 0..3 { acc_col[c] += [bg_r, bg_g, bg_b][c] * rem_trans; }
+                                if transparent_bg {
+                                    let cov = (1.0 - rem_trans).clamp(0.0, 1.0);
+                                    if cov > 1e-4 {
+                                        let inv_cov = 1.0 / cov;
+                                        for c in 0..3 { acc_col[c] *= inv_cov; }
+                                    } else {
+                                        acc_col = [0.0, 0.0, 0.0];
+                                    }
+                                    sample_alpha = cov;
+                                } else {
+                                    for c in 0..3 { acc_col[c] += [bg_r, bg_g, bg_b][c] * rem_trans; }
+                                }
                             }
                             col = acc_col;
                         } else if hit.opacity < 0.98 {
@@ -1616,7 +1630,7 @@ pub fn render_studio_with_bvh_region(
                         // Clean ACES filmic tone mapping (match studio curve on semi-transparent BLEND cards so low-alpha borders stay seamless!)
                         let em_max = hit.emissive[0].max(hit.emissive[1]).max(hit.emissive[2]);
                         let use_studio_curve = is_studio && ((mat.alpha_mode == 2 && hit.opacity < 0.65) || (hit.metallic < 0.3 && em_max < 0.1 && mat.clearcoat < 0.4));
-                        if use_studio_curve {
+                        let out_rgb = if use_studio_curve {
                             [
                                 (col[0] / (0.84 + col[0] * 0.24)).clamp(0.0, 1.0) * 255.0,
                                 (col[1] / (0.84 + col[1] * 0.24)).clamp(0.0, 1.0) * 255.0,
@@ -1628,8 +1642,12 @@ pub fn render_studio_with_bvh_region(
                                 aces_tonemap(col[1] * 1.05) * 255.0,
                                 aces_tonemap(col[2] * 1.05) * 255.0,
                             ]
-                        }
+                        };
+                        (out_rgb, sample_alpha)
                     } else {
+                        if transparent_bg {
+                            return ([0.0, 0.0, 0.0], 0.0);
+                        }
                         // Soft ground shadow catcher plane under grounded models
                         let mut r = bg_r;
                         let mut g = bg_g;
@@ -1659,7 +1677,7 @@ pub fn render_studio_with_bvh_region(
                                 }
                             }
                         }
-                        [r.clamp(0.0, 1.0) * 255.0, g.clamp(0.0, 1.0) * 255.0, b.clamp(0.0, 1.0) * 255.0]
+                        ([r.clamp(0.0, 1.0) * 255.0, g.clamp(0.0, 1.0) * 255.0, b.clamp(0.0, 1.0) * 255.0], 0.0)
                     }
                 };
 
@@ -1674,29 +1692,51 @@ pub fn render_studio_with_bvh_region(
                         let fx = cx0 + x;
                         let out_p = ((y - y0) * w as usize + x) * 4;
                         let seed_base = (fy as u32).wrapping_mul(73856093) ^ (fx as u32).wrapping_mul(19349663);
-                        let rgb = if ssaa {
+                        let (rgb, alpha_u8) = if ssaa {
                             let sub_ao = (base_samples / 2).max(2);
                             let mut acc = [0.0f32; 3];
+                            let mut hit_acc = [0.0f32; 3];
+                            let mut alpha_sum = 0.0f32;
                             for (si, &(ox, oy)) in RGSS_OFFSETS.iter().enumerate() {
                                 let nx = ((fx as f32 + ox) / fw as f32) * 2.0 - 1.0;
                                 let ny = 1.0 - ((fy as f32 + oy) / fh as f32) * 2.0;
                                 let dir = (forward + right * (nx * half_w) + up * (ny * half_h)).norm();
-                                let srgb = shade_sample(dir, seed_base.wrapping_add((si as u32).wrapping_mul(2654435761)), bg_r, bg_g, bg_b, sub_ao);
+                                let (srgb, sa) = shade_sample(dir, seed_base.wrapping_add((si as u32).wrapping_mul(2654435761)), bg_r, bg_g, bg_b, sub_ao);
                                 acc[0] += srgb[0];
                                 acc[1] += srgb[1];
                                 acc[2] += srgb[2];
+                                if sa > 1e-4 {
+                                    hit_acc[0] += srgb[0] * sa;
+                                    hit_acc[1] += srgb[1] * sa;
+                                    hit_acc[2] += srgb[2] * sa;
+                                    alpha_sum += sa;
+                                }
                             }
-                            [acc[0] * 0.25, acc[1] * 0.25, acc[2] * 0.25]
+                            if transparent_bg {
+                                if alpha_sum <= 1e-4 {
+                                    ([0.0, 0.0, 0.0], 0u8)
+                                } else {
+                                    let inv = 1.0 / alpha_sum;
+                                    ([hit_acc[0] * inv, hit_acc[1] * inv, hit_acc[2] * inv], ((alpha_sum * 0.25).clamp(0.0, 1.0) * 255.0).round() as u8)
+                                }
+                            } else {
+                                ([acc[0] * 0.25, acc[1] * 0.25, acc[2] * 0.25], 255u8)
+                            }
                         } else {
                             let nx = ((fx as f32 + 0.5) / fw as f32) * 2.0 - 1.0;
                             let ny = 1.0 - ((fy as f32 + 0.5) / fh as f32) * 2.0;
                             let dir = (forward + right * (nx * half_w) + up * (ny * half_h)).norm();
-                            shade_sample(dir, seed_base, bg_r, bg_g, bg_b, base_samples)
+                            let (srgb, sa) = shade_sample(dir, seed_base, bg_r, bg_g, bg_b, base_samples);
+                            if transparent_bg {
+                                if sa > 1e-4 { (srgb, (sa.clamp(0.0, 1.0) * 255.0).round() as u8) } else { ([0.0, 0.0, 0.0], 0u8) }
+                            } else {
+                                (srgb, 255u8)
+                            }
                         };
                         chunk[out_p] = rgb[0].clamp(0.0, 255.0) as u8;
                         chunk[out_p + 1] = rgb[1].clamp(0.0, 255.0) as u8;
                         chunk[out_p + 2] = rgb[2].clamp(0.0, 255.0) as u8;
-                        chunk[out_p + 3] = 255;
+                        chunk[out_p + 3] = alpha_u8;
                     }
                 }
             });

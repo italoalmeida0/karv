@@ -2136,6 +2136,384 @@ pub fn skin_mesh_to_bones(
     Ok(nv)
 }
 
+/// Transfer skeletal skin weights from one or more source character/body parts onto modular target
+/// armor/clothing/accessory parts using normal-aware K-nearest surface interpolation + seam-safe
+/// Laplacian weight smoothing (coincident UV-seam vertices always receive identical weights!).
+pub fn transfer_skin_weights(
+    scene: &mut SceneData,
+    targets: &[String],
+    sources: &[String],
+    k_neighbors: usize,
+    smooth_iters: usize,
+    max_dist: Option<f32>,
+) -> Result<Value, String> {
+    let rig = scene.rig.as_ref().ok_or("no rig in scene (create one with rig_template or rig_add_bone first)")?;
+    if rig.bones.is_empty() {
+        return Err("rig has no bones".into());
+    }
+    let nb = rig.bones.len();
+    let bone_idx: HashMap<String, u16> = rig.bones.iter().enumerate().map(|(i, b)| (b.name.clone(), i as u16)).collect();
+    let rigid_bindings: HashMap<String, u16> = rig.part_bindings.iter()
+        .filter_map(|(pn, bn)| bone_idx.get(bn).map(|&bi| (pn.clone(), bi)))
+        .collect();
+    if targets.is_empty() {
+        return Err("rig_transfer_weights requires at least one target part".into());
+    }
+    for t in targets {
+        if !scene.parts.contains_key(t) {
+            return Err(format!("target part '{t}' not found"));
+        }
+    }
+    let target_set: std::collections::HashSet<&str> = targets.iter().map(|s| s.as_str()).collect();
+
+    struct SrcVert {
+        pos: Vec3,
+        norm: Vec3,
+        joints: [u16; 4],
+        weights: [f32; 4],
+    }
+
+    let mut src_verts: Vec<SrcVert> = Vec::new();
+    let mut sources_used: Vec<String> = Vec::new();
+    let mut add_source_part = |name: &str, p: &crate::scene::Part| {
+        if p.mesh.positions.is_empty() {
+            return;
+        }
+        let has_skin = p.mesh.skin_joints.len() == p.mesh.positions.len()
+            && p.mesh.skin_weights.len() == p.mesh.positions.len();
+        let rigid_bi = rigid_bindings.get(name).copied();
+        if !has_skin && rigid_bi.is_none() {
+            return;
+        }
+        let mut n_ref = p.mesh.normals.clone();
+        if n_ref.len() != p.mesh.positions.len() {
+            let mut tmp = p.mesh.clone();
+            tmp.compute_normals();
+            n_ref = tmp.normals;
+        }
+        sources_used.push(name.to_string());
+        for i in 0..p.mesh.positions.len() {
+            let (j, w) = if has_skin {
+                let mut jj = p.mesh.skin_joints[i];
+                let mut ww = p.mesh.skin_weights[i];
+                let mut s = 0.0f32;
+                for m in 0..4 {
+                    if (jj[m] as usize) >= nb { ww[m] = 0.0; jj[m] = 0; }
+                    s += ww[m].max(0.0);
+                }
+                if s > 1e-6 {
+                    for m in 0..4 { ww[m] = ww[m].max(0.0) / s; }
+                    (jj, ww)
+                } else if let Some(bi) = rigid_bi {
+                    ([bi, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+                } else {
+                    continue;
+                }
+            } else {
+                let bi = rigid_bi.unwrap();
+                ([bi, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+            };
+            src_verts.push(SrcVert {
+                pos: p.mesh.positions[i],
+                norm: n_ref.get(i).copied().unwrap_or(Vec3::ZERO),
+                joints: j,
+                weights: w,
+            });
+        }
+    };
+
+    if !sources.is_empty() {
+        for sname in sources {
+            let p = scene.parts.get(sname).ok_or_else(|| format!("source part '{sname}' not found"))?;
+            add_source_part(sname, p);
+        }
+    } else {
+        for (name, p) in &scene.parts {
+            if !p.visible || target_set.contains(name.as_str()) {
+                continue;
+            }
+            add_source_part(name, p);
+        }
+    }
+
+    if src_verts.is_empty() {
+        return Err("no skinned or rigidly-bound source vertices found to transfer weights from (run rig_auto_bind or rig_skin_part on the base body first)".into());
+    }
+
+    // Build spatial hash grid over source vertices
+    let mut bb = Aabb::empty();
+    for sv in &src_verts {
+        bb.expand(sv.pos);
+    }
+    let diag = bb.size().len().max(1e-3);
+    let cell = (diag / (src_verts.len() as f32).cbrt().max(3.0)).max(1e-3);
+    let inv_cell = 1.0 / cell;
+    let cell_key = |p: Vec3| -> (i32, i32, i32) {
+        ((p.x * inv_cell).floor() as i32, (p.y * inv_cell).floor() as i32, (p.z * inv_cell).floor() as i32)
+    };
+    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    for (i, sv) in src_verts.iter().enumerate() {
+        grid.entry(cell_key(sv.pos)).or_default().push(i);
+    }
+
+    let k = k_neighbors.clamp(1, 16).min(src_verts.len());
+    let sm_iters = smooth_iters.min(8);
+
+    let mut total_transferred = 0usize;
+    let mut total_groups = 0usize;
+    let mut sum_dist = 0.0f64;
+    let mut worst_dist = 0.0f32;
+    let mut far_verts = 0usize;
+    let mut bones_used: std::collections::HashSet<u16> = std::collections::HashSet::new();
+
+    // Helper: pack sparse bone weights into normalized top-4 [joints, weights]
+    let pack_top4 = |accum: &mut Vec<(u16, f32)>| -> ([u16; 4], [f32; 4]) {
+        accum.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut j = [0u16; 4];
+        let mut w = [0.0f32; 4];
+        let mut s = 0.0f32;
+        for m in 0..4.min(accum.len()) {
+            if accum[m].1 > 1e-6 {
+                j[m] = accum[m].0;
+                w[m] = accum[m].1;
+                s += accum[m].1;
+            }
+        }
+        if s > 1e-6 {
+            for m in 0..4 { w[m] /= s; }
+        } else {
+            w[0] = 1.0;
+        }
+        (j, w)
+    };
+
+    for tname in targets {
+        let p = scene.parts.get_mut(tname).unwrap();
+        let nv = p.mesh.positions.len();
+        if nv == 0 {
+            continue;
+        }
+        if p.mesh.normals.len() != nv {
+            p.mesh.compute_normals();
+        }
+        // Group coincident UV-seam vertices so seam duplicates always get identical weights!
+        let q_eps = (diag * 1e-4).max(1e-5);
+        let q_inv = 1.0 / q_eps;
+        let mut pos_groups: HashMap<(i64, i64, i64), usize> = HashMap::new();
+        let mut v_to_g = vec![0usize; nv];
+        let mut g_pos: Vec<Vec3> = Vec::new();
+        let mut g_norm: Vec<Vec3> = Vec::new();
+        for i in 0..nv {
+            let vp = p.mesh.positions[i];
+            let gk = ((vp.x * q_inv).round() as i64, (vp.y * q_inv).round() as i64, (vp.z * q_inv).round() as i64);
+            let gi = *pos_groups.entry(gk).or_insert_with(|| {
+                let id = g_pos.len();
+                g_pos.push(vp);
+                g_norm.push(Vec3::ZERO);
+                id
+            });
+            v_to_g[i] = gi;
+            g_norm[gi] = g_norm[gi] + p.mesh.normals[i];
+        }
+        let ng = g_pos.len();
+        total_groups += ng;
+        for gn in &mut g_norm {
+            *gn = gn.norm_or(Vec3::ZERO);
+        }
+
+        let mut g_joints: Vec<[u16; 4]> = Vec::with_capacity(ng);
+        let mut g_weights: Vec<[f32; 4]> = Vec::with_capacity(ng);
+        let mut cands: Vec<(f32, f32, usize)> = Vec::with_capacity(64); // (eff_dist, raw_dist, src_idx)
+        let mut accum: Vec<(u16, f32)> = Vec::with_capacity(16);
+
+        for gi in 0..ng {
+            let tp = g_pos[gi];
+            let tn = g_norm[gi];
+            let has_tn = tn.len_sq() > 1e-6;
+            let (gx, gy, gz) = cell_key(tp);
+            cands.clear();
+            let mut kth_eff = f32::INFINITY;
+
+            for rad in 0..=4i32 {
+                if cands.len() >= k && (rad as f32 - 1.0).max(0.0) * cell > kth_eff * 1.15 {
+                    break;
+                }
+                for dz in -rad..=rad {
+                    for dy in -rad..=rad {
+                        for dx in -rad..=rad {
+                            if rad > 0 && dx.abs() < rad && dy.abs() < rad && dz.abs() < rad {
+                                continue;
+                            }
+                            if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                                for &si in bucket {
+                                    let sv = &src_verts[si];
+                                    let raw_d = tp.dist(sv.pos);
+                                    let eff_d = if has_tn && sv.norm.len_sq() > 1e-6 && tn.dot(sv.norm) < -0.25 {
+                                        raw_d * 2.2
+                                    } else {
+                                        raw_d
+                                    };
+                                    cands.push((eff_d, raw_d, si));
+                                }
+                            }
+                        }
+                    }
+                }
+                if cands.len() >= k {
+                    cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    kth_eff = cands[k - 1].0;
+                }
+            }
+            if cands.len() < k || 4.0 * cell < kth_eff {
+                cands.clear();
+                for (si, sv) in src_verts.iter().enumerate() {
+                    let raw_d = tp.dist(sv.pos);
+                    let eff_d = if has_tn && sv.norm.len_sq() > 1e-6 && tn.dot(sv.norm) < -0.25 {
+                        raw_d * 2.2
+                    } else {
+                        raw_d
+                    };
+                    cands.push((eff_d, raw_d, si));
+                }
+            }
+            cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            cands.truncate(k);
+
+            let d_min = cands[0].0;
+            let raw_min = cands[0].1;
+            sum_dist += raw_min as f64;
+            if raw_min > worst_dist {
+                worst_dist = raw_min;
+            }
+            if let Some(md) = max_dist {
+                if raw_min > md {
+                    far_verts += 1;
+                }
+            }
+
+            let eps = (d_min * 0.35).max(diag * 0.002).max(1e-4);
+            let inv_eps = 1.0 / eps;
+            accum.clear();
+            for &(eff_d, _, si) in &cands {
+                // Scale-invariant dimensionless IDW weight (immune to 1/d^2 underflow on mm/cm or huge scenes!)
+                let d_norm = eff_d * inv_eps;
+                let idw = 1.0 / (d_norm * d_norm + 1.0);
+                let sv = &src_verts[si];
+                for m in 0..4 {
+                    let bw = sv.weights[m];
+                    if bw <= 1e-6 { continue; }
+                    let bj = sv.joints[m];
+                    if let Some(slot) = accum.iter_mut().find(|x| x.0 == bj) {
+                        slot.1 += bw * idw;
+                    } else {
+                        accum.push((bj, bw * idw));
+                    }
+                }
+            }
+            let (jj, ww) = pack_top4(&mut accum);
+            g_joints.push(jj);
+            g_weights.push(ww);
+        }
+
+        // Optional topological Laplacian smoothing on welded vertex groups
+        if sm_iters > 0 && ng > 1 {
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); ng];
+            for &[a, b, c] in &p.mesh.indices {
+                let ga = v_to_g[a as usize];
+                let gb = v_to_g[b as usize];
+                let gc = v_to_g[c as usize];
+                for (u, v) in [(ga, gb), (gb, gc), (gc, ga)] {
+                    if u != v {
+                        if !adj[u].contains(&v) { adj[u].push(v); }
+                        if !adj[v].contains(&u) { adj[v].push(u); }
+                    }
+                }
+            }
+            for _ in 0..sm_iters {
+                let prev_j = g_joints.clone();
+                let prev_w = g_weights.clone();
+                for gi in 0..ng {
+                    if adj[gi].is_empty() { continue; }
+                    accum.clear();
+                    for m in 0..4 {
+                        if prev_w[gi][m] > 1e-6 {
+                            accum.push((prev_j[gi][m], prev_w[gi][m] * 0.5));
+                        }
+                    }
+                    let inv_deg = 0.5 / adj[gi].len() as f32;
+                    for &nb_g in &adj[gi] {
+                        for m in 0..4 {
+                            let bw = prev_w[nb_g][m];
+                            if bw <= 1e-6 { continue; }
+                            let bj = prev_j[nb_g][m];
+                            if let Some(slot) = accum.iter_mut().find(|x| x.0 == bj) {
+                                slot.1 += bw * inv_deg;
+                            } else {
+                                accum.push((bj, bw * inv_deg));
+                            }
+                        }
+                    }
+                    let (jj, ww) = pack_top4(&mut accum);
+                    g_joints[gi] = jj;
+                    g_weights[gi] = ww;
+                }
+            }
+        }
+
+        p.mesh.skin_joints.clear();
+        p.mesh.skin_weights.clear();
+        p.mesh.skin_joints.reserve(nv);
+        p.mesh.skin_weights.reserve(nv);
+        for i in 0..nv {
+            let gi = v_to_g[i];
+            let jj = g_joints[gi];
+            let ww = g_weights[gi];
+            for m in 0..4 {
+                if ww[m] > 0.01 {
+                    bones_used.insert(jj[m]);
+                }
+            }
+            p.mesh.skin_joints.push(jj);
+            p.mesh.skin_weights.push(ww);
+        }
+        total_transferred += nv;
+    }
+    if let Some(ref mut r) = scene.rig {
+        for tname in targets {
+            r.part_bindings.remove(tname);
+        }
+    }
+
+    let mean_dist = if total_groups > 0 { (sum_dist / total_groups as f64) as f32 } else { 0.0 };
+    let mut warnings: Vec<String> = Vec::new();
+    if far_verts > 0 {
+        if let Some(md) = max_dist {
+            warnings.push(format!("{far_verts} vertex group(s) were farther than max_dist={md:.4} from source mesh (max={worst_dist:.4}); weights were still projected from nearest surface"));
+        }
+    }
+    let mut used_names: Vec<String> = bones_used.iter()
+        .filter_map(|&bi| scene.rig.as_ref().and_then(|r| r.bones.get(bi as usize)).map(|b| b.name.clone()))
+        .collect();
+    used_names.sort();
+
+    let mut resp = json!({
+        "ok": true,
+        "cmd": "rig_transfer_weights",
+        "affected": targets.len(),
+        "transferred_verts": total_transferred,
+        "sources": sources_used,
+        "bones_used": used_names,
+        "k": k,
+        "smooth_iters": sm_iters,
+        "mean_dist": (mean_dist * 10000.0).round() / 10000.0,
+        "max_dist": (worst_dist * 10000.0).round() / 10000.0,
+    });
+    if !warnings.is_empty() {
+        resp["warnings"] = json!(warnings);
+    }
+    Ok(resp)
+}
+
 /// Apply Linear Blend Skinning (with quaternion rotation blending for smooth volume preservation)
 /// to produce a posed copy of `scene` ready for rendering or collision/floor QA!
 pub fn evaluate_posed_scene(scene: &SceneData, pose: &BTreeMap<String, BonePose>) -> SceneData {

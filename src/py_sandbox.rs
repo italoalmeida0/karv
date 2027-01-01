@@ -42,16 +42,16 @@ const KARV_CMDS: &[&str] = &[
     "tex_circle", "tex_ellipse", "tex_arc", "tex_line",
     "tex_brush", "tex_blade", "tex_crack", "tex_scatter", "tex_text",
     "tex_noise", "tex_expr", "tex_filter",
-    "tex_bake", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
+    "tex_bake", "tex_bake_mesh", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
     "tex_fbm", "tex_voronoi",
     "morph_save", "morph_set", "morph_list",
     "rig_template", "rig_add_bone", "rig_remove_bone", "rig_list", "rig_transform",
-    "rig_bind_part", "rig_auto_bind", "rig_skin_part", "rig_set_weights",
+    "rig_bind_part", "rig_auto_bind", "rig_skin_part", "rig_transfer_weights", "rig_set_weights",
     "pose_set", "pose_reset",
     "anim_create", "anim_keyframe", "anim_preset", "anim_list", "anim_delete", "anim_diagnose", "anim_sheet", "anim_video", "turntable",
     "conform", "conform_group", "measure_gap", "contact", "sculpt", "paint_fill", "group_transform", "group_visible",
     "solo_group", "move_verts", "duplicate", "merge", "transform", "rename", "visible",
-    "shade", "recolor", "mirror", "delete", "list_parts", "subdivide", "decimate",
+    "shade", "recolor", "mirror", "delete", "list_parts", "subdivide", "decimate", "make_lods", "game_budget",
     "bake_ao", "symmetrize", "lattice_init", "lattice_move", "lattice_bake",
     "handles_init", "handles_list", "handle_move", "undo", "redo", "snapshot", "snap",
     "restore", "snapshots", "plan_set", "approve_part", "lock_part", "stage_status",
@@ -597,6 +597,19 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             obj.insert("cmd".into(), json!(method));
             if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
         }
+        "tex_bake_mesh" => {
+            obj.insert("cmd".into(), json!("tex_bake_mesh"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(p) = pos.get(1) { obj.entry("part").or_insert_with(|| p.clone()); }
+        }
+        "make_lods" => {
+            obj.insert("cmd".into(), json!("make_lods"));
+            if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
+        }
+        "game_budget" => {
+            obj.insert("cmd".into(), json!("game_budget"));
+            if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
+        }
         "paint_wear" => {
             obj.insert("cmd".into(), json!("paint_wear"));
             if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
@@ -669,6 +682,11 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             obj.insert("cmd".into(), json!("rig_skin_part"));
             if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
             if let Some(m) = pos.get(1) { obj.entry("mode").or_insert_with(|| m.clone()); }
+        }
+        "rig_transfer_weights" => {
+            obj.insert("cmd".into(), json!("rig_transfer_weights"));
+            if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
+            if let Some(s) = pos.get(1) { obj.entry("source").or_insert_with(|| s.clone()); }
         }
         "rig_set_weights" => {
             obj.insert("cmd".into(), json!("rig_set_weights"));

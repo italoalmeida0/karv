@@ -35,6 +35,8 @@ pub struct PathTraceConfig {
     pub frame_index: u32,
     /// Optional sub-frame crop region `[x0, y0, crop_w, crop_h]` in full-frame `(width, height)` pixel coordinates.
     pub crop_rect: Option<[u32; 4]>,
+    /// Render straight-alpha transparent background (suppresses sky & ground plane for crisp icons/sprites).
+    pub transparent_bg: bool,
 }
 
 impl Default for PathTraceConfig {
@@ -51,6 +53,7 @@ impl Default for PathTraceConfig {
             focus_dist_override: None,
             frame_index: 0,
             crop_rect: None,
+            transparent_bg: false,
         }
     }
 }
@@ -82,6 +85,7 @@ struct FrameAovs {
     emissive: Vec<[f32; 3]>,
     guide: Vec<GuidePixel>,
     variance: Vec<f32>,
+    alpha: Vec<f32>,
 }
 
 /// Pre-allocated reusable workspace for zero per-frame OS heap/page allocations in multi-frame animations!
@@ -112,6 +116,7 @@ impl PathTraceWorkspace {
                 emissive: vec![[0.0; 3]; n],
                 guide: vec![GuidePixel::default(); n],
                 variance: vec![0.0; n],
+                alpha: vec![1.0; n],
             },
             ping: vec![[0.0; 3]; n],
             pong: vec![[0.0; 3]; n],
@@ -1476,7 +1481,10 @@ pub fn render_pathtraced_into<'a>(
     let spp = cfg.samples.clamp(1, 512);
     let max_bounces = cfg.max_bounces.clamp(1, 12);
 
-    let (lights, env, floor) = build_prepared_lights(scene, bounds, &cfg.lighting_preset);
+    let (lights, env, mut floor) = build_prepared_lights(scene, bounds, &cfg.lighting_preset);
+    if cfg.transparent_bg {
+        floor.enabled = false;
+    }
     let all_lights_b0 = !lights.is_empty() && lights.len() <= 4;
     let env_cfg: &RenderEnvironment = &scene.environment;
     let exposure = cfg.exposure_override.unwrap_or(env_cfg.exposure).clamp(0.05, 16.0);
@@ -1516,6 +1524,8 @@ pub fn render_pathtraced_into<'a>(
     let p_emiss = SyncPtr(ws.aov.emissive.as_mut_ptr());
     let p_guide = SyncPtr(ws.aov.guide.as_mut_ptr());
     let p_var = SyncPtr(ws.aov.variance.as_mut_ptr());
+    let p_alpha = SyncPtr(ws.aov.alpha.as_mut_ptr());
+    let transparent_bg = cfg.transparent_bg;
 
     let lights_ref = &lights;
     let frame_salt = cfg.frame_index.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1527,6 +1537,7 @@ pub fn render_pathtraced_into<'a>(
             let p_emiss = SyncPtr(p_emiss.0);
             let p_guide = SyncPtr(p_guide.0);
             let p_var = SyncPtr(p_var.0);
+            let p_alpha = SyncPtr(p_alpha.0);
             let next_ref = &next_tile;
             sc.spawn(move || {
                 loop {
@@ -1549,7 +1560,9 @@ pub fn render_pathtraced_into<'a>(
                             let mut rng = Rng::new(seed, full_idx as u64 + 1);
 
                             let mut sum_rad = [0.0f32; 3];
+                            let mut sum_rad_hit = [0.0f32; 3];
                             let mut sum_em = [0.0f32; 3];
+                            let mut sum_em_hit = [0.0f32; 3];
                             let mut sum_alb = [0.0f32; 3];
                             let mut sum_n = Vec3::ZERO;
                             let mut sum_d = 0.0f32;
@@ -1585,6 +1598,7 @@ pub fn render_pathtraced_into<'a>(
                                 let mut prev_delta = true;
                                 let mut first_alb = [1.0f32; 3];
                                 let mut first_em = [0.0f32; 3];
+                                let mut sample_hit_geom = false;
 
                                 for bounce in 0..max_bounces {
                                     // Inner continuation loop handles glTF BLEND pass-through without advancing `bounce`,
@@ -1699,6 +1713,7 @@ pub fn render_pathtraced_into<'a>(
                                     let is_dielectric_glass = surf.alpha_mode != 2 && surf.opacity < 0.88;
                                     if bounce == 0 {
                                         hit_cnt += 1;
+                                        sample_hit_geom = true;
                                         // Use neutral [1,1,1] guide albedo on refractive glass so white Fresnel reflections
                                         // over dark tinted glass aren't amplified 25x during à-trous demodulation!
                                         let guide_alb = if is_dielectric_glass { [1.0, 1.0, 1.0] } else { surf.albedo };
@@ -1858,6 +1873,10 @@ pub fn render_pathtraced_into<'a>(
 
                                 sum_rad = add3(sum_rad, rad);
                                 sum_em = add3(sum_em, first_em);
+                                if sample_hit_geom {
+                                    sum_rad_hit = add3(sum_rad_hit, rad);
+                                    sum_em_hit = add3(sum_em_hit, first_em);
+                                }
                                 let d_l = luma([
                                     rad[0] / first_alb[0].max(0.04),
                                     rad[1] / first_alb[1].max(0.04),
@@ -1881,21 +1900,34 @@ pub fn render_pathtraced_into<'a>(
                             }
 
                             let inv_actual = 1.0 / actual_spp as f32;
-                            let avg_rad = scale3(sum_rad, inv_actual);
-                            let avg_em = scale3(sum_em, inv_actual);
                             let sky_hits = actual_spp - hit_cnt;
                             let is_sil_edge = hit_cnt > 0 && sky_hits > 0;
+                            let alpha_cov = if transparent_bg { hit_cnt as f32 * inv_actual } else { 1.0 };
+                            let (avg_rad, avg_em) = if transparent_bg {
+                                if hit_cnt > 0 {
+                                    let inv_h = 1.0 / hit_cnt as f32;
+                                    (scale3(sum_rad_hit, inv_h), scale3(sum_em_hit, inv_h))
+                                } else {
+                                    ([0.0; 3], [0.0; 3])
+                                }
+                            } else {
+                                (scale3(sum_rad, inv_actual), scale3(sum_em, inv_actual))
+                            };
                             let guide = if hit_cnt > 0 {
-                                let blended_alb = [
-                                    (sum_alb[0] + sky_hits as f32) * inv_actual,
-                                    (sum_alb[1] + sky_hits as f32) * inv_actual,
-                                    (sum_alb[2] + sky_hits as f32) * inv_actual,
-                                ];
                                 let inv_h = 1.0 / hit_cnt as f32;
+                                let blended_alb = if transparent_bg {
+                                    scale3(sum_alb, inv_h)
+                                } else {
+                                    [
+                                        (sum_alb[0] + sky_hits as f32) * inv_actual,
+                                        (sum_alb[1] + sky_hits as f32) * inv_actual,
+                                        (sum_alb[2] + sky_hits as f32) * inv_actual,
+                                    ]
+                                };
                                 let nv = sum_n.norm_or(Vec3::Y);
                                 GuidePixel {
                                     normal: [nv.x, nv.y, nv.z],
-                                    depth: if hit_cnt * 2 >= actual_spp { sum_d * inv_h } else { f32::INFINITY },
+                                    depth: if transparent_bg || hit_cnt * 2 >= actual_spp { sum_d * inv_h } else { f32::INFINITY },
                                     albedo: blended_alb,
                                     spec_protect: if is_sil_edge { 2.0 } else { spec_cnt as f32 * inv_h },
                                 }
@@ -1918,6 +1950,7 @@ pub fn render_pathtraced_into<'a>(
                                 *p_emiss.ptr().add(idx) = avg_em;
                                 *p_guide.ptr().add(idx) = guide;
                                 *p_var.ptr().add(idx) = var;
+                                *p_alpha.ptr().add(idx) = alpha_cov;
                             }
                         }
                     }
@@ -1970,15 +2003,34 @@ pub fn render_pathtraced_into<'a>(
                                 (dm[2] + em[2]) * exposure,
                             ]
                         };
-                        let mapped = agx_neutral_tonemap(hdr);
-                        let d1 = hash_pixel(fx, fy, 0x9E3779B9);
-                        let d2 = hash_pixel(fx, fy, 0x7F4A7C15);
-                        let dith = (d1 - d2) * (0.75 / 255.0);
                         let o = ((y - ty0) * w + x) * 4;
-                        chunk[o] = ((linear_to_srgb(mapped[0]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
-                        chunk[o + 1] = ((linear_to_srgb(mapped[1]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
-                        chunk[o + 2] = ((linear_to_srgb(mapped[2]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
-                        chunk[o + 3] = 255;
+                        if transparent_bg {
+                            let a_u8 = (aov_ref.alpha[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                            if a_u8 == 0 {
+                                chunk[o] = 0;
+                                chunk[o + 1] = 0;
+                                chunk[o + 2] = 0;
+                                chunk[o + 3] = 0;
+                                continue;
+                            }
+                            let mapped = agx_neutral_tonemap(hdr);
+                            let d1 = hash_pixel(fx, fy, 0x9E3779B9);
+                            let d2 = hash_pixel(fx, fy, 0x7F4A7C15);
+                            let dith = (d1 - d2) * (0.75 / 255.0);
+                            chunk[o] = ((linear_to_srgb(mapped[0]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            chunk[o + 1] = ((linear_to_srgb(mapped[1]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            chunk[o + 2] = ((linear_to_srgb(mapped[2]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            chunk[o + 3] = a_u8;
+                        } else {
+                            let mapped = agx_neutral_tonemap(hdr);
+                            let d1 = hash_pixel(fx, fy, 0x9E3779B9);
+                            let d2 = hash_pixel(fx, fy, 0x7F4A7C15);
+                            let dith = (d1 - d2) * (0.75 / 255.0);
+                            chunk[o] = ((linear_to_srgb(mapped[0]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            chunk[o + 1] = ((linear_to_srgb(mapped[1]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            chunk[o + 2] = ((linear_to_srgb(mapped[2]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            chunk[o + 3] = 255;
+                        }
                     }
                 }
             });

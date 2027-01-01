@@ -156,7 +156,7 @@ fn is_valid_boolean_op(s: &str) -> bool {
 fn is_valid_uv_mode(s: &str) -> bool {
     matches!(
         s.trim().to_ascii_lowercase().as_str(),
-        "box" | "world_box" | "world" | "triplanar" | "slope" | "roof"
+        "box" | "world_box" | "world" | "triplanar" | "atlas" | "smart" | "unique" | "slope" | "roof"
         | "spherical" | "sphere" | "cylindrical" | "cylinder"
         | "planar" | "planar_x" | "planar_y" | "planar_z" | "top" | "ground" | "floor" | "front" | "side"
     )
@@ -277,7 +277,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "temporal", "temporal_denoise", "exposure", "aperture", "focus_dist",
         "lighting", "shadows", "ssaa", "ao_rays", "grid", "rulers", "wire", "bbox",
         "handles", "lattice", "faces", "verts", "labels", "skeleton", "title",
-        "only_part", "only", "zoom_part", "zoom_box", "region", "crop", "slice", "ref_compare", "part_compare",
+        "only_part", "only", "zoom_part", "zoom_box", "region", "crop", "transparent_bg", "transparent", "outline_px", "outline", "outline_color", "slice", "ref_compare", "part_compare",
         "ref_crop", "use_ref_camera", "align", "overlay", "ref_marks", "render_marks",
         "mask", "ref_mask", "shadow_reject",
         "parts", "exclude_groups", "exclude_parts", "verbose",
@@ -307,6 +307,11 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
             "part", "levels", "smooth", "crease_angle_deg", "crease_deg",
         ]),
         "decimate" => Some(&["part", "target_tris"]),
+        "make_lods" | "lods" => Some(&[
+            "part", "parts", "group", "ratios", "levels", "out_dir", "dir", "prefix",
+            "tex_max_sizes", "max_tex_sizes", "keep_in_scene", "keep", "export_glb",
+        ]),
+        "game_budget" | "budget" => Some(&["part", "parts", "group"]),
         "set_material" | "material" | "mat" => Some(&[
             "part", "parts", "group", "preset", "type", "color", "use_preset_color",
             "metallic", "roughness", "opacity", "ior", "clearcoat", "clearcoat_roughness",
@@ -359,6 +364,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "rig_auto_bind" => Some(&["mode", "joint_blend", "joint_radius", "include_base", "overwrite", "only_unbound", "floating_parts"]),
         "rig_bind_part" => Some(&["part", "parts", "group", "bone"]),
         "rig_skin_part" => Some(&["part", "bones", "mode", "joint_blend", "joint_radius"]),
+        "rig_transfer_weights" => Some(&["part", "parts", "group", "source", "from", "sources", "source_group", "k", "neighbors", "smooth_iters", "smooth", "max_dist"]),
         "rig_set_weights" => Some(&["part", "bone", "weight", "verts", "center", "pos", "radius"]),
         "pose_set" => Some(&["bone", "clear", "pos", "poses", "rot", "rot_deg", "scale"]),
         "anim_create" => Some(&["name", "duration", "fps", "looping"]),
@@ -447,6 +453,11 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "tex_bake" => Some(&[
             "name", "tex", "normal_strength", "strength", "normal_format", "smooth_height",
             "ao_strength", "ao_radius", "ao_to_albedo", "micro_grain", "alpha_bleed", "recompute_normal",
+        ]),
+        "tex_bake_mesh" => Some(&[
+            "name", "tex", "part", "parts", "group", "ao_rays", "rays", "ao_dist", "dist",
+            "self_only", "write_ao", "curvature_channel", "curv_channel", "gradient_channel", "grad_channel",
+            "padding", "pad", "curvature_contrast", "contrast", "seed",
         ]),
         "tex_inspect" => Some(&[
             "name", "tex", "view", "tile_2x2", "light", "lighting", "light_pos", "spec",
@@ -991,15 +1002,27 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
     }
     let mode = RenderMode::from_str(mode_s);
     let mut warnings = Vec::new();
-    // Default to single-view (sheet=false) for Studio/PathTrace, explicit view/yaw/pitch, OR region/crop!
+    // Default to single-view (sheet=false) for Studio/PathTrace, explicit view/yaw/pitch, region/crop, OR transparent_bg!
+    let transparent_bg = b1(r.get("transparent_bg").or_else(|| r.get("transparent")), false);
     let raw_region = r.get("region").or_else(|| r.get("crop")).filter(|v| !v.is_null());
     let explicit_view = r.get("view").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
         || r.get("yaw").is_some()
         || r.get("pitch").is_some()
-        || raw_region.is_some();
+        || raw_region.is_some()
+        || transparent_bg;
     let sheet = match r.get("sheet").and_then(|v| v.as_bool()) {
         Some(b) => b,
         None => if matches!(mode, RenderMode::Studio | RenderMode::PathTrace) || explicit_view { false } else { default_sheet },
+    };
+    if transparent_bg && sheet {
+        warnings.push("inspect 'transparent_bg' applies to single-view renders only (pass sheet=false)".into());
+    }
+    let outline_px = nonneg_u32_arg(r.get("outline_px").or_else(|| r.get("outline")), 0, "outline_px")?.min(12);
+    let outline_color: [u8; 3] = if let Some(ov) = r.get("outline_color").filter(|v| !v.is_null()) {
+        let cf = color_arg_strict(Some(ov), [0.06, 0.07, 0.09], "outline_color")?;
+        [(cf[0].clamp(0.0, 1.0) * 255.0).round() as u8, (cf[1].clamp(0.0, 1.0) * 255.0).round() as u8, (cf[2].clamp(0.0, 1.0) * 255.0).round() as u8]
+    } else {
+        [16, 18, 24]
     };
     let parse_dim = |key: &str, default_v: u32| -> Result<u32, String> {
         match r_colliding.get(key) {
@@ -1149,15 +1172,15 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         only_part: r.get("only_part").or_else(|| r.get("only")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
         zoom_part: r.get("zoom_part").and_then(|v| v.as_str()).map(|s| s.to_string()),
         zoom_box,
-        show_grid: b1(r.get("grid"), true),
-        show_rulers: b1(r.get("rulers"), true),
+        show_grid: b1(r.get("grid"), !transparent_bg),
+        show_rulers: b1(r.get("rulers"), !transparent_bg),
         show_wire: b1(r.get("wire"), false),
         show_bbox: b1(r.get("bbox"), false),
         show_handles: b1(r.get("handles"), false),
         show_lattice: b1(r.get("lattice"), false),
         show_faces: b1(r.get("faces"), false),
         show_verts: b1(r.get("verts"), false),
-        show_labels: b1(r.get("labels"), true),
+        show_labels: b1(r.get("labels"), !transparent_bg),
         show_skeleton: b1(r.get("skeleton"), false),
         lighting: lighting_s.to_string(),
         shadows: b1(r.get("shadows"), true),
@@ -1260,6 +1283,9 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         } else {
             None
         },
+        transparent_bg: transparent_bg && !sheet,
+        outline_px,
+        outline_color,
         title: r.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()),
     }, warnings))
 }
@@ -1652,6 +1678,84 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             state.ref_image = Some(img);
             let resp = json!({ "ok": true, "cmd": "ref_set", "path": resolved_str, "width": w, "height": h, "op_ms": ms(t0) });
             attach_optional_render(state, cmd, resp, false, true)
+        }
+        "game_budget" | "budget" => {
+            let filter_targets: Option<Vec<String>> = if cmd.get("part").is_some() || cmd.get("parts").is_some() || cmd.get("group").is_some() {
+                Some(resolve_target_parts_readonly(state, cmd)?)
+            } else {
+                None
+            };
+            let mut total_tris = 0usize;
+            let mut total_verts = 0usize;
+            let mut vis_parts = 0usize;
+            let mut unique_mats: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut used_tex_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (name, p) in &state.scene.parts {
+                if let Some(ref ft) = filter_targets {
+                    if !ft.contains(name) { continue; }
+                } else if !p.visible {
+                    continue;
+                }
+                if p.mesh.is_empty() { continue; }
+                vis_parts += 1;
+                total_tris += p.mesh.indices.len();
+                total_verts += p.mesh.positions.len();
+                unique_mats.insert(p.material.signature_key());
+                for tk in [&p.material.albedo_tex, &p.material.normal_tex, &p.material.mr_tex, &p.material.emissive_tex] {
+                    if let Some(k) = tk { used_tex_keys.insert(k.clone()); }
+                }
+            }
+            let mut tex_pixels = 0u64;
+            let mut max_tex_dim = 0u32;
+            for tk in &used_tex_keys {
+                if let Some(t) = state.scene.textures.get(tk) {
+                    tex_pixels += t.width as u64 * t.height as u64;
+                    max_tex_dim = max_tex_dim.max(t.width).max(t.height);
+                }
+            }
+            let vram_raw_mb = (tex_pixels as f64 * 4.0 * 1.333) / (1024.0 * 1024.0); // RGBA8 + mipmaps
+            let vram_bc7_mb = (tex_pixels as f64 * 1.0 * 1.333) / (1024.0 * 1024.0); // BC7/ASTC 8bpp + mipmaps
+            let bone_count = state.scene.rig.as_ref().map(|r| r.bones.len()).unwrap_or(0);
+            let anim_count = state.scene.animations.len();
+            let tier = if total_tris <= 3_000 && unique_mats.len() <= 2 && max_tex_dim <= 512 {
+                "lightweight_prop"
+            } else if total_tris <= 15_000 && unique_mats.len() <= 6 {
+                "stylized_game"
+            } else if total_tris <= 60_000 {
+                "mid_poly_hero"
+            } else {
+                "high_poly_showcase"
+            };
+            let mut hints: Vec<String> = Vec::new();
+            if vis_parts > 16 && vis_parts > unique_mats.len().saturating_mul(4) {
+                hints.push(format!("{vis_parts} visible parts share {} material(s) — merge static parts by material to cut draw calls", unique_mats.len()));
+            }
+            if max_tex_dim >= 1024 && total_tris <= 8_000 {
+                hints.push(format!("max texture is {max_tex_dim}px on a lightweight mesh — make_lods with tex_max_sizes=[512,256] will cut VRAM 4x-16x"));
+            }
+            if total_tris > 25_000 {
+                hints.push(format!("{total_tris} tris — generate LOD1/LOD2 with make_lods for distant instances"));
+            }
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true,
+                    "cmd": "game_budget",
+                    "visible_parts": vis_parts,
+                    "total_tris": total_tris,
+                    "total_verts": total_verts,
+                    "unique_materials": unique_mats.len(),
+                    "texture_count": used_tex_keys.len(),
+                    "max_tex_dim": max_tex_dim,
+                    "est_vram_rgba_mb": (vram_raw_mb * 100.0).round() / 100.0,
+                    "est_vram_compressed_mb": (vram_bc7_mb * 100.0).round() / 100.0,
+                    "bone_count": bone_count,
+                    "anim_count": anim_count,
+                    "tier": tier,
+                    "hints": hints,
+                    "op_ms": ms(t0),
+                }),
+                png_bytes: None,
+            })
         }
         "stats" | "status" => {
             let want_full = b1(cmd.get("full").or_else(|| cmd.get("verbose")).or_else(|| cmd.get("include_parts")), state.scene.parts.len() <= 64);
@@ -3254,41 +3358,203 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let skin_snap = snapshot_part_skin(state, name);
             state.push_undo(&format!("decimate:{name}"));
-            let pre_tex = state.scene.parts.get(name).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
             let p = state.scene.parts.get_mut(name).unwrap();
-            let had_uvs = !p.mesh.uvs.is_empty();
+            let had_uvs = p.mesh.uvs.len() == p.mesh.positions.len() && !p.mesh.uvs.is_empty();
             let had_tex = p.material.has_textures();
             let had_morphs = !p.mesh.morph_targets.is_empty();
-            if had_tex && p.mesh.uvs.len() == p.mesh.positions.len() {
-                if let Some(ref tex) = pre_tex {
-                    crate::import::bake_tex_into_mesh(&mut p.mesh, tex);
+            let before = p.mesh.indices.len();
+            // Only weld raw untextured triangle-soup meshes; preserve UV seams & textures when UVs exist!
+            if !had_uvs {
+                let (welded, w_rem) = crate::modeling::weld_positions_for_topology(&p.mesh);
+                if w_rem > 0 {
+                    p.mesh = welded;
                 }
             }
-            let before = p.mesh.indices.len();
-            // Weld coincident UV-seam / triangle-soup vertices before QEM so imported glTFs simplify seamlessly without tearing!
-            let (welded, w_rem) = crate::modeling::weld_positions_for_topology(&p.mesh);
-            if w_rem > 0 {
-                p.mesh = welded;
-            }
             p.mesh.decimate_qem(target);
-            restore_part_skin(&mut p.mesh, skin_snap);
+            if p.mesh.skin_weights.len() != p.mesh.positions.len() {
+                restore_part_skin(&mut p.mesh, skin_snap);
+            }
             p.lattice = None;
             p.handles.clear();
             let mut warnings: Vec<String> = Vec::new();
             if had_tex && p.mesh.uvs.len() != p.mesh.positions.len() {
                 p.material.clear_textures();
-                warnings.push("decimate rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps".into());
-            } else if had_uvs || had_morphs {
-                warnings.push(format!(
-                    "decimate changed mesh topology and cleared {}{}{}; re-run uv_unwrap / morph_save if needed",
-                    if had_uvs { "UVs" } else { "" },
-                    if had_uvs && had_morphs { " and " } else { "" },
-                    if had_morphs { "morph targets" } else { "" }
-                ));
+                warnings.push("decimate rebuilt topology without UVs; detached UV maps".into());
+            } else if had_morphs {
+                warnings.push("decimate changed mesh topology and cleared morph targets; re-run morph_save if needed".into());
             }
-            let mut resp = json!({ "ok": true, "cmd": "decimate", "part": name, "before_tris": before, "after_tris": p.mesh.indices.len(), "op_ms": ms(t0) });
+            let mut resp = json!({ "ok": true, "cmd": "decimate", "part": name, "before_tris": before, "after_tris": p.mesh.indices.len(), "uvs_preserved": p.mesh.uvs.len() == p.mesh.positions.len() && had_uvs, "op_ms": ms(t0) });
             if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
             attach_optional_render(state, cmd, resp, false, true)
+        }
+        "make_lods" | "lods" => {
+            let targets: Vec<String> = if cmd.get("part").is_some() || cmd.get("parts").is_some() || cmd.get("group").is_some() {
+                resolve_target_parts_readonly(state, cmd)?
+            } else {
+                state.scene.parts.iter()
+                    .filter(|(_, p)| p.visible && !p.mesh.is_empty())
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            };
+            if targets.is_empty() {
+                return Err("make_lods found no visible geometry to process".into());
+            }
+            let mut ratios: Vec<f32> = if let Some(arr) = cmd.get("ratios").or_else(|| cmd.get("levels")).and_then(|v| v.as_array()) {
+                let mut v = Vec::new();
+                for item in arr {
+                    let r = item.as_f64().ok_or("make_lods 'ratios' elements must be numbers in (0.01..=1.0]")? as f32;
+                    if !r.is_finite() || r <= 0.01 || r > 1.0 {
+                        return Err(format!("make_lods ratio {r} out of valid range (0.01..=1.0]"));
+                    }
+                    v.push(r);
+                }
+                if v.is_empty() { vec![1.0, 0.5, 0.2] } else { v }
+            } else {
+                vec![1.0, 0.5, 0.2]
+            };
+            let out_dir_s = s1(cmd.get("out_dir").or_else(|| cmd.get("dir")), "");
+            let want_export = b1(cmd.get("export_glb"), !out_dir_s.is_empty()) && !out_dir_s.is_empty();
+            let prepended_lod0 = want_export && ratios[0] < 0.999;
+            if prepended_lod0 {
+                ratios.insert(0, 1.0);
+            }
+            let keep_in_scene = b1(cmd.get("keep_in_scene").or_else(|| cmd.get("keep")), !want_export);
+            let default_prefix = if targets.len() == 1 { targets[0].clone() } else { sanitize(&state.scene.name) };
+            let prefix = sanitize(s1(cmd.get("prefix"), &default_prefix));
+            if prefix.is_empty() {
+                return Err("make_lods 'prefix' cannot be empty".into());
+            }
+            let mut tex_caps: Vec<Option<u32>> = if let Some(arr) = cmd.get("tex_max_sizes").or_else(|| cmd.get("max_tex_sizes")).and_then(|v| v.as_array()) {
+                let mut out = Vec::with_capacity(arr.len() + 1);
+                for v in arr {
+                    if v.is_null() {
+                        out.push(None);
+                    } else if let Some(f) = v.as_f64() {
+                        if !f.is_finite() || f < 0.0 {
+                            return Err(format!("make_lods 'tex_max_sizes' entry must be a non-negative number (got {f})"));
+                        }
+                        let n = f.round() as u32;
+                        out.push(if n == 0 { None } else { Some(n.clamp(16, 4096)) });
+                    } else {
+                        return Err("make_lods 'tex_max_sizes' entries must be numbers or null".into());
+                    }
+                }
+                if prepended_lod0 && out.len() == ratios.len() - 1 {
+                    out.insert(0, None);
+                }
+                out
+            } else {
+                ratios.iter().enumerate().map(|(i, &r)| {
+                    if i == 0 && r >= 0.999 { None } else if r >= 0.45 { Some(512) } else { Some(256) }
+                }).collect()
+            };
+            while tex_caps.len() < ratios.len() {
+                tex_caps.push(tex_caps.last().copied().flatten());
+            }
+            let resolved_dir = if want_export {
+                let d = resolve_write_path(state, out_dir_s, true)?;
+                std::fs::create_dir_all(&d).map_err(|e| format!("failed to create out_dir: {e}"))?;
+                Some(d)
+            } else {
+                None
+            };
+
+            // Pre-check that keep_in_scene won't overwrite any locked existing *_lod{li} part!
+            if keep_in_scene {
+                for (li, &ratio) in ratios.iter().enumerate() {
+                    if li > 0 || ratio < 0.999 {
+                        for pn in &targets {
+                            let new_name = format!("{pn}_lod{li}");
+                            if state.scene.parts.get(&new_name).map(|p| p.locked).unwrap_or(false) {
+                                return Err(format!("cannot overwrite locked LOD part '{new_name}'"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Build isolated base scene containing only target parts + shared rig/animations/textures
+            let mut base_scene = state.scene.clone();
+            let target_set: std::collections::HashSet<&str> = targets.iter().map(|s| s.as_str()).collect();
+            base_scene.parts.retain(|k, _| target_set.contains(k.as_str()));
+            for p in base_scene.parts.values_mut() {
+                p.visible = true;
+            }
+            let orig_tris = base_scene.total_tris().max(1);
+
+            let mut staged_inserts: Vec<(String, crate::scene::Part)> = Vec::new();
+            let mut lod_reports: Vec<Value> = Vec::with_capacity(ratios.len());
+            for (li, &ratio) in ratios.iter().enumerate() {
+                let mut lod_scene = base_scene.clone();
+                if ratio < 0.999 {
+                    for (pn, p) in lod_scene.parts.iter_mut() {
+                        let t0_part = p.mesh.indices.len();
+                        if t0_part <= 8 { continue; }
+                        let tgt = ((t0_part as f32 * ratio).round() as usize).max(4).min(t0_part);
+                        let has_uvs = p.mesh.uvs.len() == p.mesh.positions.len() && !p.mesh.uvs.is_empty();
+                        let skin_snap = snapshot_part_skin(state, pn);
+                        if !has_uvs {
+                            let (welded, w_rem) = crate::modeling::weld_positions_for_topology(&p.mesh);
+                            if w_rem > 0 { p.mesh = welded; }
+                        }
+                        p.mesh.decimate_qem(tgt);
+                        if p.mesh.skin_weights.len() != p.mesh.positions.len() {
+                            restore_part_skin(&mut p.mesh, skin_snap);
+                        }
+                    }
+                }
+                let lod_tris = lod_scene.total_tris();
+                let lod_verts = lod_scene.total_verts();
+                let max_tex_dim = tex_caps.get(li).copied().flatten();
+                let mut entry = json!({
+                    "level": li,
+                    "ratio": (ratio * 1000.0).round() / 1000.0,
+                    "tris": lod_tris,
+                    "verts": lod_verts,
+                    "reduction_pct": ((1.0 - lod_tris as f64 / orig_tris as f64) * 1000.0).round() / 10.0,
+                    "max_tex_dim": max_tex_dim,
+                });
+                if let Some(ref dir) = resolved_dir {
+                    let glb_path = dir.join(format!("{prefix}_LOD{li}.glb"));
+                    let bytes = crate::io::export_glb_ex(&glb_path, &lod_scene, max_tex_dim)?;
+                    entry["path"] = json!(glb_path.display().to_string());
+                    entry["glb_bytes"] = json!(bytes);
+                }
+                if keep_in_scene && (li > 0 || ratio < 0.999) {
+                    let grp = format!("lod{li}");
+                    let mut created_names = Vec::new();
+                    for (pn, mut part) in lod_scene.parts {
+                        let new_name = format!("{pn}_lod{li}");
+                        part.name = new_name.clone();
+                        part.group = grp.clone();
+                        part.visible = false; // Keep LOD copies hidden by default so main viewport stays clean!
+                        part.locked = false;
+                        part.handles.clear();
+                        part.lattice = None;
+                        part.sdf = None;
+                        created_names.push(new_name.clone());
+                        staged_inserts.push((new_name, part));
+                    }
+                    entry["group"] = json!(grp);
+                    entry["parts"] = json!(created_names);
+                }
+                lod_reports.push(entry);
+            }
+            if !staged_inserts.is_empty() {
+                state.push_undo(&format!("make_lods:{prefix}"));
+                for (new_name, part) in staged_inserts {
+                    state.scene.parts.insert(new_name, part);
+                }
+            }
+            let resp = json!({
+                "ok": true,
+                "cmd": "make_lods",
+                "prefix": prefix,
+                "base_tris": orig_tris,
+                "lods": lod_reports,
+                "op_ms": ms(t0),
+            });
+            attach_optional_render(state, cmd, resp, false, false)
         }
         "bake_ao" => {
             let name = s1(cmd.get("part"), "all");
@@ -5380,7 +5646,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
         "uv_unwrap" => {
             let mode = s1(cmd.get("mode"), "box");
             if !is_valid_uv_mode(mode) {
-                return Err(format!("unknown uv_unwrap mode '{mode}'; valid: world_box, slope, roof, box, triplanar, spherical, cylindrical, planar, planar_x, planar_y, planar_z, top, front, side"));
+                return Err(format!("unknown uv_unwrap mode '{mode}'; valid: atlas, smart, world_box, slope, roof, box, triplanar, spherical, cylindrical, planar, planar_x, planar_y, planar_z, top, front, side"));
             }
             let targets = resolve_target_parts(state, cmd)?;
             let uv_opts = parse_uv_options(cmd, mode);
@@ -5961,6 +6227,56 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let mut report = crate::rig::auto_bind_parts(&mut work_scene, mode, joint_blend, include_base, overwrite)?;
             state.push_undo("rig_auto_bind");
+            state.scene = work_scene;
+            report["op_ms"] = json!(ms(t0));
+            attach_optional_render(state, cmd, report, false, false)
+        }
+        "rig_transfer_weights" => {
+            let targets = resolve_target_parts(state, cmd)?;
+            for tn in &targets {
+                if state.scene.parts.get(tn).map(|p| p.locked).unwrap_or(false) {
+                    return Err(format!("part '{tn}' is locked"));
+                }
+            }
+            let mut sources: Vec<String> = Vec::new();
+            let mut explicit_source = false;
+            if let Some(sv) = cmd.get("source").or_else(|| cmd.get("from")).filter(|v| !v.is_null()) {
+                let s = sv.as_str().ok_or("rig_transfer_weights 'source' must be a part name string")?;
+                if !s.is_empty() {
+                    explicit_source = true;
+                    sources.push(s.to_string());
+                }
+            }
+            if let Some(av) = cmd.get("sources").filter(|v| !v.is_null()) {
+                let arr = av.as_array().ok_or("rig_transfer_weights 'sources' must be an array of part names")?;
+                explicit_source = true;
+                for v in arr {
+                    let s = v.as_str().ok_or("rig_transfer_weights 'sources' entries must be strings")?;
+                    if !s.is_empty() && !sources.iter().any(|x| x == s) {
+                        sources.push(s.to_string());
+                    }
+                }
+            }
+            if let Some(sgv) = cmd.get("source_group").filter(|v| !v.is_null()) {
+                let sg = sgv.as_str().ok_or("rig_transfer_weights 'source_group' must be a string")?;
+                if !sg.is_empty() {
+                    explicit_source = true;
+                    for (pn, p) in &state.scene.parts {
+                        if p.group == sg && !sources.iter().any(|x| x == pn) {
+                            sources.push(pn.clone());
+                        }
+                    }
+                }
+            }
+            if explicit_source && sources.is_empty() {
+                return Err("rig_transfer_weights explicit source/sources/source_group matched 0 parts".into());
+            }
+            let k = (nonneg_u32_arg(cmd.get("k").or_else(|| cmd.get("neighbors")), 6, "k")? as usize).clamp(1, 16);
+            let smooth_iters = (nonneg_u32_arg(cmd.get("smooth_iters").or_else(|| cmd.get("smooth")), 2, "smooth_iters")? as usize).min(8);
+            let max_dist = cmd.get("max_dist").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v as f32);
+            let mut work_scene = state.scene.clone();
+            let mut report = crate::rig::transfer_skin_weights(&mut work_scene, &targets, &sources, k, smooth_iters, max_dist)?;
+            state.push_undo(&format!("rig_transfer_weights:{}", targets.len()));
             state.scene = work_scene;
             report["op_ms"] = json!(ms(t0));
             attach_optional_render(state, cmd, report, false, false)
@@ -6702,6 +7018,37 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
     }
 }
 
+fn resolve_target_parts_readonly(state: &ProjectState, cmd: &Value) -> Result<Vec<String>, String> {
+    if let Some(arr) = cmd.get("parts").and_then(|v| v.as_array()) {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let n = item.as_str().ok_or("parts[] entries must be strings")?;
+            if !state.scene.parts.contains_key(n) {
+                return Err(format!("part '{n}' not found"));
+            }
+            out.push(n.to_string());
+        }
+        if out.is_empty() { return Err("parts[] is empty".into()); }
+        return Ok(out);
+    }
+    if let Some(grp) = cmd.get("group").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let out: Vec<String> = state.scene.parts.iter()
+            .filter(|(_, p)| p.group == grp)
+            .map(|(n, _)| n.clone())
+            .collect();
+        if out.is_empty() { return Err(format!("no parts in group '{grp}'")); }
+        return Ok(out);
+    }
+    let part_s = s1(cmd.get("part"), "all");
+    if part_s == "all" || part_s == "*" {
+        Ok(state.scene.parts.keys().cloned().collect())
+    } else if state.scene.parts.contains_key(part_s) {
+        Ok(vec![part_s.to_string()])
+    } else {
+        Err(format!("part '{part_s}' not found"))
+    }
+}
+
 fn resolve_target_parts(state: &ProjectState, cmd: &Value) -> Result<Vec<String>, String> {
     if let Some(arr) = cmd.get("parts").and_then(|v| v.as_array()) {
         let mut out = Vec::with_capacity(arr.len());
@@ -7010,6 +7357,29 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                 resp["warnings"] = json!(tex_warnings);
             }
             attach_optional_render(state, cmd, resp, false, false)
+        }
+        "tex_bake_mesh" => {
+            let name = tex_name();
+            if name.is_empty() { return Err("tex_bake_mesh requires 'name'".into()); }
+            if !state.tex_canvases.contains_key(&name) {
+                return Err(format!("texture canvas '{name}' not found (create with tex_new first)"));
+            }
+            let targets = resolve_target_parts_readonly(state, cmd)?;
+            let ao_rays = nonneg_u32_arg(cmd.get("ao_rays").or_else(|| cmd.get("rays")), 24, "ao_rays")?.clamp(4, 128);
+            let ao_dist = cmd.get("ao_dist").or_else(|| cmd.get("dist")).and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v as f32);
+            let self_only = b1(cmd.get("self_only"), false);
+            let write_ao = b1(cmd.get("write_ao"), true);
+            let curv_ch = cmd.get("curvature_channel").or_else(|| cmd.get("curv_channel")).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let grad_ch = cmd.get("gradient_channel").or_else(|| cmd.get("grad_channel")).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let padding = nonneg_u32_arg(cmd.get("padding").or_else(|| cmd.get("pad")), 8, "padding")?;
+            let contrast = finite_f1(cmd.get("curvature_contrast").or_else(|| cmd.get("contrast")), 1.0, "curvature_contrast")?;
+            let seed = nonneg_u32_arg(cmd.get("seed"), 1, "seed")?;
+            let mut canvas = state.tex_canvases.remove(&name).unwrap();
+            let res = canvas.bake_from_mesh(&state.scene, &targets, ao_rays, ao_dist, self_only, write_ao, curv_ch, grad_ch, padding, contrast, seed);
+            state.tex_canvases.insert(name, canvas);
+            let mut report = res?;
+            report["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: report, png_bytes: None })
         }
         _ => {
             let name = tex_name();

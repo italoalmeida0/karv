@@ -3107,6 +3107,48 @@ pub fn uv_unwrap_mesh_ex(mesh: &mut Mesh, opts: &UvOptions) {
             }
             apply_per_corner_uvs(mesh, &corner_uvs);
         }
+        "atlas" | "smart" | "unique" => {
+            // Non-overlapping 6-direction 3x2 UV atlas with clean 4% gutter margins — ideal for tex_bake_mesh & unique prop painting!
+            let mut corner_uvs = Vec::with_capacity(mesh.indices.len());
+            let cell_w = 1.0f32 / 3.0;
+            let cell_h = 0.5f32;
+            let pad = 0.04f32;
+            let inner = 1.0 - 2.0 * pad;
+            let sx = sz.x.max(1e-4);
+            let sy = sz.y.max(1e-4);
+            let sz_d = sz.z.max(1e-4);
+            for &[ia, ib, ic] in &mesh.indices {
+                let pa = mesh.positions[ia as usize];
+                let pb = mesh.positions[ib as usize];
+                let pc = mesh.positions[ic as usize];
+                let n = (pb - pa).cross(pc - pa).norm_or(Vec3::Y);
+                let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
+                let (cell_col, cell_row, face_id) = if az >= ax && az >= ay {
+                    if n.z >= 0.0 { (0.0f32, 0.0f32, 0u8) } else { (1.0, 0.0, 1) }
+                } else if ax >= ay {
+                    if n.x >= 0.0 { (2.0, 0.0, 2) } else { (0.0, 1.0, 3) }
+                } else if n.y >= 0.0 {
+                    (1.0, 1.0, 4)
+                } else {
+                    (2.0, 1.0, 5)
+                };
+                let proj = |p: Vec3| -> [f32; 2] {
+                    let (lu, lv) = match face_id {
+                        0 => ((p.x - bb.min.x) / sx, (bb.max.y - p.y) / sy),
+                        1 => ((bb.max.x - p.x) / sx, (bb.max.y - p.y) / sy),
+                        2 => ((bb.max.z - p.z) / sz_d, (bb.max.y - p.y) / sy),
+                        3 => ((p.z - bb.min.z) / sz_d, (bb.max.y - p.y) / sy),
+                        4 => ((p.x - bb.min.x) / sx, (p.z - bb.min.z) / sz_d),
+                        _ => ((p.x - bb.min.x) / sx, (bb.max.z - p.z) / sz_d),
+                    };
+                    let u = (cell_col + pad + lu.clamp(0.0, 1.0) * inner) * cell_w;
+                    let v = (cell_row + pad + lv.clamp(0.0, 1.0) * inner) * cell_h;
+                    xform_uv(u, v, opts)
+                };
+                corner_uvs.push([proj(pa), proj(pb), proj(pc)]);
+            }
+            apply_per_corner_uvs(mesh, &corner_uvs);
+        }
         _ => {
             // Clean box projection (per-face seam-split so sharp corners never smear; top-down V!)
             let mut corner_uvs = Vec::with_capacity(mesh.indices.len());
