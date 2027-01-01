@@ -2607,63 +2607,319 @@ pub fn array_mesh(
 }
 
 // ---------------------------------------------------------------------------
-// 9) Automatic UV Unwrapping (`box` triplanar, `planar`, `cylindrical`, `spherical`)
+// 9) Production UV Unwrapping (`world_box`, `slope`/`roof`, `box`, `planar`, `cylindrical`, `spherical`)
+//    with clean seam vertex splitting (zero corner smearing!) + `uv_transform_mesh`
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+pub struct UvOptions {
+    pub mode: String,
+    pub scale_u: f32,
+    pub scale_v: f32,
+    pub tile_size: f32,
+    pub offset_u: f32,
+    pub offset_v: f32,
+    pub rotate_deg: f32,
+    pub flip_u: bool,
+    pub flip_v: bool,
+}
+
+impl Default for UvOptions {
+    fn default() -> Self {
+        Self {
+            mode: "box".into(),
+            scale_u: 1.0,
+            scale_v: 1.0,
+            tile_size: 1.0,
+            offset_u: 0.0,
+            offset_v: 0.0,
+            rotate_deg: 0.0,
+            flip_u: false,
+            flip_v: false,
+        }
+    }
+}
+
+#[inline]
+fn xform_uv(mut u: f32, mut v: f32, opts: &UvOptions) -> [f32; 2] {
+    if opts.flip_u { u = 1.0 - u; }
+    if opts.flip_v { v = 1.0 - v; }
+    if opts.rotate_deg.abs() > 1e-4 {
+        let a = opts.rotate_deg.to_radians();
+        let (s, c) = a.sin_cos();
+        let ru = u * c - v * s;
+        let rv = u * s + v * c;
+        u = ru;
+        v = rv;
+    }
+    [u * opts.scale_u + opts.offset_u, v * opts.scale_v + opts.offset_v]
+}
+
+/// Split only shared vertices whose incident triangles assign distinct UVs (>1e-3),
+/// eliminating UV smearing across sharp cube corners and gable roof ridges while preserving
+/// smooth vertex normals, colors, skinning, and morph targets!
+fn apply_per_corner_uvs(mesh: &mut Mesh, corner_uvs: &[[[f32; 2]; 3]]) {
+    use std::collections::HashMap;
+    if mesh.indices.is_empty() || corner_uvs.len() != mesh.indices.len() {
+        return;
+    }
+    let has_norm = mesh.normals.len() == mesh.positions.len();
+    let has_skin = mesh.skin_joints.len() == mesh.positions.len()
+        && mesh.skin_weights.len() == mesh.positions.len();
+    let valid_morphs: Vec<(String, Vec<[f32; 3]>)> = mesh
+        .morph_targets
+        .iter()
+        .filter(|(_, d)| d.len() == mesh.positions.len())
+        .map(|(k, d)| (k.clone(), d.clone()))
+        .collect();
+    let mut new_morphs: Vec<Vec<[f32; 3]>> = valid_morphs
+        .iter()
+        .map(|_| Vec::with_capacity(mesh.positions.len()))
+        .collect();
+
+    let mut new_pos = Vec::with_capacity(mesh.positions.len());
+    let mut new_norm = if has_norm { Vec::with_capacity(mesh.normals.len()) } else { Vec::new() };
+    let mut new_col = Vec::with_capacity(mesh.colors.len());
+    let mut new_uv = Vec::with_capacity(mesh.positions.len());
+    let mut new_sj = if has_skin { Vec::with_capacity(mesh.skin_joints.len()) } else { Vec::new() };
+    let mut new_sw = if has_skin { Vec::with_capacity(mesh.skin_weights.len()) } else { Vec::new() };
+    let mut new_idx = Vec::with_capacity(mesh.indices.len());
+    let mut map: HashMap<(u32, i64, i64), u32> = HashMap::with_capacity(mesh.positions.len() * 2);
+
+    for (ti, &[ia, ib, ic]) in mesh.indices.iter().enumerate() {
+        let orig = [ia, ib, ic];
+        let uvs = corner_uvs[ti];
+        let mut tri_out = [0u32; 3];
+        for c in 0..3 {
+            let vi = orig[c];
+            let uv = uvs[c];
+            let key = (vi, (uv[0] as f64 * 1000.0).round() as i64, (uv[1] as f64 * 1000.0).round() as i64);
+            let dst_i = *map.entry(key).or_insert_with(|| {
+                let id = new_pos.len() as u32;
+                let u = vi as usize;
+                new_pos.push(mesh.positions[u]);
+                if has_norm { new_norm.push(mesh.normals[u]); }
+                new_col.push(mesh.colors[u]);
+                new_uv.push(uv);
+                if has_skin {
+                    new_sj.push(mesh.skin_joints[u]);
+                    new_sw.push(mesh.skin_weights[u]);
+                }
+                for (mi, (_, deltas)) in valid_morphs.iter().enumerate() {
+                    new_morphs[mi].push(deltas[u]);
+                }
+                id
+            });
+            tri_out[c] = dst_i;
+        }
+        new_idx.push(tri_out);
+    }
+
+    mesh.positions = new_pos;
+    if has_norm { mesh.normals = new_norm; }
+    mesh.colors = new_col;
+    mesh.uvs = new_uv;
+    if has_skin {
+        mesh.skin_joints = new_sj;
+        mesh.skin_weights = new_sw;
+    }
+    if !valid_morphs.is_empty() {
+        mesh.morph_targets.clear();
+        for ((k, _), deltas) in valid_morphs.into_iter().zip(new_morphs.into_iter()) {
+            mesh.morph_targets.insert(k, deltas);
+        }
+    }
+    mesh.indices = new_idx;
+    if has_norm && !mesh.flat_shading && mesh.normal_blend <= 1e-4 {
+        // Preserve pre-split smooth vertex normals across UV seam splits (only rebuild tri_normals)!
+        mesh.tri_normals = mesh.indices.iter().map(|&[a, b, c]| {
+            let pa = mesh.positions[a as usize];
+            let pb = mesh.positions[b as usize];
+            let pc = mesh.positions[c as usize];
+            (pb - pa).cross(pc - pa).norm_or(Vec3::Y)
+        }).collect();
+    } else {
+        mesh.compute_normals();
+    }
+}
+
 pub fn uv_unwrap_mesh(mesh: &mut Mesh, mode: &str, scale: f32) {
+    let mut opts = UvOptions::default();
+    opts.mode = mode.to_string();
+    opts.scale_u = scale.max(1e-4);
+    opts.scale_v = scale.max(1e-4);
+    uv_unwrap_mesh_ex(mesh, &opts);
+}
+
+pub fn uv_unwrap_mesh_ex(mesh: &mut Mesh, opts: &UvOptions) {
     mesh.ensure_normals();
     let nv = mesh.positions.len();
+    if nv == 0 {
+        return;
+    }
     let bb = mesh.bbox();
     let sz = bb.size();
     let span = sz.x.max(sz.y).max(sz.z).max(1e-4);
     let cen = bb.center();
-    let sc = scale.max(1e-3);
-    let mut uvs = Vec::with_capacity(nv);
+    let tile_sz = opts.tile_size.max(1e-3);
+    let mode = opts.mode.trim().to_ascii_lowercase();
 
-    match mode.to_ascii_lowercase().as_str() {
+    match mode.as_str() {
         "cylindrical" | "cylinder" => {
+            let mut uvs = Vec::with_capacity(nv);
             for &p in &mesh.positions {
                 let d = p - cen;
-                let u = (d.z.atan2(d.x) / std::f32::consts::TAU + 0.5) * sc;
-                let v = ((p.y - bb.min.y) / sz.y.max(1e-4)) * sc;
-                uvs.push([u, v]);
+                let u = d.z.atan2(d.x) / std::f32::consts::TAU + 0.5;
+                let v = (bb.max.y - p.y) / sz.y.max(1e-4);
+                uvs.push(xform_uv(u, v, opts));
             }
+            mesh.uvs = uvs;
         }
         "spherical" | "sphere" => {
+            let mut uvs = Vec::with_capacity(nv);
             for &p in &mesh.positions {
                 let d = (p - cen).norm_or(Vec3::Y);
-                let u = (d.z.atan2(d.x) / std::f32::consts::TAU + 0.5) * sc;
-                let v = (d.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI) * sc;
-                uvs.push([u, v]);
+                let u = d.z.atan2(d.x) / std::f32::consts::TAU + 0.5;
+                let v = d.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+                uvs.push(xform_uv(u, v, opts));
             }
+            mesh.uvs = uvs;
         }
-        "planar" | "front" => {
+        "planar" | "front" | "planar_z" => {
+            let mut uvs = Vec::with_capacity(nv);
             for &p in &mesh.positions {
-                let u = ((p.x - bb.min.x) / span) * sc;
-                let v = ((p.y - bb.min.y) / span) * sc;
-                uvs.push([u, v]);
+                let u = (p.x - bb.min.x) / span;
+                let v = (bb.max.y - p.y) / span;
+                uvs.push(xform_uv(u, v, opts));
             }
+            mesh.uvs = uvs;
+        }
+        "planar_x" | "side" => {
+            let mut uvs = Vec::with_capacity(nv);
+            for &p in &mesh.positions {
+                let u = (p.z - bb.min.z) / span;
+                let v = (bb.max.y - p.y) / span;
+                uvs.push(xform_uv(u, v, opts));
+            }
+            mesh.uvs = uvs;
+        }
+        "planar_y" | "top" | "ground" | "floor" => {
+            let mut uvs = Vec::with_capacity(nv);
+            for &p in &mesh.positions {
+                let u = p.x / tile_sz;
+                let v = p.z / tile_sz;
+                uvs.push(xform_uv(u, v, opts));
+            }
+            mesh.uvs = uvs;
+        }
+        "slope" | "roof" => {
+            // Pitch-aligned UV projection: U horizontal along eaves, V flowing strictly downhill!
+            // Splits shared ridge/corner vertices cleanly so gable/hip/conical roofs never smear!
+            let mut corner_uvs = Vec::with_capacity(mesh.indices.len());
+            for &[ia, ib, ic] in &mesh.indices {
+                let pa = mesh.positions[ia as usize];
+                let pb = mesh.positions[ib as usize];
+                let pc = mesh.positions[ic as usize];
+                let tri_n = (pb - pa).cross(pc - pa).norm_or(Vec3::Y);
+                let (u_ax, v_ax) = if tri_n.y.abs() > 0.992 {
+                    (Vec3::X, Vec3::Z)
+                } else {
+                    let u_a = Vec3::Y.cross(tri_n).norm_or(Vec3::X);
+                    let mut v_a = tri_n.cross(u_a).norm_or(Vec3::new(0.0, -1.0, 0.0));
+                    // Ensure +V always flows downhill (matching PNG top=ridge -> bottom=eave!)
+                    if v_a.y > 0.0 {
+                        v_a = -v_a;
+                    }
+                    (u_a, v_a)
+                };
+                let proj = |p: Vec3| -> [f32; 2] {
+                    let u = p.dot(u_ax) / tile_sz;
+                    let v = p.dot(v_ax) / tile_sz;
+                    xform_uv(u, v, opts)
+                };
+                corner_uvs.push([proj(pa), proj(pb), proj(pc)]);
+            }
+            apply_per_corner_uvs(mesh, &corner_uvs);
+        }
+        "world_box" | "world" | "triplanar" => {
+            // Constant real-world texel density (1.0 UV = tile_size meters) with clean seam splitting!
+            let mut corner_uvs = Vec::with_capacity(mesh.indices.len());
+            for &[ia, ib, ic] in &mesh.indices {
+                let pa = mesh.positions[ia as usize];
+                let pb = mesh.positions[ib as usize];
+                let pc = mesh.positions[ic as usize];
+                let n = (pb - pa).cross(pc - pa).norm_or(Vec3::Y);
+                let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
+                let proj = |p: Vec3| -> [f32; 2] {
+                    let (u, v) = if ay >= ax && ay >= az {
+                        (p.x / tile_sz, p.z / tile_sz)
+                    } else if ax >= az {
+                        let u_sign = if n.x >= 0.0 { -1.0 } else { 1.0 };
+                        ((p.z * u_sign) / tile_sz, -p.y / tile_sz)
+                    } else {
+                        let u_sign = if n.z >= 0.0 { 1.0 } else { -1.0 };
+                        ((p.x * u_sign) / tile_sz, -p.y / tile_sz)
+                    };
+                    xform_uv(u, v, opts)
+                };
+                corner_uvs.push([proj(pa), proj(pb), proj(pc)]);
+            }
+            apply_per_corner_uvs(mesh, &corner_uvs);
         }
         _ => {
-            // Seamless box / triplanar projection based on dominant vertex normal axis
-            for i in 0..nv {
-                let p = mesh.positions[i] - bb.min;
-                let n = mesh.normals.get(i).copied().unwrap_or(Vec3::Y);
-                let ax = n.x.abs();
-                let ay = n.y.abs();
-                let az = n.z.abs();
-                let (u, v) = if ay >= ax && ay >= az {
-                    (p.x / span, p.z / span)
-                } else if ax >= az {
-                    (p.z / span, p.y / span)
-                } else {
-                    (p.x / span, p.y / span)
+            // Clean box projection (per-face seam-split so sharp corners never smear; top-down V!)
+            let mut corner_uvs = Vec::with_capacity(mesh.indices.len());
+            for &[ia, ib, ic] in &mesh.indices {
+                let pa = mesh.positions[ia as usize];
+                let pb = mesh.positions[ib as usize];
+                let pc = mesh.positions[ic as usize];
+                let n = (pb - pa).cross(pc - pa).norm_or(Vec3::Y);
+                let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
+                let proj = |p: Vec3| -> [f32; 2] {
+                    let (u, v) = if ay >= ax && ay >= az {
+                        ((p.x - bb.min.x) / span, (p.z - bb.min.z) / span)
+                    } else if ax >= az {
+                        ((p.z - bb.min.z) / span, (bb.max.y - p.y) / span)
+                    } else {
+                        ((p.x - bb.min.x) / span, (bb.max.y - p.y) / span)
+                    };
+                    xform_uv(u, v, opts)
                 };
-                uvs.push([u * sc, v * sc]);
+                corner_uvs.push([proj(pa), proj(pb), proj(pc)]);
             }
+            apply_per_corner_uvs(mesh, &corner_uvs);
         }
     }
-    mesh.uvs = uvs;
+}
+
+pub fn uv_transform_mesh(
+    mesh: &mut Mesh,
+    scale_u: f32,
+    scale_v: f32,
+    offset_u: f32,
+    offset_v: f32,
+    rotate_deg: f32,
+    flip_u: bool,
+    flip_v: bool,
+) -> Result<usize, String> {
+    if mesh.uvs.len() != mesh.positions.len() || mesh.uvs.is_empty() {
+        return Err("part has no UVs (run uv_unwrap first)".into());
+    }
+    let opts = UvOptions {
+        mode: String::new(),
+        scale_u,
+        scale_v,
+        tile_size: 1.0,
+        offset_u,
+        offset_v,
+        rotate_deg,
+        flip_u,
+        flip_v,
+    };
+    for uv in &mut mesh.uvs {
+        *uv = xform_uv(uv[0], uv[1], &opts);
+    }
+    Ok(mesh.uvs.len())
 }
 
 // ---------------------------------------------------------------------------

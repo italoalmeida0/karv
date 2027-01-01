@@ -15,6 +15,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 png = "0.18"
 zune-jpeg = "0.5"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 monty = "1.8.0-beta.4"
 monty-types = "1.8.0-beta.4"
 

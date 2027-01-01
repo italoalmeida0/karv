@@ -1,27 +1,36 @@
 ---
 name: karv
 description: >-
-  Real-time 3D modeling, sculpting, hard-surface CAD, external asset import/repair
-  (.glb/.gltf/.obj/.stl), PBR materials/lighting, skeletal rigging, morph targets,
-  animation (contact sheets + H.264 MP4/GIF), 1:1 reference-matching, and export
-  using Karv (`karv_*` MCP tools or `karv` CLI). Use whenever the user asks to
-  create, import, fix, sculpt, edit, texture, rig, animate, render, or export 3D
-  models, characters, props, vehicles, architecture, or dioramas.
+  Real-time 3D modeling, sculpting, hard-surface CAD, procedural 2D/PBR texture
+  authoring (Albedo + F32 Height + Normal + Roughness + Metallic + AO + Emissive),
+  external asset import/repair (.glb/.gltf/.obj/.stl), PBR materials/lighting,
+  skeletal rigging, morph targets, animation (contact sheets + H.264 MP4/GIF),
+  1:1 reference-matching, and export using Karv (`karv_*` MCP tools or `karv` CLI).
+  Use whenever the user asks to create, import, fix, sculpt, edit, texture, paint
+  PBR textures/2D decals, rig, animate, render, or export 3D models, characters,
+  props, vehicles, architecture, or dioramas.
 ---
 
-# Karv 3D Studio
+# Karv 3D & PBR Texture Studio
 
 Use the **`karv`** MCP server (`karv_*` tools) by default — it returns rendered PNGs inline and keeps the scene warm in RAM. The identical `karv` CLI is also installed in `PATH` (`karv --help`, `karv run script.py`, `karv exec ...`).
 
-**Why work iteratively here:** Every edit, sculpt, and multi-view inspect finishes in milliseconds with zero operational friction — giving you 5–10× more inspect → critique → refine cycles than heavier tools. Never blind-dump a complex model in one script; sculpt like an artist, inspect visually at every step, and refine fast.
+**Why work iteratively here:** Every edit, sculpt, texture paint, and multi-view inspect finishes in milliseconds with zero operational friction — giving you 5–10× more inspect → critique → refine cycles than heavier tools. Never blind-dump a complex model in one script; sculpt like an artist, inspect visually at every step, and refine fast.
 
 ## Core Conventions
 - **Coordinates:** right-handed Y-up, meters, `+Z` faces camera, `+X` = character left / viewer right, `-X` = character right / viewer left, `Y = 0` ground.
 - **On-demand docs (never guess parameters):**
-  - `karv_docs(topic="index")` -> topics: `workflow`, `modeling`, `hardsurface`, `sculpt`, `materials`, `lighting`, `reference`, `rigging`, `animation`, `morphs`, `export`, `script`.
+  - `karv_docs(topic="index")` -> topics: `workflow`, `modeling`, `hardsurface`, `sculpt`, `materials`, `textures`, `lighting`, `reference`, `rigging`, `animation`, `morphs`, `export`, `script`.
   - `karv_docs(cmd="<command>")` or `karv_docs(query="<keyword>")` -> exact parameter schemas.
   - Inside `karv_script`: `karv.docs(...)` and `karv.schema(cmd)`.
-- **Fast batching:** Use `karv_script` (`import karv`) to execute 10–500 geometry/material/rigging steps in one call with automatic atomic rollback on error.
+- **Fast batching:** Use `karv_script` (`import karv`) to execute 10–500 geometry/texture/material/rigging steps in one call with automatic atomic rollback on error.
+
+## Procedural 2D PBR Texture Studio (`karv_texture` & `karv.tex_*`)
+- Author seamless stylized or realistic PBR texture sets (or standalone 2D decals/sprites/signs) in pure Rust (`tiny-skia`) without any browser:
+  - `tex_new(name, size=512, tile=True, bg=...)` -> 6 synchronized channels (`albedo`, 32-bit float `height`, `rough`, `metallic`, `emissive`, `ao`) with automatic 3×3 seamless tiling.
+  - Draw all channels together via `tex_poly` (with concentric ZBrush `bevel` + `tilt` + `bevel_highlight` + `clip_next=True`), `tex_path` (SVG Bézier), `tex_rect`/`tex_circle`/`tex_ellipse`/`tex_arc`/`tex_line`/`tex_text`, `tex_brush`, `tex_blade`, `tex_crack` (tapered V-groove), fast Rust `tex_scatter`, periodic `tex_noise`, compiled per-pixel `tex_expr`, `tex_layer_begin`/`tex_layer_end`, and `tex_filter`.
+  - Bake & visually verify: `tex_bake(name, normal_strength=2.8, normal_format="opengl"|"directx", ao_to_albedo=0.15)` -> `tex_inspect(name, view="sheet", tile_2x2=True, light="sun"|"torch")` (4-panel Albedo + Normal + Height/Rough + 3D Lit + `seam_error`).
+  - Export standalone PNGs (`tex_export(..., maps=["albedo","normal","roughness","height","ao","orm"])`), load external PNGs (`tex_load`), OR apply directly to 3D meshes (`tex_apply(name, part=..., uv_mode="slope"|"world_box", tile_size=1.2)`) and verify alignment with `inspect(mode="uv")` or `tex_uv_guide(part)`.
 
 ## Importing & Fixing External 3D Assets
 - `import_mesh(path=".glb|.gltf|.obj|.stl", replace=true, ground=true, normalize_height?)` preserves embedded PBR textures (`albedo`, `metallicRoughness`, `normal`, `emissive`, `MASK`/`BLEND` alpha), UVs, morphs, skeletons, and animations.
@@ -36,11 +45,11 @@ Work iteratively, part by part, verifying visually after every stage:
    - Solve camera with `ref_solve_camera(ground_ellipse | pairs | part_pairs | auto)` and use `ref_unproject` / `ref_ruler` / `ref_trace_*` to measure every sub-feature instead of eyeballing.
 2. **Build & refine per part/group:**
    - Always assign descriptive `name` and `group` (e.g., `head`, `hair`, `torso`, `boots`, `goggles`) for clean soloing, `part_compare`, and deterministic `rig_auto_bind`.
-   - Use explicit-ring `loft`, `lathe`, `extrude`, `tube`/`ribbon`/`spike`, SDF `clay_*`, hard-surface `boolean`/`bevel`/`shell`/`inset_extrude`/`array`/`subdivide`, and `sculpt` / `lattice_*` / `handles_*` / `conform` / `place_on`.
-   - Inspect (`inspect`, `part_compare`, `ref_compare`), refine until proportions and silhouettes match, then `approve_part` / `lock_part`.
-3. **Materials, painting & PBR showcase:**
-   - `set_material` presets (`metal`, `gold`, `glass`, `water`, `car_paint`, `fabric`, `leather`, `skin`, `wood`, `brick`, `emissive`, etc. — preserves imported PBR textures unless `clear_textures=true`) + `paint_fill` + `paint_wear` + `uv_unwrap`.
-   - Render hero previews with `inspect(mode="studio", lighting="studio"|"daylight"|"sunset"|"night_neon"|"dramatic")` (supports both single views and `sheet=true` 6-panel turnarounds).
+   - Use explicit-ring `loft`, `lathe`, `extrude`, `tube`/`ribbon`/`spike`, SDF `clay_*`, hard-surface `boolean`/`bevel`/`shell`/`cut_mesh` (exact tailoring + auto `hem_radius` piping)/`inset_extrude`/`array`/`subdivide`, and `sculpt` / `lattice_*` / `handles_*` / `conform` / `place_on`.
+   - Inspect (`inspect`, `part_compare`, `ref_compare` — supports Cyan=Ref/Red=3D internal-line anaglyph + 2-landmark `ref_marks`/`render_marks`), refine until proportions and silhouettes match, then `approve_part` / `lock_part`.
+3. **Materials, PBR textures, UVs & showcase:**
+   - `set_material` presets (`metal`, `gold`, `glass`, `water`, `car_paint`, `fabric`, `leather`, `skin`, `wood`, `brick`, `emissive`, etc.) + `tex_apply` + `uv_unwrap(mode="world_box"|"slope"|"roof"|"box"|"planar"|"cylindrical"|"spherical", tile_size=...)` + `uv_transform` + `paint_fill` + `paint_wear` + `shade(normal_target="ellipsoid", normal_blend=0.75)`.
+   - Render hero previews with `inspect(mode="uv")` (UV checker), `inspect(mode="shaded")` (live tangent-space normal maps), `inspect(mode="toon")` (cel-shaded + chromatic shadows + tinted outline), `inspect(mode="studio", lighting="studio"|"daylight"|"sunset"|"night_neon"|"dramatic")`, OR full multi-bounce Monte Carlo GI with `inspect(mode="pathtrace", samples=32, bounces=5, denoise=true)` + custom `light_add` & `set_environment`.
 4. **Rigging, morphs, animation & visual QA:**
    - `rig_template(preset="humanoid"|"chibi"|"biped"|"quadruped"|"humanoid_fingers"|"chibi_fingers", auto_fit=true)` + `rig_auto_bind` / `rig_bind_part` / `rig_skin_part`. Verify alignment with `inspect(skeleton=true)`.
    - Create clips via `anim_preset` (`idle`/`walk`/`run`/`jump`/`wave`/`attack`/`celebrate`) or `anim_create` + `anim_keyframe`.

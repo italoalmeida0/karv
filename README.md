@@ -122,13 +122,14 @@ Karv strips away every ounce of operational noise so the AI spends 100% of its b
 | **Organic & Procedural Modeling** | Primitives, explicit-ring `loft`, `lathe`, `extrude`, `tube`, `ribbon`, `spike`, `strand`, `hollow_frame`, `gem`, `conform`, `place_on`, `mirror_x`, groups, solo/lock/approve stages |
 | **Sculpting & SDF Clay** | Real-time brushes (`grab`, `inflate`, `deflate`, `smooth`, `flatten`, `crease`, `pinch`, `clay`, `noise`), metaball SDF `clay_*` with QEM decimation, FFD `lattice_*`, deformable `handles_*`, `morph_*` targets |
 | **Hard-Surface CAD** | Voxel/mesh `boolean` (`union`, `subtract`, `intersect`), `bevel`, `shell`, exact `cut_mesh` tailoring + automatic smooth `hem` piping, `inset_extrude`, linear/radial `array`, creased `subdivide`, `remesh`, `decimate` |
-| **PBR Materials & Painting** | Presets (`metal`, `brushed_metal`, `gold`, `chrome`, `carbon_fiber`, `glass`, `water`, `car_paint`, `fabric`, `leather`, `skin`, `wood`, `brick`, `rock`, `emissive`, etc.), procedural bump maps, `paint_fill` (solid/jitter/noise/height/checker), `paint_wear`, `uv_unwrap`, `shade(..., normal_target='ellipsoid')` |
+| **2D PBR Texture Studio** | Pure-Rust `tiny-skia` 6-channel PBR canvas (`Albedo`, 32-bit float `Height`, `Roughness`, `Metallic`, `Emissive`, `AO`) with auto 3×3 seamless tiling, ZBrush concentric `bevel` polygons, tapered V-groove `tex_crack`, painterly `tex_brush`/`tex_blade`, wind-swept `tex_scatter`, periodic `tex_noise` + compiled per-pixel `tex_expr` shader, OpenGL/DirectX Scharr Normal baking, 4-panel live 3D lit `tex_inspect` sheet, standalone PNG/ORM `tex_export`, and `tex_load` |
+| **PBR Materials, UV & Painting** | Presets (`metal`, `brushed_metal`, `gold`, `chrome`, `carbon_fiber`, `glass`, `water`, `car_paint`, `fabric`, `leather`, `skin`, `wood`, `brick`, `rock`, `emissive`, etc.), procedural bump maps, `tex_apply` + live tangent-space `normal_tex` across `shaded`/`toon`/`studio`/`pathtrace`, seam-split `uv_unwrap` (`world_box` constant texel density, downhill `slope`/`roof`, `planar`/`cylindrical`/`spherical`), `uv_transform`, `inspect(mode="uv")` checker, `tex_uv_guide`, `paint_fill`, `paint_wear`, `shade(..., normal_target='ellipsoid')` |
 | **CPU Raytracer, Toon & Path Tracer** | Interactive `shaded` rasterizer, cel-shaded `toon` renderer (chromatic shadows + tinted ink outline), fast `studio` PBR raytracer, and full multi-bounce Monte Carlo `pathtrace` renderer (SAH BVH, GGX VNDF, NEE + MIS, physical `area`/`disk`/`point`/`sun` lights via `light_add` & `set_environment`, Snell glass/water refraction, thin-lens DoF, SVGF wavelet + temporal denoiser, AgX-neutral tone map) |
 | **Skeletal Rigging** | Auto-fitted templates (`humanoid`, `humanoid_fingers`, `chibi`, `chibi_fingers`, `biped`, `quadruped`), custom bones, rigid per-part binding (`rig_auto_bind`, `rig_bind_part`), and joint-focused smooth skinning (`rig_skin_part`, `rig_set_weights`) |
 | **Animation & Video QA** | Parametric presets (`idle`, `walk`, `run`, `jump`, `wave`, `attack`, `celebrate`), custom keyframes, 8–12 frame `anim_sheet`, automated `anim_diagnose` (floor clipping, detached parts, inverted bends), and pure-Rust BT.601 H.264 `.mp4` (up to `1080p60`) / `.gif` + `turntable` export |
 | **1:1 Reference Matching** | Reference grid, color picker, foreground palette extraction, silhouette ratio measurement, radial contour tracing, camera solving (`ground_ellipse`, `pairs`, `part_pairs`, `auto`), pixel-to-3D unprojection, IoU comparison + Cyan/Red internal-line anaglyph & 2-landmark alignment (`ref_marks`/`render_marks`) |
 | **Import & Mesh Repair** | Pure-Rust `.glb`, `.gltf`, `.obj` (+ `.mtl`), and `.stl` import preserving embedded PBR textures (`baseColor`, `metallicRoughness`, `normal`, `emissive`, `MASK`/`BLEND` alpha, `KHR_texture_transform`), UVs, morphs, rigs & animations; `mesh_diagnose`, `mesh_repair` (weld, degenerate cleanup, winding fix, hole fill), `split_islands`, `bake_textures` |
-| **Agent Integrations** | 14 compact `karv_*` MCP tools with progressive on-demand `karv_docs` discovery, persistent HTTP daemon (`karv serve`), CLI (`karv`), and embedded Python 3 sandbox (`karv_script` / `karv run`) |
+| **Agent Integrations** | 15 compact `karv_*` MCP tools with progressive on-demand `karv_docs` discovery, persistent HTTP daemon (`karv serve`), CLI (`karv`), and embedded Python 3 sandbox (`karv_script` / `karv run`) |
 
 ---
 
@@ -202,14 +203,15 @@ A ready-to-use plugin bundle (including [`plugin/skills/karv/SKILL.md`](plugin/s
 
 ---
 
-## MCP Tool Surface (14 Tools)
+## MCP Tool Surface (15 Tools)
 
 Karv keeps its MCP tool schema compact and loads full parameter documentation on demand via `karv_docs`:
 
 | Tool | Purpose |
 | :--- | :--- |
-| `karv_docs` | On-demand docs by topic (`index`, `workflow`, `modeling`, `hardsurface`, `sculpt`, `materials`, `lighting`, `reference`, `rigging`, `animation`, `morphs`, `export`, `script`), keyword search, or command schema |
-| `karv_script` | In-process sandboxed Python 3 (`import karv`), 10–500 batched calls in milliseconds with automatic atomic rollback |
+| `karv_docs` | On-demand docs by topic (`index`, `workflow`, `modeling`, `hardsurface`, `sculpt`, `materials`, `textures`, `lighting`, `reference`, `rigging`, `animation`, `morphs`, `export`, `script`), keyword search, or command schema |
+| `karv_script` | In-process sandboxed Python 3 (`import karv`), 10–500 batched modeling/texture/rigging calls in milliseconds with automatic atomic rollback |
+| `karv_texture` | Procedural 2D/PBR texture studio: create/load canvases, bake OpenGL/DirectX Normal + AO + ORM maps, 4-panel 3D lit `tex_inspect`, `tex_apply` to 3D parts, standalone PNG `tex_export`, `tex_uv_guide` |
 | `karv_project` | New/open/save `.karv.json`, undo/redo, named snapshots, staging/approval/locks, script prelude |
 | `karv_part` | Primitives, external `.glb`/`.gltf`/`.obj`/`.stl` import & repair (`import_mesh`, `mesh_diagnose`, `mesh_repair`, `split_islands`, `bake_textures`), loft/lathe/extrude/tube/ribbon/spike, booleans, bevel, shell, inset, array, subdivide, materials & painting |
 | `karv_sculpt` | Sculpting brushes (`grab`, `inflate`, `deflate`, `smooth`, `flatten`, `crease`, `pinch`, `clay`, `noise`) |
@@ -238,9 +240,10 @@ Karv keeps its MCP tool schema compact and loads full parameter documentation on
 
 ## Testing
 
-Run the self-contained end-to-end integration test suite (covers CLI, MCP, sandboxed Python, atomic rollback, hard-surface booleans, SDF clay, sculpting, PBR studio rendering, rigging + fingers, animation QA, H.264 MP4, and GLB/OBJ/STL exports):
+Run both the pure-Rust unit/integration test suite (`cargo test`) and the end-to-end Python suite:
 
 ```bash
+cargo test
 python tests/integration_test.py --bin ./target/release/karv
 ```
 

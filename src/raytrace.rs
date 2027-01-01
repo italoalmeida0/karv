@@ -33,6 +33,7 @@ pub(crate) struct RtMat {
     pub(crate) albedo_tex: Option<u16>,
     pub(crate) mr_tex: Option<u16>,
     pub(crate) normal_tex: Option<u16>,
+    pub(crate) normal_scale: f32,
     pub(crate) emissive_tex: Option<u16>,
     /// 0 = OPAQUE, 1 = MASK, 2 = BLEND
     pub(crate) alpha_mode: u8,
@@ -65,6 +66,7 @@ impl RtMat {
             albedo_tex: m.albedo_tex.as_deref().and_then(|k| tex_lookup(k)),
             mr_tex: m.mr_tex.as_deref().and_then(|k| tex_lookup(k)),
             normal_tex: m.normal_tex.as_deref().and_then(|k| tex_lookup(k)),
+            normal_scale: m.normal_scale.clamp(0.0, 4.0),
             emissive_tex: m.emissive_tex.as_deref().and_then(|k| tex_lookup(k)),
             alpha_mode,
             alpha_cutoff: m.alpha_cutoff.clamp(0.0, 1.0),
@@ -797,10 +799,11 @@ impl SceneBvh {
         if t.has_uv && t.has_tangent {
             if let Some(tex_i) = mat.normal_tex {
                 let s = self.textures[tex_i as usize].sample_bilinear(uv[0], uv[1]);
-                let nx = s[0] * 2.0 - 1.0;
-                let ny = s[1] * 2.0 - 1.0;
+                let nx = (s[0] * 2.0 - 1.0) * mat.normal_scale;
+                let ny = (s[1] * 2.0 - 1.0) * mat.normal_scale;
                 let nz = (s[2] * 2.0 - 1.0).max(0.05);
-                let t_orth = (t.tangent - sn * sn.dot(t.tangent)).norm_or(Vec3::X);
+                let fb_t = if sn.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
+                let t_orth = (t.tangent - sn * sn.dot(t.tangent)).norm_or(fb_t);
                 let sign = if flipped { -t.tangent_sign } else { t.tangent_sign };
                 let b_orth = sn.cross(t_orth) * sign;
                 let mapped = (t_orth * nx - b_orth * ny + sn * nz).norm_or(sn);

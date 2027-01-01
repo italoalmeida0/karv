@@ -193,9 +193,13 @@ fn allowed_actions_for_tool(tool: &str) -> Option<&'static [&'static str]> {
             "mirror", "symmetrize", "conform", "shrinkwrap", "wrap", "conform_group", "measure_gap",
             "contact", "wrap_band", "band", "group_transform", "group_visible", "solo_group",
             "move_verts", "transform", "move", "delete", "remove", "rename", "visible", "shade",
-            "recolor", "subdivide", "decimate", "bake_ao",
+            "recolor", "subdivide", "decimate", "bake_ao", "uv_transform",
             "import_mesh", "import", "load_mesh", "import_glb", "import_obj", "import_stl",
             "mesh_diagnose", "mesh_repair", "split_islands", "bake_textures",
+        ]),
+        "karv_texture" => Some(&[
+            "tex_new", "tex_load", "tex_list", "tex_delete",
+            "tex_bake", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
         ]),
         "karv_lattice" => Some(&["lattice_init", "lattice_move", "lattice_bake", "lattice_clear"]),
         "karv_handles" => Some(&["handles_init", "handle_move", "handles_list", "morph_save", "morph_set", "morph_list"]),
@@ -292,7 +296,7 @@ fn tool_schemas() -> Value {
     json!([
         {
             "name": "karv_docs",
-            "description": "Search or read focused karv docs & exact command schemas on demand (topics: index, workflow, modeling, hardsurface, sculpt, materials, lighting, reference, rigging, animation, morphs, export, script).",
+            "description": "Search or read focused karv docs & exact command schemas on demand (topics: index, workflow, modeling, hardsurface, sculpt, materials, textures, lighting, reference, rigging, animation, morphs, export, script).",
             "annotations": ro,
             "inputSchema": {
                 "type": "object",
@@ -347,7 +351,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["add_part", "import_mesh", "mesh_diagnose", "mesh_repair", "split_islands", "bake_textures", "loft", "extrude", "lathe", "hollow_frame", "gem", "tube", "ribbon", "spike", "mirror_part", "set_material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array", "uv_unwrap", "paint_fill", "paint_wear", "displace_detail", "place_on", "scatter_on", "duplicate", "merge", "mirror", "symmetrize", "conform", "conform_group", "measure_gap", "contact", "wrap_band", "group_transform", "group_visible", "solo_group", "move_verts", "transform", "delete", "rename", "visible", "shade", "recolor", "subdivide", "decimate", "bake_ao"] },
+                    "action": { "type": "string", "enum": ["add_part", "import_mesh", "mesh_diagnose", "mesh_repair", "split_islands", "bake_textures", "loft", "extrude", "lathe", "hollow_frame", "gem", "tube", "ribbon", "spike", "mirror_part", "set_material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array", "uv_unwrap", "uv_transform", "paint_fill", "paint_wear", "displace_detail", "place_on", "scatter_on", "duplicate", "merge", "mirror", "symmetrize", "conform", "conform_group", "measure_gap", "contact", "wrap_band", "group_transform", "group_visible", "solo_group", "move_verts", "transform", "delete", "rename", "visible", "shade", "recolor", "subdivide", "decimate", "bake_ao"] },
                     "part": { "type": "string" },
                     "name": { "type": "string" },
                     "path": { "type": "string" },
@@ -458,7 +462,7 @@ fn tool_schemas() -> Value {
                 "additionalProperties": true,
                 "properties": {
                     "action": { "type": "string", "enum": ["inspect", "diff", "ref_compare", "part_compare", "light_add", "light_list", "light_delete", "light_clear", "set_environment"] },
-                    "mode": { "type": "string", "enum": ["shaded", "toon", "studio", "pathtrace", "clay", "flat", "wire", "normal", "depth", "zones", "diff"] },
+                    "mode": { "type": "string", "enum": ["shaded", "toon", "studio", "pathtrace", "clay", "flat", "wire", "normal", "uv", "depth", "zones", "diff"] },
                     "lighting": { "type": "string", "enum": ["studio", "daylight", "miami", "sunset", "night_neon", "dramatic"] },
                     "samples": { "type": "integer" },
                     "bounces": { "type": "integer" },
@@ -525,6 +529,24 @@ fn tool_schemas() -> Value {
                     "render": { "type": "boolean" }
                 },
                 "required": ["commands"]
+            }
+        },
+        {
+            "name": "karv_texture",
+            "description": "Procedural 2D/PBR texture studio (Albedo+Height F32+Normal+Roughness+Metallic+Emissive+AO): manage, load PNGs, bake OpenGL/DirectX normals, inspect 4-panel lit sheet, apply to 3D parts, export PNGs, or render UV wireframe guides. Author drawings in karv_script via karv.tex_*; call karv_docs(topic='textures') for recipes.",
+            "annotations": rw,
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                    "action": { "type": "string", "enum": ["tex_new", "tex_load", "tex_list", "tex_delete", "tex_bake", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide"] },
+                    "name": { "type": "string" },
+                    "part": { "type": "string" },
+                    "path": { "type": "string" },
+                    "dir": { "type": "string" },
+                    "out": { "type": "string" }
+                },
+                "required": ["action"]
             }
         },
         {

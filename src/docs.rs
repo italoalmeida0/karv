@@ -10,7 +10,7 @@ Batch modeling runs fastest via karv_script (`import karv`; isolated Python 3, 5
 Relative paths in save/export/out resolve inside projects_dir under MCP.
 
 Progressive docs (call on demand instead of guessing parameters):
-- karv_docs(topic='index') -> list topics (workflow, modeling, hardsurface, sculpt, materials, lighting, reference, rigging, animation, morphs, export, script)
+- karv_docs(topic='index') -> list topics (workflow, modeling, hardsurface, sculpt, materials, textures, lighting, reference, rigging, animation, morphs, export, script)
 - karv_docs(topic='<name>') -> focused guide + examples for that area
 - karv_docs(query='<keyword>') or karv_docs(cmd='<command>') -> exact parameter schemas
 - Inside Python scripts: karv.docs(topic=..., query=..., cmd=...) or karv.schema(cmd).";
@@ -35,7 +35,7 @@ Reference-Guided Workflow:
 8. Morphs, Rigging & Animation -> morph_save/set -> rig_template + rig_bind_part/rig_auto_bind/rig_skin_part -> anim_preset/anim_keyframe -> anim_sheet (visual 8-12 frame strip + diagnostics)
 9. Export -> export(path='.glb'|'.obj'|'.stl')
 
-Call docs(topic=...) for focused guides: workflow, modeling, hardsurface, sculpt, materials, lighting, reference, rigging, animation, morphs, export, script.
+Call docs(topic=...) for focused guides: workflow, modeling, hardsurface, sculpt, materials, textures, lighting, reference, rigging, animation, morphs, export, script.
 Call docs(query='...') or schema(filter='cmd') for exact command parameters.";
 
 const TOPIC_DOCS: &[(&str, &str)] = &[
@@ -76,7 +76,39 @@ const TOPIC_DOCS: &[(&str, &str)] = &[
   bump_type (real-time 3D raytraced micro-normals + auto-baked into .glb normal/roughness PNG textures!): none, skin_pores, fabric_weave, leather_grain, wood_grain, brushed_metal, concrete, rock, carbon_fiber, asphalt, brick, water_ripples, scales.
 - paint_fill(part|parts[]|'all', color, color2, mix_mode='random'|'noise'|'height'|'radial'|'normal'|'checker', jitter=0.015..0.035, faces[]?, box_min/max?, normal_dir?).
 - paint_wear(part|'all', cavity_color, cavity_strength, edge_color, edge_strength): automatic curvature-based edge-wear + crevice grime/AO.
-- uv_unwrap(part|'all', mode='box'|'planar'|'cylindrical'|'spherical', scale=1.0): generates TEXCOORD_0."),
+- uv_unwrap(part|'all', mode='world_box'|'slope'|'roof'|'box'|'planar'|'planar_x'|'planar_y'|'planar_z'|'cylindrical'|'spherical', tile_size=1.0, uv_scale=[1,1], uv_offset=[0,0], uv_rotate_deg=0, flip_u=false, flip_v=false): seam-split zero-smear TEXCOORD_0. Use mode='world_box' for constant brick/stone density across walls, and mode='slope'/'roof' so roof shingles flow strictly downhill! Check alignment with inspect(mode='uv').
+- uv_transform(part, uv_scale?, uv_offset?, uv_rotate_deg?, flip_u?, flip_v?): nudge/scale/rotate existing UVs in place."),
+
+    ("textures", "Procedural 2D PBR Texture Studio & Image Canvas (Pure-Rust tiny-skia, 6 synchronized channels):
+Every drawing call writes Albedo + Height (32-bit float!) + Roughness + Metallic + Emissive + AO simultaneously with automatic 3x3 seamless wrapping when tile=True! Zero browser needed (~20-50ms).
+
+Workflow:
+1. Create canvas: karv.tex_new('roof', 512, tile=True, bg='#111720', bg_height=0.06, rough=0.86)
+2. Paint base & details:
+   - Vector shapes (all accept color/grad, alpha, blend, stroke, dash, shadow=[dx,dy,blur,col,alpha], blur, height/height_grad, rough/rough_grad, metallic, emissive, ao, clip_next=True):
+     tex_fill, tex_poly(pts, bevel=6.0, bevel_steps=9, bevel_edge_h=0.22, bevel_highlight='#e8d8b8', tilt=[0.1,0.1]),
+     tex_path(d='M..L..Q..C..Z'), tex_rect/tex_round_rect, tex_circle, tex_ellipse, tex_arc, tex_line(pts, smooth=True, dash=[6,4]), tex_text(text, x, y, size, align).
+   - Painterly PBR primitives:
+     tex_brush(x, y, len, width, angle_deg, ...) -> organic gouache brushstroke
+     tex_blade(x, y, len, width, angle_deg, bend, colors=[c0,c1,c2], height_range=[0.3,0.8], rough=0.7) -> curved grass/fur blade w/ 3D ridge
+     tex_crack(pts, width=[3.0, 0.4], color='#1a120a', depth=0.55, rough=0.94) -> razor-tip tapered V-groove fracture across Albedo+Height+Rough
+     tex_scatter(kind='blade'|'brush'|'moss_tuft'|'pebble'|'leaf'|'clover'|'circle', grid=26|count=400|centers=[[x,y,rx,ry]], wind_freq=4, wind_amp=100, colors=[...], len=[16,30], width=[4,8], height=[0.4,0.85], rough=[0.6,0.95], seed=1) -> fast Rust-side dense scattering!
+   - Procedural periodic noise & pixel formula shader (runs in ~10ms in Rust — never write 512x512 pixel loops in Python!):
+     tex_noise(kind='fbm'|'ridged'|'voronoi_dist'|'voronoi_edge'|'voronoi_cell'|'wood'|'weave'|'waves'|'checker'|'bricks', channel='albedo'|'height'|'rough'|'metallic'|'ao'|'emissive'|'alpha', freq, octaves, warp_amp, ramp=[...], blend)
+     tex_expr(channel='albedo'|'height'|'rough'|..., expr='mix(#244c12, #729e1c, clamp(fbm(u,v,4,4,1)*1.15, 0, 1))') -> vars: u,v,x,y,w,h,r,g,b,a,height,rough,metallic,ao; fns: fbm, ridged, voronoi_edge/dist/cell, sd_circle/box/round_box/segment, mix/lerp, smoothstep, clamp, rgb, hsl, #hex!
+     tex_fbm(u, v, freq, octaves, seed) / tex_voronoi(u, v, freq, seed) -> scalar helpers for Python loops.
+   - Clipping, layers & filters:
+     tex_clip / tex_unclip, tex_transform / tex_pop_transform / tex_reset_transform, tex_layer_begin / tex_layer_end(opacity, blend, blur),
+     tex_filter(filter='blur'|'sharpen'|'invert'|'levels'|'hsv'|'grain'|'edge_wear'|'cavity_tint', channel, radius, strength, color).
+3. Bake & visually inspect in 1 sheet:
+   karv.tex_bake('roof', normal_strength=2.9, normal_format='opengl'|'directx', smooth_height=1, ao_strength=0.55, ao_to_albedo=0.15)
+   karv.tex_inspect('roof', view='sheet'|'lit'|'albedo'|'normal'|'height'|'rough', tile_2x2=True, light='sun'|'torch'|'moon'|'magic', out='roof_sheet.png') -> 4-panel sheet + seam_error!
+4. Export standalone PNGs OR apply directly to 3D parts (renders normal maps live in shaded, toon, studio, pathtrace & embeds into .glb!):
+   karv.tex_export('roof', dir='out_tex', prefix='roof', maps=['albedo','normal','roughness','height','ao','orm'], size=1024, normal_format='directx')
+   karv.tex_apply('roof', part='house_roof', normal_scale=1.2, uv_mode='slope', tile_size=1.4)
+   karv.inspect(mode='uv', view='hero') -> verify roof shingle direction & brick scale!
+   karv.tex_load('custom', path='my_tex.png', channel='albedo'|'normal'|'rough'|'height'|'orm') -> import external PNG maps!
+   karv.tex_uv_guide('head', size=512, out='head_uv.png') -> wireframe guide for UV-exact painting!"),
 
     ("lighting", "Inspection, Studio Raytracer, Monte Carlo Path Tracer & Physical Lighting:
 - inspect(mode='shaded'|'toon'|'studio'|'pathtrace'|'clay'|'flat'|'wire'|'normal'|'depth'|'zones'|'diff', sheet=bool, view='hero'|'front'|'back'|'left'|'right'|'top'|'angle'|'ref', yaw?, pitch?, fov_deg?, target?, dist?, samples=32, bounces=5, denoise=true, exposure?, aperture?, focus_dist?, zoom_part?, zoom_box?, only_part?, parts[]?, exclude_groups[]?, skeleton=bool, width, height, out?).
@@ -279,7 +311,42 @@ pub fn schema_json() -> Value {
         ("shell", "part, thickness(0.02), offset(0.0; -1 inward..+1 outward) -> solidifies thin panels with stitched rim"),
         ("inset_extrude", "part, faces[]? | (dir[x,y,z]?, angle_deg(35), center?, radius?), inset(0.15), extrude(0.04), individual(false)"),
         ("array", "part, to?, count(4; 1..256), offset[dx,dy,dz]?, rotate_deg[rx,ry,rz]?, radial_axis('x'|'y'|'z')?, radial_center[x,y,z]?, radial_angle_deg(360)"),
-        ("uv_unwrap", "part|'all', mode('box'|'planar'|'cylindrical'|'spherical'), scale(1.0) -> generates TEXCOORD_0"),
+        ("uv_unwrap", "part|parts[]|group|'all', mode('world_box'|'slope'|'roof'|'box'|'planar'|'planar_x'|'planar_y'|'planar_z'|'cylindrical'|'spherical'), tile_size(1.0), uv_scale[su,sv]|scale(1.0), uv_offset[ou,ov], uv_rotate_deg(0), flip_u(false), flip_v(false) -> seam-split zero-smear TEXCOORD_0"),
+        ("uv_transform", "part|parts[]|group|'all', uv_scale[su,sv]|scale, uv_offset[ou,ov], uv_rotate_deg, flip_u, flip_v -> transforms existing UVs in place"),
+        ("tex_new", "name, size(512) | width+height (16..2048), tile(true), bg('#1f242e'), alpha(1.0), bg_height(0.05), rough(0.78), metallic(0.0), emissive? -> creates 6-channel PBR texture canvas"),
+        ("tex_load", "name, path(.png|.jpg), channel('albedo'|'normal'|'height'|'rough'|'metallic'|'orm'|'ao'|'emissive'), tile(true) -> loads external PNG/JPG into a texture set"),
+        ("tex_list", "no args -> lists active PBR texture canvases and scene embedded textures"),
+        ("tex_delete", "name -> removes a texture canvas"),
+        ("tex_transform", "name, translate[dx,dy]?, rotate_deg(0), scale[sx,sy]|scalar(1.0) -> pushes 2D transform"),
+        ("tex_pop_transform", "name -> pops 2D transform"),
+        ("tex_reset_transform", "name -> resets 2D transform stack"),
+        ("tex_layer_begin", "name -> pushes temporary Photoshop compositing layer"),
+        ("tex_layer_end", "name, opacity(1.0), blend('normal'|'multiply'|'screen'|'overlay'|'add'|'darken'|'lighten'|'hard_light'|'soft_light'|'erase'|'source_atop'), blur(0.0)"),
+        ("tex_clip", "name, points[[x,y],...] | d(svg path) | cx+cy+r | cx+cy+rx+ry | x+y+w+h -> pushes tiled clip mask"),
+        ("tex_unclip", "name, all(false) -> pops clip mask"),
+        ("tex_fill", "name, color|grad, alpha, blend, height|height_grad, rough|rough_grad, metallic, emissive, ao"),
+        ("tex_poly", "name, points[[x,y],...], color|grad, stroke, shadow[dx,dy,blur,col,alpha], blur, height|height_grad, height_blend, bevel(0.0), bevel_steps(9), bevel_edge_h(0.22), bevel_highlight?, tilt[tx,ty]?, rough, metallic, emissive, clip_next(false)"),
+        ("tex_path", "name, d('M..L..Q..C..Z'), color|grad, stroke, dash, shadow, blur, height, rough, metallic, emissive, stroke_only(false), clip_next(false)"),
+        ("tex_rect", "name, x, y, w, h, radius(0.0), color|grad, stroke, shadow, blur, height, rough, metallic, emissive, clip_next(false)"),
+        ("tex_circle", "name, cx, cy, r, color|grad, stroke, shadow, blur, height, rough, metallic, emissive, clip_next(false)"),
+        ("tex_ellipse", "name, cx, cy, rx, ry, angle_deg(0), color|grad, stroke, shadow, blur, height, rough, metallic, emissive, clip_next(false)"),
+        ("tex_arc", "name, cx, cy, r, start_deg, end_deg, pie(false), color|grad, stroke, height, rough"),
+        ("tex_line", "name, points[[x,y],...] | x0+y0+x1+y1, smooth(false), color, width(2.0), dash?, height, rough, emissive"),
+        ("tex_brush", "name, x, y, len, width, angle_deg(0), color|grad, alpha, height, rough, metallic, emissive -> organic gouache brushstroke"),
+        ("tex_blade", "name, x, y, len, width, angle_deg(-90), bend(0), colors[c0,c1,c2], height_range[0.35,0.75], rough(0.72), shadow? -> curved grass/fur blade with 3D ridge"),
+        ("tex_crack", "name, points[[x,y],...], width[3.0,0.4], color('#1a120a'), depth(0.55), rough(0.94) -> tapered V-groove fracture across Albedo+Height+Rough"),
+        ("tex_scatter", "name, kind('blade'|'brush'|'moss_tuft'|'pebble'|'leaf'|'clover'|'circle'), count(100) | grid(24) | centers[[x,y,rx,ry]], region?, colors[], len[16,28], width[5,9], height[0.45,0.8], rough[0.65,0.9], angle[0,360], alpha[0.75,0.95], bend(8), wind_freq(0), wind_amp(95), wind_base_deg(-90), shadow?, seed(1)"),
+        ("tex_text", "name, text, x, y, size(36), align('center'|'left'|'right'), letter_spacing(1.5), color, thickness, shadow, height, rough, metallic, emissive -> crisp scalable vector text with 3D emboss/engrave"),
+        ("tex_noise", "name, kind('fbm'|'ridged'|'voronoi_dist'|'voronoi_edge'|'voronoi_cell'|'wood'|'weave'|'waves'|'checker'|'bricks'), channel('albedo'|'height'|'rough'|'metallic'|'ao'|'emissive'|'alpha'), freq(6), octaves(4), seed(1), warp_amp(0), warp_freq(4), min(0), max(1), ramp[], blend('replace'|'add'|'sub'|'mul'|'max'|'min'), alpha(1.0), cols(4), rows(8), mortar(0.05)"),
+        ("tex_expr", "name, channel('albedo'|'height'|'rough'|'metallic'|'ao'|'emissive'|'alpha'), expr('...'), blend('replace'), alpha(1.0) -> fast compiled Rust per-pixel math/noise/SDF shader"),
+        ("tex_filter", "name, filter('blur'|'sharpen'|'invert'|'levels'|'hsv'|'grain'|'edge_wear'|'cavity_tint'), channel('albedo'|'height'|'rough'|'metallic'|'ao'), radius, strength, min, max, gamma, hue, sat, light, color, freq, seed"),
+        ("tex_bake", "name, normal_strength(2.5), normal_format('opengl'|'directx'), smooth_height(1), ao_strength(0.55), ao_radius(5), ao_to_albedo(0.0), micro_grain(0.0) -> bakes Scharr Normal Map, Height AO, ORM & registers into scene"),
+        ("tex_inspect", "name, view('sheet'|'lit'|'albedo'|'normal'|'height'|'rough'|'metallic'|'ao'|'emissive'), tile_2x2(true), light('sun'|'torch'|'moon'|'magic'), light_pos[0.35,0.28,0.28], spec(0.38), normal_strength?, size(384), out? -> 4-panel diagnostic PNG + seam_error"),
+        ("tex_apply", "name, part|parts[]|group, normal_scale(1.0), roughness(1.0), metallic(1.0), emissive_strength(1.2), alpha_mode?, tint?, keep_vertex_color(false), uv_mode?, tile_size(1.0), uv_scale?, uv_offset?, uv_rotate_deg?, flip_u?, flip_v?, render? -> binds PBR texture set to 3D mesh(es)"),
+        ("tex_export", "name, dir?+prefix?+maps[]? | path+map?, size?, normal_format('opengl'|'directx')? -> exports standalone PNGs (albedo, normal, roughness, height, metallic, ao, orm, emissive)"),
+        ("tex_uv_guide", "part, size(512), out? -> renders UV triangle wireframe guide PNG for UV-exact painting"),
+        ("tex_fbm", "u, v, freq(4), octaves(4), seed(1) -> periodic tileable FBM value in [0..1]"),
+        ("tex_voronoi", "u, v, freq(6), jitter(0.9), seed(1) -> {dist, edge, cell}"),
         ("paint_wear", "part|'all', cavity_color('#100d0d'), cavity_strength(0.38), edge_color('#d1d6db'), edge_strength(0.28) -> curvature edge-wear & crevice grime"),
         ("displace_detail", "part, detail_type(skin_pores|fabric_weave|leather_grain|wood_grain|brushed_metal|concrete|rock|carbon_fiber|asphalt|brick|water_ripples|scales), scale(12.0), strength(0.012), seed(1)"),
         ("place_on", "part, target, point[x,y,z]? | (ray_from[x,y,z]+ray_dir[x,y,z]), align_normal(true), up_axis('y'), sink(0.0), offset(0.0), scale(1.0), spin_deg(0.0)"),
@@ -356,7 +423,7 @@ pub fn schema_json() -> Value {
         ("part_compare", "only_part|parts[], ref_crop, mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, width, height"),
         ("ref_compare", "align('auto'|'camera'|'bbox'), overlay('anaglyph'|'blend'), ref_marks[x1,y1,x2,y2]?, render_marks[x1,y1,x2,y2]?, mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, exclude_groups[]?, exclude_parts[]?, parts[]?, width, height"),
         ("cut_mesh", "part, to?, group?, overwrite(false), x_min/x_max/y_min/y_max/z_min/z_max?, plane[nx,ny,nz,d]? | plane_point+plane_normal?, sphere_center+sphere_radius+sphere_inside(false)?, cyl_center+cyl_radius+cyl_axis+cyl_inside(true)?, invert(false), offset(0.0), thickness(0.0), hem_radius(0.0), hem_sides(8), hem_color?, hem_part?, hem_merge(true) -> exact sequential triangle-bisection tailoring + automatic smooth hem piping"),
-        ("inspect", "out?, sheet, view(hero|front|back|left|right|top|angle|ref), use_ref_camera(false), yaw?, pitch?, fov_deg?, target?, dist?, zoom_part, zoom_box[6], only_part|only, parts[], exclude_groups[], exclude_parts[], mode(shaded|toon|studio|pathtrace|clay|flat|wire|normal|depth|zones|diff), lighting(studio|daylight|miami|sunset|night_neon|dramatic), samples(32), bounces(5), denoise(true), exposure?, aperture?, focus_dist?, ao_rays(4..32), skeleton(false), wire, bbox, grid, rulers, handles, lattice, faces, verts, ssaa, width(<=4096 w/ out, <=2048 inline), height, verbose(false)"),
+        ("inspect", "out?, sheet, view(hero|front|back|left|right|top|angle|ref), use_ref_camera(false), yaw?, pitch?, fov_deg?, target?, dist?, zoom_part, zoom_box[6], only_part|only, parts[], exclude_groups[], exclude_parts[], mode(shaded|toon|studio|pathtrace|clay|flat|wire|normal|uv|depth|zones|diff), lighting(studio|daylight|miami|sunset|night_neon|dramatic), samples(32), bounces(5), denoise(true), exposure?, aperture?, focus_dist?, ao_rays(4..32), skeleton(false), wire, bbox, grid, rulers, handles, lattice, faces, verts, ssaa, width(<=4096 w/ out, <=2048 inline), height, verbose(false)"),
         ("diff", "snapshot?|baseline?, out?, width, height -> before/after displacement heatmap vs last op or named snapshot"),
         ("batch", "commands[], atomic(true), render?, sheet?, mode?, out?"),
         ("script", "code, no_prelude(false), render?, out? (isolated Python 3 sandbox; `import karv`; 512MB, 250k karv.* calls, 120s; rolls back on error)"),

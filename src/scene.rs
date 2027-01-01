@@ -150,6 +150,8 @@ pub struct Material {
     pub mr_tex: Option<String>,
     #[serde(default)]
     pub normal_tex: Option<String>,
+    #[serde(default = "default_one")]
+    pub normal_scale: f32,
     #[serde(default)]
     pub emissive_tex: Option<String>,
     /// glTF 2.0 alpha mode: "OPAQUE" | "MASK" | "BLEND"
@@ -164,6 +166,7 @@ fn default_roughness() -> f32 { 0.72 }
 fn default_cc_rough() -> f32 { 0.08 }
 fn default_bump_scale() -> f32 { 18.0 }
 fn default_opacity() -> f32 { 1.0 }
+fn default_one() -> f32 { 1.0 }
 fn default_ior() -> f32 { 1.5 }
 fn default_true() -> bool { true }
 fn default_alpha_mode() -> String { "OPAQUE".into() }
@@ -191,6 +194,7 @@ impl Default for Material {
             albedo_tex: None,
             mr_tex: None,
             normal_tex: None,
+            normal_scale: 1.0,
             emissive_tex: None,
             alpha_mode: "OPAQUE".into(),
             alpha_cutoff: 0.5,
@@ -353,7 +357,7 @@ impl Material {
 
     pub fn signature_key(&self) -> String {
         format!(
-            "{}|{:.3}|{:.3}|{:.3},{:.3},{:.3}|{:.3}|{:.3}|{:.3}|{:.2}|{:.2}|{:.2}|{:.2}|{}|{:.2}|{:.2}|{:.2}|{}|{}|{}|{}|{}|{}|{:.3}",
+            "{}|{:.3}|{:.3}|{:.3},{:.3},{:.3}|{:.3}|{:.3}|{:.3}|{:.2}|{:.2}|{:.2}|{:.2}|{}|{:.2}|{:.2}|{:.2}|{}|{}|{}|{}|{:.2}|{}|{}|{:.3}",
             self.preset,
             self.metallic,
             self.roughness,
@@ -373,6 +377,7 @@ impl Material {
             self.albedo_tex.as_deref().unwrap_or(""),
             self.mr_tex.as_deref().unwrap_or(""),
             self.normal_tex.as_deref().unwrap_or(""),
+            self.normal_scale,
             self.emissive_tex.as_deref().unwrap_or(""),
             self.alpha_mode,
             self.alpha_cutoff,
@@ -964,6 +969,7 @@ pub struct ProjectState {
     pub snapshots: BTreeMap<String, SceneData>,
     pub last_baseline: DiffBaseline,
     pub ref_image: Option<CachedImage>,
+    pub tex_canvases: BTreeMap<String, crate::tex2d::TexCanvas>,
     pub projects_dir: std::path::PathBuf,
     pub active_file: Option<std::path::PathBuf>,
     pub prefer_projects_dir: bool,
@@ -987,6 +993,7 @@ impl ProjectState {
             snapshots: BTreeMap::new(),
             last_baseline: baseline,
             ref_image: None,
+            tex_canvases: BTreeMap::new(),
             projects_dir,
             active_file,
             prefer_projects_dir: false,

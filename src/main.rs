@@ -18,6 +18,7 @@ mod rig;
 mod scene;
 mod sculpt;
 mod sdf;
+mod tex2d;
 mod video;
 
 use serde_json::{Value, json};
@@ -1087,5 +1088,205 @@ mod tests {
         assert!(engine::execute(&mut st, &json!({ "cmd": "inspect", "ref_marks": [0.1, 0.1, 0.9, 0.9] })).is_err());
         assert!(engine::execute(&mut st, &json!({ "cmd": "inspect", "overlay": "blnd" })).is_err());
         assert!(engine::execute(&mut st, &json!({ "cmd": "inspect", "align": "landmarks" })).is_err());
+    }
+
+    #[test]
+    fn test_tex2d_pbr_canvas_bevel_crack_expr_and_bake() {
+        let mut st = test_state("tex_pbr");
+        assert_eq!(engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "stone", "size": 128, "tile": true, "bg": "#262418", "bg_height": 0.08, "rough": 0.92 })).unwrap().json["ok"], json!(true));
+        assert_eq!(engine::execute(&mut st, &json!({ "cmd": "tex_noise", "name": "stone", "kind": "fbm", "channel": "albedo", "freq": 6, "ramp": ["#5c492e", "#94784d"], "alpha": 0.8 })).unwrap().json["ok"], json!(true));
+        // Slab crossing edge (tests automatic 3x3 periodic wrapping!) with concentric ZBrush bevel + worn highlight + clip_next
+        assert_eq!(engine::execute(&mut st, &json!({
+            "cmd": "tex_poly", "name": "stone",
+            "points": [[-20.0, 10.0], [50.0, 10.0], [50.0, 74.0], [-20.0, 74.0]],
+            "grad": ["#c4a878", "#8f7349", "v"],
+            "height": 0.88, "bevel": 8.0, "bevel_steps": 8, "bevel_edge_h": 0.20,
+            "bevel_highlight": "#f2dec0", "tilt": [0.15, -0.10],
+            "rough": 0.56, "shadow": [1.0, 3.0, 4.0, "#100c08", 0.75], "clip_next": true
+        })).unwrap().json["ok"], json!(true));
+        assert_eq!(engine::execute(&mut st, &json!({
+            "cmd": "tex_crack", "name": "stone",
+            "points": [[10.0, 20.0], [22.0, 40.0], [32.0, 56.0]], "width": [2.8, 0.4], "depth": 0.65
+        })).unwrap().json["ok"], json!(true));
+        assert_eq!(engine::execute(&mut st, &json!({ "cmd": "tex_unclip", "name": "stone" })).unwrap().json["ok"], json!(true));
+        // Per-pixel Rust expression shader
+        assert_eq!(engine::execute(&mut st, &json!({
+            "cmd": "tex_expr", "name": "stone", "channel": "rough",
+            "expr": "clamp(rough + (fbm(u, v, 8, 3, 7) - 0.5) * 0.12, 0.2, 0.98)"
+        })).unwrap().json["ok"], json!(true));
+        assert_eq!(engine::execute(&mut st, &json!({ "cmd": "tex_filter", "name": "stone", "filter": "edge_wear", "strength": 0.25 })).unwrap().json["ok"], json!(true));
+
+        let b_gl = engine::execute(&mut st, &json!({ "cmd": "tex_bake", "name": "stone", "normal_strength": 3.0, "normal_format": "opengl", "ao_to_albedo": 0.15 })).unwrap();
+        assert_eq!(b_gl.json["ok"], json!(true));
+        // Edge-wrapping polygon must have low seam error!
+        assert!(b_gl.json["seam_error_height"].as_f64().unwrap() < 0.08);
+
+        // Verify DirectX Y-flip inverts green channel compared to OpenGL!
+        let gl_g = st.tex_canvases["stone"].baked_normal.iter().skip(1).step_by(4).copied().collect::<Vec<u8>>();
+        engine::execute(&mut st, &json!({ "cmd": "tex_bake", "name": "stone", "normal_strength": 3.0, "normal_format": "directx" })).unwrap();
+        let dx_g = st.tex_canvases["stone"].baked_normal.iter().skip(1).step_by(4).copied().collect::<Vec<u8>>();
+        assert!(gl_g.iter().zip(dx_g.iter()).any(|(&a, &b)| (a as i32 - b as i32).abs() > 20));
+        // Inspect contact sheet PNG
+        let ins = engine::execute(&mut st, &json!({ "cmd": "tex_inspect", "name": "stone", "view": "sheet", "tile_2x2": true, "size": 160 })).unwrap();
+        assert!(ins.png_bytes.as_ref().map(|b| b.len()).unwrap_or(0) > 2000);
+    }
+
+    #[test]
+    fn test_tex2d_scatter_layers_text_export_and_load_roundtrip() {
+        let mut st = test_state("tex_scatter");
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "foliage", "size": 128, "tile": true, "bg": "#244c12" })).unwrap();
+        let sc = engine::execute(&mut st, &json!({
+            "cmd": "tex_scatter", "name": "foliage", "kind": "blade", "grid": 12,
+            "wind_freq": 4.0, "wind_amp": 90.0, "colors": ["#214910", "#427617", "#94bd26"],
+            "len": [12, 22], "width": [3, 6], "height": [0.3, 0.85], "rough": [0.55, 0.85], "seed": 42
+        })).unwrap();
+        assert_eq!(sc.json["drawn"], json!(144));
+        engine::execute(&mut st, &json!({ "cmd": "tex_layer_begin", "name": "foliage" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_text", "name": "foliage", "text": "KARV", "x": 64, "y": 48, "size": 24,
+            "color": "#ffd966", "height": 0.95, "metallic": 0.9, "rough": 0.25
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_layer_end", "name": "foliage", "opacity": 0.95, "blend": "normal", "blur": 0.5 })).unwrap();
+
+        let dir = st.projects_dir.join("tex_out");
+        let exp = engine::execute(&mut st, &json!({
+            "cmd": "tex_export", "name": "foliage", "dir": dir.to_string_lossy(),
+            "maps": ["albedo", "normal", "roughness", "orm"]
+        })).unwrap();
+        assert_eq!(exp.json["files"].as_array().unwrap().len(), 4);
+        let alb_path = exp.json["files"][0].as_str().unwrap();
+        let ld = engine::execute(&mut st, &json!({ "cmd": "tex_load", "name": "reloaded", "path": alb_path, "channel": "albedo" })).unwrap();
+        assert_eq!(ld.json["width"], json!(128));
+    }
+
+    #[test]
+    fn test_tex2d_apply_slope_uv_viewport_normal_and_glb_export() {
+        let mut st = test_state("tex_3d_roof");
+        // Build a pitched gable roof prism + wall box
+        engine::execute(&mut st, &json!({
+            "cmd": "extrude", "name": "roof",
+            "polygon": [[-1.6, 1.5], [0.0, 2.7], [1.6, 1.5], [1.45, 1.35], [0.0, 2.48], [-1.45, 1.35]],
+            "depth": 3.0, "color": "#553322"
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "wall", "shape": "box", "size": [2.8, 1.6, 2.6], "pos": [0.0, 0.8, 0.0], "color": "#999999" })).unwrap();
+
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "shingles", "size": 128, "tile": true, "bg": "#15202b", "bg_height": 0.1 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_noise", "name": "shingles", "kind": "bricks", "channel": "height", "cols": 4, "rows": 8, "mortar": 0.06 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_noise", "name": "shingles", "kind": "bricks", "channel": "albedo", "cols": 4, "rows": 8, "ramp": ["#1a2836", "#5c86a8"] })).unwrap();
+
+        let ap_r = engine::execute(&mut st, &json!({
+            "cmd": "tex_apply", "name": "shingles", "part": "roof", "uv_mode": "slope", "tile_size": 1.2, "normal_scale": 1.4
+        })).unwrap();
+        assert_eq!(ap_r.json["ok"], json!(true));
+        let ap_w = engine::execute(&mut st, &json!({
+            "cmd": "tex_apply", "name": "shingles", "part": "wall", "uv_mode": "world_box", "tile_size": 1.0
+        })).unwrap();
+        assert_eq!(ap_w.json["ok"], json!(true));
+        assert!(engine::execute(&mut st, &json!({ "cmd": "uv_transform", "part": "roof", "uv_offset": [0.1, 0.05] })).unwrap().json["ok"] == json!(true));
+
+        // Verify vertex color reset to white, textures bound, UV mode & shaded normal-mapped render & UV wireframe guide
+        assert_eq!(st.scene.parts["roof"].mesh.colors[0], [1.0, 1.0, 1.0]);
+        assert!(st.scene.parts["roof"].material.normal_tex.is_some());
+        assert!(engine::execute(&mut st, &json!({ "cmd": "inspect", "mode": "uv", "sheet": false, "width": 160, "height": 160 })).unwrap().png_bytes.is_some());
+        assert!(engine::execute(&mut st, &json!({ "cmd": "inspect", "mode": "shaded", "sheet": false, "width": 160, "height": 160 })).unwrap().png_bytes.is_some());
+        assert!(engine::execute(&mut st, &json!({ "cmd": "inspect", "mode": "toon", "sheet": false, "width": 160, "height": 160 })).unwrap().png_bytes.is_some());
+        assert!(engine::execute(&mut st, &json!({ "cmd": "tex_uv_guide", "part": "roof", "size": 256 })).unwrap().png_bytes.is_some());
+
+        // Export GLB and verify embedded PBR texture references exist
+        let glb = st.projects_dir.join("house_tex.glb");
+        engine::execute(&mut st, &json!({ "cmd": "export", "path": glb.to_string_lossy() })).unwrap();
+        let bytes = std::fs::read(&glb).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("baseColorTexture"));
+        assert!(text.contains("normalTexture"));
+        assert!(text.contains("metallicRoughnessTexture"));
+    }
+
+    #[test]
+    fn test_tex2d_python_script_and_atomic_rollback() {
+        let mut st = test_state("tex_py");
+        let ok_res = engine::execute(&mut st, &json!({
+            "cmd": "script",
+            "code": "import karv\nkarv.tex_new('py_tex', 64)\nval = karv.tex_fbm(0.25, 0.5, 4, 3, 1)['value']\nassert 0.0 <= val <= 1.0\nkarv.tex_expr('py_tex', 'albedo', 'mix(#224466, #aaccff, fbm(u, v, 4, 3, 1))')\nkarv.tex_bake('py_tex', normal_strength=2.0)\n"
+        })).unwrap();
+        assert_eq!(ok_res.json["ok"], json!(true));
+        assert!(st.tex_canvases.contains_key("py_tex"));
+
+        // Failing script must roll back any newly created texture canvas cleanly!
+        let err_res = engine::execute(&mut st, &json!({
+            "cmd": "script",
+            "code": "import karv\nkarv.tex_new('temp_bad', 64)\nraise RuntimeError('boom')\n"
+        }));
+        assert!(err_res.is_err());
+        assert!(!st.tex_canvases.contains_key("temp_bad"), "tex_canvases must roll back on script error");
+    }
+
+    #[test]
+    fn test_tex2d_audit_p0_p1_security_and_math_regressions() {
+        let mut st = test_state("tex_audit");
+        st.strict_sandbox = true;
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "t", "size": 64, "tile": true, "bg": "#000000" })).unwrap();
+
+        // P0 #1: Path traversal via prefix must be rejected strictly!
+        assert!(engine::execute(&mut st, &json!({ "cmd": "tex_export", "name": "t", "prefix": "../escape" })).is_err());
+        assert!(engine::execute(&mut st, &json!({ "cmd": "tex_export", "name": "t", "prefix": "sub/escape" })).is_err());
+
+        // P0 #2: Wrapped gradient across x=0 seam must be 100% symmetric (no double shader transform!)
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_poly", "name": "t",
+            "points": [[-16.0, 16.0], [16.0, 16.0], [16.0, 48.0], [-16.0, 48.0]],
+            "grad": ["#ff2020", "#2020ff", "h"], "height": 0.8
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_bake", "name": "t" })).unwrap();
+        let alb = &st.tex_canvases["t"].baked_albedo;
+        let left_px = ((32 * 64 + 0) * 4) as usize;
+        let right_px = ((32 * 64 + 63) * 4) as usize;
+        assert!((alb[left_px] as i32 - alb[right_px] as i32).abs() <= 12, "wrapped gradient must match across seam!");
+
+        // P0 #4: Export non-flat albedo + normal from polygon before expr overwrites height!
+        let exp = engine::execute(&mut st, &json!({ "cmd": "tex_export", "name": "t", "prefix": "rt", "maps": ["albedo", "normal"] })).unwrap();
+        let p_alb = exp.json["files"][0].as_str().unwrap();
+        let p_nrm = exp.json["files"][1].as_str().unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_load", "name": "order_an", "path": p_alb, "channel": "albedo" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_load", "name": "order_an", "path": p_nrm, "channel": "normal" })).unwrap();
+        st.tex_canvases.get_mut("order_an").unwrap().ensure_baked();
+        assert!(st.tex_canvases["order_an"].baked_albedo.iter().any(|&b| b > 100), "albedo must not be wiped after loading normal!");
+        assert!(st.tex_canvases["order_an"].baked_normal.iter().step_by(4).any(|&r| (r as i32 - 128).abs() > 20), "loaded normal must be preserved!");
+
+        engine::execute(&mut st, &json!({ "cmd": "tex_load", "name": "order_na", "path": p_nrm, "channel": "normal" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_load", "name": "order_na", "path": p_alb, "channel": "albedo" })).unwrap();
+        st.tex_canvases.get_mut("order_na").unwrap().ensure_baked();
+        assert!(st.tex_canvases["order_na"].baked_albedo.iter().any(|&b| b > 100), "albedo must be baked after loading normal first!");
+        assert!(st.tex_canvases["order_na"].baked_normal.iter().step_by(4).any(|&r| (r as i32 - 128).abs() > 20), "loaded normal must not be overwritten by flat height!");
+
+        // P0 #3 & P1 #7: tex_expr reversed clamp, NaN/Inf, -2^2 precedence, and recursion limit must never panic!
+        engine::execute(&mut st, &json!({ "cmd": "tex_expr", "name": "t", "channel": "height", "expr": "clamp(u, 0.8, 0.2) + pow(-1, 0.5) + (0.0/0.0)" })).unwrap();
+        assert!(st.tex_canvases["t"].base.height.iter().all(|v| v.is_finite()));
+        engine::execute(&mut st, &json!({ "cmd": "tex_expr", "name": "t", "channel": "height", "expr": "(-2^2 == -4) ? 0.75 : 0.1" })).unwrap();
+        assert!((st.tex_canvases["t"].base.height[0] - 0.75).abs() < 1e-4, "-2^2 must evaluate to -4!");
+        let deep = format!("{}1{}", "(".repeat(90), ")".repeat(90));
+        assert!(engine::execute(&mut st, &json!({ "cmd": "tex_expr", "name": "t", "channel": "height", "expr": deep })).is_err());
+        assert!(engine::execute(&mut st, &json!({ "cmd": "tex_scatter", "name": "t", "kind": "circle", "colors": [] })).is_err());
+
+        // P1 #8 & #12: tex_apply with render=true + mode="shaded" must NOT collide with uv_mode; typos rejected; batch rollback & Python tex_arc/tex_voronoi!
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "wall", "shape": "box", "size": [1.0, 1.0, 1.0] })).unwrap();
+        let ap = engine::execute(&mut st, &json!({ "cmd": "tex_apply", "name": "t", "part": "wall", "render": true, "mode": "shaded", "sheet": false, "width": 128, "height": 128 })).unwrap();
+        assert!(ap.png_bytes.is_some());
+        assert!(engine::execute(&mut st, &json!({ "cmd": "tex_bake", "name": "t", "nrm_strength": 2.0 })).is_err(), "parameter typo must be caught!");
+        let b_err = engine::execute(&mut st, &json!({
+            "cmd": "batch", "atomic": true,
+            "commands": [
+                { "cmd": "tex_new", "name": "leaked_tex", "size": 32 },
+                { "cmd": "tex_delete" }
+            ]
+        }));
+        assert!(b_err.is_err());
+        assert!(!st.tex_canvases.contains_key("leaked_tex"), "atomic batch failure must roll back tex_canvases!");
+
+        let py_ok = engine::execute(&mut st, &json!({
+            "cmd": "script",
+            "code": "import karv\nkarv.tex_new('py2', 64)\nkarv.tex_arc('py2', 32, 32, 16, 0, 180, color='#ffaa00')\nv = karv.tex_voronoi(0.3, 0.4, 6.0, 0.5, 9)\nassert 0.0 <= v['dist'] <= 1.5\n"
+        })).unwrap();
+        assert_eq!(py_ok.json["ok"], json!(true));
     }
 }

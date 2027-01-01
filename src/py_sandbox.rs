@@ -34,7 +34,16 @@ const KARV_CMDS: &[&str] = &[
     "add_part", "loft", "extrude", "lathe", "hollow_frame", "gem", "wrap_band",
     "tube", "ribbon", "spike", "mirror_part",
     "set_material", "material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array",
-    "uv_unwrap", "paint_wear", "displace_detail", "place_on", "scatter_on",
+    "uv_unwrap", "uv_transform", "paint_wear", "displace_detail", "place_on", "scatter_on",
+    "tex_new", "tex_load", "tex_list", "tex_delete",
+    "tex_transform", "tex_pop_transform", "tex_reset_transform",
+    "tex_layer_begin", "tex_layer_end", "tex_clip", "tex_unclip",
+    "tex_fill", "tex_poly", "tex_path", "tex_rect", "tex_round_rect",
+    "tex_circle", "tex_ellipse", "tex_arc", "tex_line",
+    "tex_brush", "tex_blade", "tex_crack", "tex_scatter", "tex_text",
+    "tex_noise", "tex_expr", "tex_filter",
+    "tex_bake", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
+    "tex_fbm", "tex_voronoi",
     "morph_save", "morph_set", "morph_list",
     "rig_template", "rig_add_bone", "rig_remove_bone", "rig_list", "rig_transform",
     "rig_bind_part", "rig_auto_bind", "rig_skin_part", "rig_set_weights",
@@ -450,6 +459,138 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
             if let Some(m) = pos.get(1) { obj.entry("mode").or_insert_with(|| m.clone()); }
         }
+        "uv_transform" => {
+            obj.insert("cmd".into(), json!("uv_transform"));
+            if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
+        }
+        "tex_new" => {
+            obj.insert("cmd".into(), json!("tex_new"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(s) = pos.get(1) { obj.entry("size").or_insert_with(|| s.clone()); }
+        }
+        "tex_load" => {
+            obj.insert("cmd".into(), json!("tex_load"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(p) = pos.get(1) { obj.entry("path").or_insert_with(|| p.clone()); }
+            if let Some(c) = pos.get(2) { obj.entry("channel").or_insert_with(|| c.clone()); }
+        }
+        "tex_poly" | "tex_crack" => {
+            obj.insert("cmd".into(), json!(method));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(pts) = pos.get(1) { obj.entry("points").or_insert_with(|| pts.clone()); }
+        }
+        "tex_path" => {
+            obj.insert("cmd".into(), json!("tex_path"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(d) = pos.get(1) { obj.entry("d").or_insert_with(|| d.clone()); }
+        }
+        "tex_rect" | "tex_round_rect" => {
+            obj.insert("cmd".into(), json!(method));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(x) = pos.get(1) { obj.entry("x").or_insert_with(|| x.clone()); }
+            if let Some(y) = pos.get(2) { obj.entry("y").or_insert_with(|| y.clone()); }
+            if let Some(w) = pos.get(3) { obj.entry("w").or_insert_with(|| w.clone()); }
+            if let Some(h) = pos.get(4) { obj.entry("h").or_insert_with(|| h.clone()); }
+        }
+        "tex_circle" => {
+            obj.insert("cmd".into(), json!("tex_circle"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(x) = pos.get(1) { obj.entry("cx").or_insert_with(|| x.clone()); }
+            if let Some(y) = pos.get(2) { obj.entry("cy").or_insert_with(|| y.clone()); }
+            if let Some(r) = pos.get(3) { obj.entry("r").or_insert_with(|| r.clone()); }
+        }
+        "tex_ellipse" => {
+            obj.insert("cmd".into(), json!("tex_ellipse"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(x) = pos.get(1) { obj.entry("cx").or_insert_with(|| x.clone()); }
+            if let Some(y) = pos.get(2) { obj.entry("cy").or_insert_with(|| y.clone()); }
+            if let Some(rx) = pos.get(3) { obj.entry("rx").or_insert_with(|| rx.clone()); }
+            if let Some(ry) = pos.get(4) { obj.entry("ry").or_insert_with(|| ry.clone()); }
+        }
+        "tex_arc" => {
+            obj.insert("cmd".into(), json!("tex_arc"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(x) = pos.get(1) { obj.entry("cx").or_insert_with(|| x.clone()); }
+            if let Some(y) = pos.get(2) { obj.entry("cy").or_insert_with(|| y.clone()); }
+            if let Some(r) = pos.get(3) { obj.entry("r").or_insert_with(|| r.clone()); }
+            if let Some(s) = pos.get(4) { obj.entry("start_deg").or_insert_with(|| s.clone()); }
+            if let Some(e) = pos.get(5) { obj.entry("end_deg").or_insert_with(|| e.clone()); }
+        }
+        "tex_line" => {
+            obj.insert("cmd".into(), json!("tex_line"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if pos.len() == 2 {
+                if let Some(pts) = pos.get(1) { obj.entry("points").or_insert_with(|| pts.clone()); }
+            } else {
+                if let Some(x0) = pos.get(1) { obj.entry("x0").or_insert_with(|| x0.clone()); }
+                if let Some(y0) = pos.get(2) { obj.entry("y0").or_insert_with(|| y0.clone()); }
+                if let Some(x1) = pos.get(3) { obj.entry("x1").or_insert_with(|| x1.clone()); }
+                if let Some(y1) = pos.get(4) { obj.entry("y1").or_insert_with(|| y1.clone()); }
+            }
+        }
+        "tex_brush" | "tex_blade" => {
+            obj.insert("cmd".into(), json!(method));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(x) = pos.get(1) { obj.entry("x").or_insert_with(|| x.clone()); }
+            if let Some(y) = pos.get(2) { obj.entry("y").or_insert_with(|| y.clone()); }
+            if let Some(l) = pos.get(3) { obj.entry("len").or_insert_with(|| l.clone()); }
+            if let Some(w) = pos.get(4) { obj.entry("width").or_insert_with(|| w.clone()); }
+            if let Some(a) = pos.get(5) { obj.entry("angle_deg").or_insert_with(|| a.clone()); }
+        }
+        "tex_text" => {
+            obj.insert("cmd".into(), json!("tex_text"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(t) = pos.get(1) { obj.entry("text").or_insert_with(|| t.clone()); }
+            if let Some(x) = pos.get(2) { obj.entry("x").or_insert_with(|| x.clone()); }
+            if let Some(y) = pos.get(3) { obj.entry("y").or_insert_with(|| y.clone()); }
+        }
+        "tex_noise" | "tex_scatter" => {
+            obj.insert("cmd".into(), json!(method));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(k) = pos.get(1) { obj.entry("kind").or_insert_with(|| k.clone()); }
+        }
+        "tex_expr" => {
+            obj.insert("cmd".into(), json!("tex_expr"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(c) = pos.get(1) { obj.entry("channel").or_insert_with(|| c.clone()); }
+            if let Some(e) = pos.get(2) { obj.entry("expr").or_insert_with(|| e.clone()); }
+        }
+        "tex_filter" => {
+            obj.insert("cmd".into(), json!("tex_filter"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(f) = pos.get(1) { obj.entry("filter").or_insert_with(|| f.clone()); }
+        }
+        "tex_apply" => {
+            obj.insert("cmd".into(), json!("tex_apply"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(p) = pos.get(1) { obj.entry("part").or_insert_with(|| p.clone()); }
+        }
+        "tex_uv_guide" => {
+            obj.insert("cmd".into(), json!("tex_uv_guide"));
+            if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
+        }
+        "tex_fbm" => {
+            obj.insert("cmd".into(), json!("tex_fbm"));
+            if let Some(u) = pos.first() { obj.entry("u").or_insert_with(|| u.clone()); }
+            if let Some(v) = pos.get(1) { obj.entry("v").or_insert_with(|| v.clone()); }
+            if let Some(f) = pos.get(2) { obj.entry("freq").or_insert_with(|| f.clone()); }
+            if let Some(o) = pos.get(3) { obj.entry("octaves").or_insert_with(|| o.clone()); }
+            if let Some(s) = pos.get(4) { obj.entry("seed").or_insert_with(|| s.clone()); }
+        }
+        "tex_voronoi" => {
+            obj.insert("cmd".into(), json!("tex_voronoi"));
+            if let Some(u) = pos.first() { obj.entry("u").or_insert_with(|| u.clone()); }
+            if let Some(v) = pos.get(1) { obj.entry("v").or_insert_with(|| v.clone()); }
+            if let Some(f) = pos.get(2) { obj.entry("freq").or_insert_with(|| f.clone()); }
+            if let Some(j) = pos.get(3) { obj.entry("jitter").or_insert_with(|| j.clone()); }
+            if let Some(s) = pos.get(4) { obj.entry("seed").or_insert_with(|| s.clone()); }
+        }
+        "tex_fill" | "tex_clip" | "tex_unclip" | "tex_layer_begin" | "tex_layer_end"
+        | "tex_transform" | "tex_pop_transform" | "tex_reset_transform"
+        | "tex_bake" | "tex_inspect" | "tex_export" | "tex_delete" => {
+            obj.insert("cmd".into(), json!(method));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+        }
         "paint_wear" => {
             obj.insert("cmd".into(), json!("paint_wear"));
             if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
@@ -676,6 +817,7 @@ pub fn run_script(state: &mut ProjectState, source: &str, prelude_lines: usize) 
 
     let backup_scene: SceneData = state.scene.clone();
     let backup_ref: Option<CachedImage> = state.ref_image.clone();
+    let backup_tex = state.tex_canvases.clone();
     let backup_undo = state.undo_stack.clone();
     let backup_redo = state.redo_stack.clone();
     let backup_snaps = state.snapshots.clone();
@@ -686,6 +828,7 @@ pub fn run_script(state: &mut ProjectState, source: &str, prelude_lines: usize) 
     let rollback = |st: &mut ProjectState| {
         st.scene = backup_scene.clone();
         st.ref_image = backup_ref.clone();
+        st.tex_canvases = backup_tex.clone();
         st.undo_stack = backup_undo.clone();
         st.redo_stack = backup_redo.clone();
         st.snapshots = backup_snaps.clone();

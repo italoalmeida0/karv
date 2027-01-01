@@ -687,7 +687,7 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
         }
         if let Some(ref k) = mat.normal_tex {
             if let Some(ti) = add_embedded_tex(k, bin, buffer_views, images_json, textures_json) {
-                m_obj["normalTexture"] = serde_json::json!({ "index": ti, "scale": 1.0 });
+                m_obj["normalTexture"] = serde_json::json!({ "index": ti, "scale": mat.normal_scale.clamp(0.0, 4.0) });
             }
         }
         if let Some(ref k) = mat.emissive_tex {

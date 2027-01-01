@@ -12,6 +12,7 @@ pub enum RenderMode {
     Flat,
     Wire,
     Normal,
+    Uv,
     Depth,
     Zones,
     Diff,
@@ -27,6 +28,7 @@ impl RenderMode {
             "flat" | "facet" | "faceted" => Self::Flat,
             "wire" | "wireframe" | "mesh" => Self::Wire,
             "normal" | "normals" => Self::Normal,
+            "uv" | "uvs" | "checker" => Self::Uv,
             "depth" | "z" => Self::Depth,
             "zones" | "parts" | "ids" => Self::Zones,
             "diff" | "delta" => Self::Diff,
@@ -857,11 +859,18 @@ fn render_view(
         } else {
             None
         };
+        let want_nrm = matches!(opts.mode, RenderMode::Shaded | RenderMode::Toon | RenderMode::Flat | RenderMode::Normal);
+        let normal_tex = if has_uv && want_nrm {
+            pmat.normal_tex.as_deref().and_then(|k| scene.textures.get(k)).filter(|t| !t.rgba.is_empty())
+        } else {
+            None
+        };
         let em_tex = if has_uv {
             pmat.emissive_tex.as_deref().and_then(|k| scene.textures.get(k)).filter(|t| !t.rgba.is_empty())
         } else {
             None
         };
+        let need_uv = has_uv && (matches!(opts.mode, RenderMode::Uv) || albedo_tex.is_some() || mr_tex.is_some() || normal_tex.is_some() || em_tex.is_some());
         let alpha_mask = pmat.alpha_mode == "MASK";
         let cam_fwd = (cam.target - cam.eye).norm_or(Vec3::new(0.0, 0.0, -1.0));
 
@@ -936,13 +945,35 @@ fn render_view(
             } else {
                 (0.0, 0.0, 0.0)
             };
-            let (uva, uvb, uvc, inv_za, inv_zb, inv_zc) = if has_uv && (albedo_tex.is_some() || mr_tex.is_some() || em_tex.is_some()) {
+            let (uva, uvb, uvc, inv_za, inv_zb, inv_zc) = if need_uv {
                 let iza = if cam.ortho { 1.0 } else { 1.0 / (pa - cam.eye).dot(cam_fwd).max(1e-4) };
                 let izb = if cam.ortho { 1.0 } else { 1.0 / (pb - cam.eye).dot(cam_fwd).max(1e-4) };
                 let izc = if cam.ortho { 1.0 } else { 1.0 / (pc - cam.eye).dot(cam_fwd).max(1e-4) };
                 (m.uvs[a as usize], m.uvs[b as usize], m.uvs[c as usize], iza, izb, izc)
             } else {
                 ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0], 1.0, 1.0, 1.0)
+            };
+            let (tri_tan, tri_tan_sign, has_tan) = if has_uv && normal_tex.is_some() {
+                let e1 = pb - pa;
+                let e2 = pc - pa;
+                let du1 = uvb[0] - uva[0];
+                let dv1 = uvb[1] - uva[1];
+                let du2 = uvc[0] - uva[0];
+                let dv2 = uvc[1] - uva[1];
+                let det = du1 * dv2 - du2 * dv1;
+                if det.abs() > 1e-14 {
+                    let inv_det = 1.0 / det;
+                    let tan = (e1 * dv2 - e2 * dv1) * inv_det;
+                    let bitan = (e2 * du1 - e1 * du2) * inv_det;
+                    let tn = tan.norm_or(Vec3::X);
+                    let raw_n = (e1.cross(e2)).norm_or(tri_n);
+                    let sign = if raw_n.cross(tn).dot(bitan) < 0.0 { -1.0 } else { 1.0 };
+                    (tn, sign, true)
+                } else {
+                    (Vec3::X, 1.0, false)
+                }
+            } else {
+                (Vec3::X, 1.0, false)
             };
 
             let x0 = sa.0.min(sb.0).min(sc.0).floor().max(0.0) as i32;
@@ -971,7 +1002,7 @@ fn render_view(
                     }
                     let mut tex_uv = [0.0f32, 0.0f32];
                     let mut tex_rgba = [1.0f32, 1.0, 1.0, 1.0];
-                    if albedo_tex.is_some() || mr_tex.is_some() || em_tex.is_some() {
+                    if need_uv {
                         let iw = w0 * inv_za + w1 * inv_zb + w2 * inv_zc;
                         let inv_iw = if iw > 1e-8 { 1.0 / iw } else { 1.0 };
                         tex_uv = [
@@ -1001,10 +1032,70 @@ fn render_view(
                     }
 
                     let wp = pa * w0 + pb * w1 + pc * w2;
-                    let n = (na * w0 + nb * w1 + nc * w2).norm_or(tri_n);
+                    let geom_n = (na * w0 + nb * w1 + nc * w2).norm_or(tri_n);
+                    let mut n = geom_n;
+                    if has_tan {
+                        if let Some(nt) = normal_tex {
+                            let s = nt.sample_bilinear(tex_uv[0], tex_uv[1]);
+                            let n_scale = pmat.normal_scale.clamp(0.0, 4.0);
+                            let nx = (s[0] * 2.0 - 1.0) * n_scale;
+                            let ny = (s[1] * 2.0 - 1.0) * n_scale;
+                            let nz = (s[2] * 2.0 - 1.0).max(0.05);
+                            let fb_t = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
+                            let t_orth = (tri_tan - n * n.dot(tri_tan)).norm_or(fb_t);
+                            let sign = if flipped_face { -tri_tan_sign } else { tri_tan_sign };
+                            let b_orth = n.cross(t_orth) * sign;
+                            let mapped = (t_orth * nx - b_orth * ny + n * nz).norm_or(n);
+                            if mapped.dot(tri_n) >= 0.05 {
+                                n = mapped;
+                            }
+                        }
+                    }
                     let view_dir = (cam.eye - wp).norm_or(Vec3::Z);
 
                     let rgb = match opts.mode {
+                        RenderMode::Uv => {
+                            let ndl_uv = 0.55 + 0.45 * n.dot(light_dir).max(0.0);
+                            let col = if !has_uv {
+                                // Magenta warning stripe for parts missing UVs
+                                let stripe = (((x + y) >> 3) & 1) == 0;
+                                if stripe { [0.88, 0.22, 0.65] } else { [0.24, 0.16, 0.28] }
+                            } else {
+                                let fu = tex_uv[0].rem_euclid(1.0);
+                                let fv = tex_uv[1].rem_euclid(1.0);
+                                let gx = (fu * 8.0).floor() as i32;
+                                let gy = (fv * 8.0).floor() as i32;
+                                let cx = (fu * 8.0).fract();
+                                let cy = (fv * 8.0).fract();
+                                let dark = ((gx + gy) & 1) != 0;
+                                // Quadrant palette so tile orientation/tiling is crystal clear
+                                let quad = match (fu >= 0.5, fv >= 0.5) {
+                                    (false, false) => if dark { [0.18, 0.36, 0.56] } else { [0.36, 0.62, 0.86] },
+                                    (true, false)  => if dark { [0.20, 0.48, 0.34] } else { [0.42, 0.78, 0.56] },
+                                    (false, true)  => if dark { [0.56, 0.38, 0.16] } else { [0.88, 0.66, 0.34] },
+                                    (true, true)   => if dark { [0.50, 0.24, 0.42] } else { [0.80, 0.46, 0.68] },
+                                };
+                                // Crisp +V flow chevron arrow inside every cell (points downhill on roofs!)
+                                let dx = (cx - 0.5).abs();
+                                let arrow_stem = dx < 0.08 && cy > 0.22 && cy < 0.74;
+                                let arrow_head = cy >= 0.52 && cy < 0.82 && (dx - (0.82 - cy) * 0.95).abs() < 0.11;
+                                // Bold red/cyan tile seam lines at u=0 / v=0
+                                if fu < 0.014 || fu > 0.986 {
+                                    [0.98, 0.28, 0.24]
+                                } else if fv < 0.014 || fv > 0.986 {
+                                    [0.22, 0.92, 0.98]
+                                } else if arrow_stem || arrow_head {
+                                    [0.97, 0.98, 0.99]
+                                } else {
+                                    quad
+                                }
+                            };
+                            [
+                                (col[0] * ndl_uv * 255.0).clamp(0.0, 255.0) as u8,
+                                (col[1] * ndl_uv * 255.0).clamp(0.0, 255.0) as u8,
+                                (col[2] * ndl_uv * 255.0).clamp(0.0, 255.0) as u8,
+                            ]
+                        }
                         RenderMode::Normal => {
                             [
                                 ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8,
@@ -1129,9 +1220,10 @@ fn render_view(
                                     if px_dist < stroke { r *= 0.25; g *= 0.27; b *= 0.30; }
                                 }
                                 // Match depth-write condition strictly so transparent/BLEND passes never
-                                // desync toon_* AOVs from fb.depth or inflate outline dz_thresh!
+                                // desync toon_* AOVs from fb.depth; store unperturbed geom_n so normal maps
+                                // never trigger speckled ink crease outlines across flat textured walls!
                                 if !is_trans || eff_alpha >= 0.98 {
-                                    toon_n[idx] = n;
+                                    toon_n[idx] = geom_n;
                                     toon_base[idx] = base_col;
                                     toon_part[idx] = p_idx as u32;
                                     toon_skin[idx] = if is_skin { 1 } else { 0 };
@@ -1808,7 +1900,7 @@ pub fn render_scene(
     };
     let light_dir = lighting_key_dir(&opts.lighting);
 
-    let shadow_map = if opts.shadows && !matches!(opts.mode, RenderMode::Normal | RenderMode::Depth | RenderMode::Diff | RenderMode::Studio | RenderMode::PathTrace) {
+    let shadow_map = if opts.shadows && !matches!(opts.mode, RenderMode::Normal | RenderMode::Uv | RenderMode::Depth | RenderMode::Diff | RenderMode::Studio | RenderMode::PathTrace) {
         Some(ShadowMap::build(scene, bounds, light_dir, opts.only_part.as_deref(), opts.filter_parts.as_deref()))
     } else {
         None

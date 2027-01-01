@@ -117,7 +117,12 @@ fn is_valid_boolean_op(s: &str) -> bool {
 }
 
 fn is_valid_uv_mode(s: &str) -> bool {
-    matches!(s.trim().to_ascii_lowercase().as_str(), "box" | "triplanar" | "spherical" | "sphere" | "cylindrical" | "cylinder" | "planar" | "top" | "front")
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "box" | "world_box" | "world" | "triplanar" | "slope" | "roof"
+        | "spherical" | "sphere" | "cylindrical" | "cylinder"
+        | "planar" | "planar_x" | "planar_y" | "planar_z" | "top" | "ground" | "floor" | "front" | "side"
+    )
 }
 
 fn is_valid_rig_preset(s: &str) -> bool {
@@ -210,6 +215,7 @@ fn is_valid_render_mode(s: &str) -> bool {
     matches!(
         s.trim().to_ascii_lowercase().as_str(),
         "" | "shaded" | "toon" | "cel" | "anime" | "flat" | "wire" | "wireframe" | "clay" | "normal" | "normals"
+        | "uv" | "uvs" | "checker"
         | "depth" | "z" | "zones" | "diff" | "studio" | "pbr" | "raytrace" | "cycles"
         | "pathtrace" | "pt" | "cycles_pt" | "cinema" | "cinematic" | "photoreal"
     )
@@ -266,7 +272,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
             "part", "parts", "group", "preset", "type", "color", "use_preset_color",
             "metallic", "roughness", "opacity", "ior", "clearcoat", "clearcoat_roughness",
             "subsurface", "sheen", "emissive", "emissive_strength",
-            "bump_type", "bump_scale", "bump_strength", "roughness_var", "double_sided",
+            "bump_type", "bump_scale", "bump_strength", "normal_scale", "roughness_var", "double_sided",
             "clear_textures",
         ]),
         "recolor" => Some(&["part", "color"]),
@@ -345,7 +351,74 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "place_on" | "snap_to_surface" => Some(&["part", "target", "point", "pos", "ray_from", "ray_dir", "dir", "offset", "surface_offset", "sink", "align_normal", "up_axis", "spin", "spin_deg", "scale"]),
         "scatter_on" => Some(&["part", "template", "target", "prefix", "group", "count", "min_dist", "normal_min_y", "offset", "surface_offset", "sink", "align_normal", "up_axis", "scale_range", "yaw_jitter_deg", "seed"]),
         "shade" => Some(&["part", "flat", "smooth", "mode", "normal_target", "normal_blend"]),
-        "uv_unwrap" => Some(&["part", "mode", "scale"]),
+        "uv_unwrap" => Some(&[
+            "part", "parts", "group", "mode", "scale", "uv_scale", "tile_size",
+            "offset", "uv_offset", "rotate_deg", "uv_rotate_deg", "flip_u", "flip_v",
+        ]),
+        "uv_transform" => Some(&[
+            "part", "parts", "group", "scale", "uv_scale",
+            "offset", "uv_offset", "rotate_deg", "uv_rotate_deg", "flip_u", "flip_v",
+        ]),
+        "tex_new" => Some(&["name", "tex", "size", "width", "height", "tile", "bg", "color", "alpha", "bg_height", "height_val", "rough", "roughness", "metallic", "metal", "emissive"]),
+        "tex_load" => Some(&["name", "tex", "path", "channel", "tile"]),
+        "tex_list" => Some(&[]),
+        "tex_delete" => Some(&["name", "tex"]),
+        "tex_transform" => Some(&["name", "tex", "translate", "tx", "ty", "x", "y", "rotate_deg", "angle", "scale", "sx", "sy"]),
+        "tex_pop_transform" | "tex_reset_transform" | "tex_layer_begin" => Some(&["name", "tex"]),
+        "tex_layer_end" => Some(&["name", "tex", "opacity", "alpha", "blend", "blur"]),
+        "tex_clip" => Some(&["name", "tex", "points", "pts", "d", "path", "cx", "cy", "x", "y", "r", "radius", "rx", "ry", "w", "width", "h", "height", "corner_radius"]),
+        "tex_unclip" => Some(&["name", "tex", "all"]),
+        "tex_fill" | "tex_poly" | "tex_path" | "tex_rect" | "tex_round_rect"
+        | "tex_circle" | "tex_ellipse" | "tex_arc" | "tex_line" | "tex_brush" | "tex_text" => Some(&[
+            "name", "tex", "points", "pts", "d", "path", "rect", "x", "y", "w", "width", "h", "rect_height",
+            "cx", "cy", "r", "radius", "rx", "ry", "angle_deg", "angle", "start_deg", "end_deg", "pie", "closed",
+            "x0", "y0", "x1", "y1", "smooth", "len", "length", "text", "size", "align", "letter_spacing", "thickness",
+            "color", "fill", "grad", "gradient", "alpha", "blend", "stroke", "stroke_width", "line_width",
+            "cap", "join", "dash", "shadow", "blur", "stroke_only", "clip_next",
+            "height", "height_grad", "height_blend", "height_alpha",
+            "rough", "roughness", "rough_grad", "roughness_grad", "rough_alpha",
+            "metallic", "metal", "metallic_grad", "metallic_alpha",
+            "emissive", "emissive_strength", "emissive_alpha", "ao", "ao_alpha",
+            "bevel", "bevel_steps", "bevel_edge_h", "bevel_highlight", "bevel_highlight_width", "tilt",
+        ]),
+        "tex_blade" => Some(&[
+            "name", "tex", "x", "y", "len", "length", "width", "w", "angle_deg", "angle", "bend",
+            "colors", "color", "color2", "tip_color", "height", "height_range", "rough", "roughness", "shadow", "alpha",
+        ]),
+        "tex_crack" => Some(&["name", "tex", "points", "pts", "width", "color", "depth", "rough", "roughness"]),
+        "tex_scatter" => Some(&[
+            "name", "tex", "kind", "shape", "count", "grid", "centers", "region", "colors", "color",
+            "len", "width", "height", "rough", "angle", "alpha", "bend",
+            "wind_freq", "wind_amp", "wind_base_deg", "shadow", "seed",
+        ]),
+        "tex_noise" => Some(&[
+            "name", "tex", "kind", "noise", "channel", "freq", "octaves", "oct", "seed",
+            "warp_amp", "warp_freq", "min", "min_val", "max", "max_val", "ramp", "colors",
+            "blend", "alpha", "cols", "rows", "mortar",
+        ]),
+        "tex_expr" => Some(&["name", "tex", "channel", "expr", "blend", "alpha"]),
+        "tex_filter" => Some(&[
+            "name", "tex", "filter", "kind", "channel", "radius", "strength", "amount",
+            "min", "black", "max", "white", "gamma", "hue", "sat", "light", "val", "color", "freq", "seed",
+        ]),
+        "tex_bake" => Some(&[
+            "name", "tex", "normal_strength", "strength", "normal_format", "smooth_height",
+            "ao_strength", "ao_radius", "ao_to_albedo", "micro_grain", "recompute_normal",
+        ]),
+        "tex_inspect" => Some(&[
+            "name", "tex", "view", "tile_2x2", "light", "lighting", "light_pos", "spec",
+            "normal_strength", "normal_format", "size", "width", "out", "include_base64",
+        ]),
+        "tex_apply" => Some(&[
+            "name", "tex", "part", "parts", "group", "normal_scale", "normal_strength",
+            "roughness", "metallic", "emissive_strength", "alpha_mode", "tint", "keep_vertex_color",
+            "uv_mode", "tile_size", "scale", "uv_scale", "offset", "uv_offset",
+            "rotate_deg", "uv_rotate_deg", "flip_u", "flip_v",
+        ]),
+        "tex_export" => Some(&["name", "tex", "dir", "prefix", "path", "map", "maps", "size", "normal_format"]),
+        "tex_uv_guide" => Some(&["part", "size", "width", "out", "include_base64"]),
+        "tex_fbm" => Some(&["u", "v", "x", "y", "freq", "octaves", "oct", "seed"]),
+        "tex_voronoi" => Some(&["u", "v", "x", "y", "freq", "jitter", "seed"]),
         "paint_wear" | "cavity_wear" => Some(&["part", "cavity_color", "cavity_strength", "edge_color", "edge_strength"]),
         "bake_ao" => Some(&["part", "radius", "strength"]),
         "delete" | "remove" => Some(&["part"]),
@@ -702,7 +775,7 @@ fn resolve_write_path(state: &ProjectState, raw: &str, always_projects_dir: bool
     };
     let resolved = if p.is_relative() {
         let explicit_rel = raw.starts_with("./") || raw.starts_with(".\\") || raw.starts_with("../") || raw.starts_with("..\\");
-        if state.prefer_projects_dir || (always_projects_dir && !explicit_rel) || !cwd_is_writable() {
+        if state.prefer_projects_dir || state.strict_sandbox || (always_projects_dir && !explicit_rel) || !cwd_is_writable() {
             let joined = normalize_lexical_path(&base.join(&p));
             if must_contain && (!path_within_base(&joined, &base) || !canonical_within_base(&joined, &base)) {
                 return Err(format!(
@@ -1340,6 +1413,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             state.scene_epoch = state.scene_epoch.wrapping_add(1);
             state.last_baseline = crate::scene::DiffBaseline::capture(&scene, "loaded");
             state.scene = scene;
+            state.tex_canvases.clear();
             state.active_file = Some(path.clone());
             state.ref_image = None;
             let mut warnings: Vec<String> = Vec::new();
@@ -1545,6 +1619,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     state.last_baseline.clone(),
                     state.active_file.clone(),
                     state.ref_image.clone(),
+                    state.tex_canvases.clone(),
                     pre_scene_epoch,
                     pre_history_epoch,
                 )))
@@ -1558,7 +1633,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     Ok(r) => results.push(r.json),
                     Err(e) => {
                         if let Some(bk) = backup {
-                            let (sc, ul, rd, sn, bl, af, rf, se, he) = *bk;
+                            let (sc, ul, rd, sn, bl, af, rf, tc, se, he) = *bk;
                             state.scene = sc;
                             state.undo_stack = ul;
                             state.redo_stack = rd;
@@ -1566,6 +1641,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                             state.last_baseline = bl;
                             state.active_file = af;
                             state.ref_image = rf;
+                            state.tex_canvases = tc;
                             state.scene_epoch = se;
                             state.history_epoch = he;
                             return Err(format!("batch step {i} failed: {e}"));
@@ -4704,6 +4780,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 }
                 if let Some(v) = cmd.get("bump_scale").and_then(|x| x.as_f64()) { m.bump_scale = (v as f32).max(0.1); }
                 if let Some(v) = cmd.get("bump_strength").and_then(|x| x.as_f64()) { m.bump_strength = (v as f32).clamp(0.0, 1.5); }
+                if let Some(v) = cmd.get("normal_scale").and_then(|x| x.as_f64()) { m.normal_scale = (v as f32).clamp(0.0, 4.0); }
                 if let Some(v) = cmd.get("roughness_var").and_then(|x| x.as_f64()) { m.roughness_var = (v as f32).clamp(0.0, 0.5); }
                 if let Some(ds) = cmd.get("double_sided").and_then(|x| x.as_bool()) { m.double_sided = ds; }
                 applied_sample = m.clone();
@@ -5181,31 +5258,49 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             attach_optional_render(state, cmd, resp, false, true)
         }
         "uv_unwrap" => {
-            let part_s = s1(cmd.get("part"), "all");
             let mode = s1(cmd.get("mode"), "box");
             if !is_valid_uv_mode(mode) {
-                return Err(format!("unknown uv_unwrap mode '{mode}'; valid: box, triplanar, spherical, cylindrical, planar, top, front"));
+                return Err(format!("unknown uv_unwrap mode '{mode}'; valid: world_box, slope, roof, box, triplanar, spherical, cylindrical, planar, planar_x, planar_y, planar_z, top, front, side"));
             }
-            let scale = f1(cmd.get("scale"), 1.0);
-            let targets: Vec<String> = if part_s == "all" || part_s == "*" {
-                state.scene.parts.iter().filter(|(_, p)| !p.locked).map(|(n, _)| n.clone()).collect()
-            } else if let Some(chk) = state.scene.parts.get(part_s) {
-                if chk.locked { return Err(format!("part '{part_s}' is locked")); }
-                vec![part_s.to_string()]
-            } else {
-                return Err(format!("part '{part_s}' not found"));
-            };
-            state.push_undo(&format!("uv_unwrap:{part_s}"));
+            let targets = resolve_target_parts(state, cmd)?;
+            let uv_opts = parse_uv_options(cmd, mode);
+            state.push_undo(&format!("uv_unwrap:{mode}"));
             let mut uv_verts = 0usize;
             for tn in &targets {
                 let p = state.scene.parts.get_mut(tn).unwrap();
-                crate::modeling::uv_unwrap_mesh(&mut p.mesh, mode, scale);
+                crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uv_opts);
                 uv_verts += p.mesh.uvs.len();
             }
-            Ok(ExecResult {
-                json: json!({ "ok": true, "cmd": "uv_unwrap", "mode": mode, "parts": targets.len(), "uv_verts": uv_verts, "op_ms": ms(t0) }),
-                png_bytes: None,
-            })
+            let resp = json!({
+                "ok": true, "cmd": "uv_unwrap", "mode": mode, "parts": targets.len(),
+                "uv_verts": uv_verts, "tile_size": uv_opts.tile_size,
+                "uv_scale": [uv_opts.scale_u, uv_opts.scale_v], "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        "uv_transform" => {
+            let targets = resolve_target_parts(state, cmd)?;
+            let uv_opts = parse_uv_options(cmd, "");
+            state.push_undo("uv_transform");
+            let mut uv_verts = 0usize;
+            for tn in &targets {
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                uv_verts += crate::modeling::uv_transform_mesh(
+                    &mut p.mesh,
+                    uv_opts.scale_u,
+                    uv_opts.scale_v,
+                    uv_opts.offset_u,
+                    uv_opts.offset_v,
+                    uv_opts.rotate_deg,
+                    uv_opts.flip_u,
+                    uv_opts.flip_v,
+                )?;
+            }
+            let resp = json!({
+                "ok": true, "cmd": "uv_transform", "parts": targets.len(),
+                "uv_verts": uv_verts, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, false)
         }
         "paint_wear" | "cavity_wear" => {
             let part_s = s1(cmd.get("part"), "all");
@@ -6423,7 +6518,747 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             })
         }
 
+        a if a.starts_with("tex_") => execute_tex_cmd(state, a, cmd, t0),
+
         _ => Err(format!("unknown command: {action}")),
+    }
+}
+
+fn resolve_target_parts(state: &ProjectState, cmd: &Value) -> Result<Vec<String>, String> {
+    if let Some(arr) = cmd.get("parts").and_then(|v| v.as_array()) {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let n = item.as_str().ok_or("parts[] entries must be strings")?;
+            let p = state.scene.parts.get(n).ok_or_else(|| format!("part '{n}' not found"))?;
+            if p.locked { return Err(format!("part '{n}' is locked")); }
+            out.push(n.to_string());
+        }
+        if out.is_empty() { return Err("parts[] is empty".into()); }
+        return Ok(out);
+    }
+    if let Some(grp) = cmd.get("group").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let out: Vec<String> = state.scene.parts.iter()
+            .filter(|(_, p)| p.group == grp && !p.locked)
+            .map(|(n, _)| n.clone())
+            .collect();
+        if out.is_empty() { return Err(format!("no unlocked parts in group '{grp}'")); }
+        return Ok(out);
+    }
+    let part_s = s1(cmd.get("part"), "all");
+    if part_s == "all" || part_s == "*" {
+        Ok(state.scene.parts.iter().filter(|(_, p)| !p.locked).map(|(n, _)| n.clone()).collect())
+    } else if let Some(chk) = state.scene.parts.get(part_s) {
+        if chk.locked { return Err(format!("part '{part_s}' is locked")); }
+        Ok(vec![part_s.to_string()])
+    } else {
+        Err(format!("part '{part_s}' not found"))
+    }
+}
+
+fn parse_uv_options(cmd: &Value, mode: &str) -> crate::modeling::UvOptions {
+    let parse_vec2 = |v: Option<&Value>, def: [f32; 2]| -> [f32; 2] {
+        match v {
+            Some(x) if x.is_array() => {
+                let a = x.as_array().unwrap();
+                let x0 = a.first().and_then(|n| n.as_f64()).unwrap_or(def[0] as f64) as f32;
+                let x1 = a.get(1).and_then(|n| n.as_f64()).unwrap_or(x0 as f64) as f32;
+                [x0, x1]
+            }
+            Some(x) if x.is_number() => {
+                let n = x.as_f64().unwrap_or(def[0] as f64) as f32;
+                [n, n]
+            }
+            _ => def,
+        }
+    };
+    let sc = parse_vec2(cmd.get("uv_scale").or_else(|| cmd.get("scale")), [1.0, 1.0]);
+    let safe_sc = |v: f32| if v.abs() < 1e-4 { if v < 0.0 { -1e-4 } else { 1e-4 } } else { v };
+    let off = parse_vec2(cmd.get("uv_offset").or_else(|| cmd.get("offset")), [0.0, 0.0]);
+    let tile_size = f1(cmd.get("tile_size"), 1.0).max(1e-3);
+    let rotate_deg = f1(cmd.get("uv_rotate_deg").or_else(|| cmd.get("rotate_deg")), 0.0);
+    let flip_u = b1(cmd.get("flip_u"), false);
+    let flip_v = b1(cmd.get("flip_v"), false);
+    crate::modeling::UvOptions {
+        mode: mode.to_string(),
+        scale_u: safe_sc(sc[0]),
+        scale_v: safe_sc(sc[1]),
+        tile_size,
+        offset_u: off[0],
+        offset_v: off[1],
+        rotate_deg,
+        flip_u,
+        flip_v,
+    }
+}
+
+fn parse_pts2(v: Option<&Value>) -> Result<Vec<[f32; 2]>, String> {
+    let arr = v.and_then(|x| x.as_array()).ok_or("expected points array [[x,y], ...]")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for p in arr {
+        let a = p.as_array().ok_or("each point must be [x, y]")?;
+        if a.len() < 2 { return Err("each point must have [x, y]".into()); }
+        let x = a[0].as_f64().ok_or("point x must be number")? as f32;
+        let y = a[1].as_f64().ok_or("point y must be number")? as f32;
+        if !x.is_finite() || !y.is_finite() { return Err("point coordinates must be finite".into()); }
+        out.push([x, y]);
+    }
+    Ok(out)
+}
+
+fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Instant) -> Result<ExecResult, String> {
+    use crate::tex2d::{
+        DrawStyle, NormalFormat, ScalarBlend, TexCanvas, arc_path, build_text_path, circle_path,
+        ellipse_path, fbm_tile, parse_blend_mode, parse_color_val, parse_svg_path, poly_to_path,
+        render_uv_guide, round_rect_path, voronoi_tile,
+    };
+
+    let tex_name = || s1(cmd.get("name").or_else(|| cmd.get("tex")), "").to_string();
+
+    match action {
+        "tex_fbm" => {
+            let u = f1(cmd.get("u").or_else(|| cmd.get("x")), 0.0);
+            let v = f1(cmd.get("v").or_else(|| cmd.get("y")), 0.0);
+            let freq = f1(cmd.get("freq"), 4.0);
+            let oct = u1(cmd.get("octaves").or_else(|| cmd.get("oct")), 4) as u32;
+            let seed = u1(cmd.get("seed"), 1) as u32;
+            let val = fbm_tile(u, v, freq, oct, seed);
+            Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_fbm", "value": round4(val) }), png_bytes: None })
+        }
+        "tex_voronoi" => {
+            let u = f1(cmd.get("u").or_else(|| cmd.get("x")), 0.0);
+            let v = f1(cmd.get("v").or_else(|| cmd.get("y")), 0.0);
+            let freq = f1(cmd.get("freq"), 6.0);
+            let jitter = f1(cmd.get("jitter"), 0.9);
+            let seed = u1(cmd.get("seed"), 1) as u32;
+            let (dist, edge, cell) = voronoi_tile(u, v, freq, jitter, seed);
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "tex_voronoi", "dist": round4(dist), "edge": round4(edge), "cell": round4(cell) }),
+                png_bytes: None,
+            })
+        }
+        "tex_list" => {
+            let canvases: Vec<Value> = state.tex_canvases.values().map(|c| {
+                json!({
+                    "name": c.name, "width": c.width, "height": c.height, "tile": c.tile,
+                    "dirty": c.dirty, "normal_format": c.normal_format.as_str(),
+                    "has_emissive": c.has_emissive, "has_alpha": c.has_alpha,
+                    "seam_error_albedo": round4(c.seam_error_albedo),
+                    "seam_error_height": round4(c.seam_error_height),
+                })
+            }).collect();
+            let embedded: Vec<String> = state.scene.textures.keys().cloned().collect();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "tex_list", "canvases": canvases, "scene_textures": embedded, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "tex_delete" => {
+            let name = tex_name();
+            if name.is_empty() { return Err("tex_delete requires 'name'".into()); }
+            let removed = state.tex_canvases.remove(&name).is_some();
+            Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_delete", "name": name, "removed": removed, "op_ms": ms(t0) }), png_bytes: None })
+        }
+        "tex_new" => {
+            let name = tex_name();
+            if name.is_empty() { return Err("tex_new requires 'name'".into()); }
+            let sz = cmd.get("size").and_then(|v| v.as_f64()).map(|v| v.round().clamp(16.0, 2048.0) as u32);
+            let w = cmd.get("width").and_then(|v| v.as_f64()).map(|v| v.round().clamp(16.0, 2048.0) as u32).or(sz).unwrap_or(512);
+            let h = cmd.get("height").and_then(|v| v.as_f64()).map(|v| v.round().clamp(16.0, 2048.0) as u32).or(sz).unwrap_or(w);
+            let tile = b1(cmd.get("tile"), true);
+            let mut bg = parse_color_val(cmd.get("bg").or_else(|| cmd.get("color"))).unwrap_or([0.12, 0.14, 0.18, 1.0]);
+            if let Some(a) = cmd.get("alpha").and_then(|v| v.as_f64()) {
+                bg[3] = (a as f32).clamp(0.0, 1.0);
+            }
+            let bg_h = f1(cmd.get("bg_height").or_else(|| cmd.get("height_val")), 0.05);
+            let bg_r = f1(cmd.get("rough").or_else(|| cmd.get("roughness")), 0.78);
+            let bg_m = f1(cmd.get("metallic").or_else(|| cmd.get("metal")), 0.0);
+            let bg_e = parse_color_val(cmd.get("emissive")).map(|c| [c[0], c[1], c[2]]).unwrap_or([0.0; 3]);
+            let canvas = TexCanvas::new(&name, w, h, tile, bg, bg_h, bg_r, bg_m, bg_e)?;
+            let (cw, ch) = (canvas.width, canvas.height);
+            state.tex_canvases.insert(name.clone(), canvas);
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "tex_new", "name": name, "width": cw, "height": ch, "tile": tile, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "tex_load" => {
+            let name = tex_name();
+            let raw_path = s1(cmd.get("path"), "");
+            if name.is_empty() || raw_path.is_empty() {
+                return Err("tex_load requires 'name' and 'path'".into());
+            }
+            let path = resolve_read_path(state, raw_path)?;
+            let img = load_image_rgba(&path)?;
+            let channel = s1(cmd.get("channel"), "albedo");
+            let tile = b1(cmd.get("tile"), true);
+            if let Some(existing) = state.tex_canvases.get_mut(&name) {
+                existing.load_channel_rgba(img.width, img.height, &img.rgba, channel)?;
+            } else {
+                let c = TexCanvas::from_loaded_image(&name, img.width, img.height, &img.rgba, tile, channel)?;
+                state.tex_canvases.insert(name.clone(), c);
+            }
+            let c = state.tex_canvases.get(&name).unwrap();
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "tex_load", "name": name, "channel": channel, "width": c.width, "height": c.height, "path": path.display().to_string(), "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "tex_uv_guide" => {
+            let part_s = s1(cmd.get("part"), "");
+            if part_s.is_empty() { return Err("tex_uv_guide requires 'part'".into()); }
+            let p = state.scene.parts.get(part_s).ok_or_else(|| format!("part '{part_s}' not found"))?;
+            let sz = u1(cmd.get("size").or_else(|| cmd.get("width")), 512) as u32;
+            let (w, h, rgba) = render_uv_guide(&p.mesh, sz)?;
+            let png = encode_png_bytes(w, h, &rgba)?;
+            let out_s = s1(cmd.get("out"), "");
+            let mut out_path = None;
+            if !out_s.is_empty() {
+                let op = resolve_write_path(state, out_s, false)?;
+                std::fs::write(&op, &png).map_err(|e| format!("write failed: {e}"))?;
+                out_path = Some(op.display().to_string());
+            }
+            let mut resp = json!({ "ok": true, "cmd": "tex_uv_guide", "part": part_s, "width": w, "height": h, "out": out_path, "op_ms": ms(t0) });
+            if b1(cmd.get("include_base64"), false) {
+                resp["png_base64"] = json!(crate::io::base64_encode(&png));
+            }
+            Ok(ExecResult { json: resp, png_bytes: Some(png) })
+        }
+        "tex_apply" => {
+            let name = tex_name();
+            if name.is_empty() { return Err("tex_apply requires 'name' (or 'tex')".into()); }
+            if !state.tex_canvases.contains_key(&name) {
+                return Err(format!("texture canvas '{name}' not found (create with tex_new or tex_load)"));
+            }
+            let explicit_uv_mode = cmd.get("uv_mode").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            if let Some(um) = explicit_uv_mode {
+                if !is_valid_uv_mode(um) {
+                    return Err(format!("unknown uv_mode '{um}'"));
+                }
+            }
+            let targets = resolve_target_parts(state, cmd)?;
+            let n_scale = f1(cmd.get("normal_scale").or_else(|| cmd.get("normal_strength")), 1.0).clamp(0.0, 4.0);
+            let rough_mul = f1(cmd.get("roughness"), 1.0).clamp(0.02, 1.0);
+            let metal_mul = f1(cmd.get("metallic"), 1.0).clamp(0.0, 1.0);
+            let em_str = f1(cmd.get("emissive_strength"), 1.2).max(0.0);
+            let keep_vc = b1(cmd.get("keep_vertex_color"), false);
+            let tint = parse_color_val(cmd.get("tint")).map(|c| [c[0], c[1], c[2]]);
+            let alpha_mode_ov = cmd.get("alpha_mode").and_then(|v| v.as_str());
+            // Push undo BEFORE mutating scene.textures or parts so undo restores everything atomically!
+            state.push_undo(&format!("tex_apply:{name}"));
+            let (k_alb, k_nrm, k_orm, k_em, has_alpha) = {
+                let canvas = state.tex_canvases.get_mut(&name).unwrap();
+                let (ka, kn, ko, ke) = canvas.register_into_scene(&mut state.scene)?;
+                (ka, kn, ko, ke, canvas.has_alpha)
+            };
+            let mut unwrapped = 0usize;
+            for tn in &targets {
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                if let Some(um) = explicit_uv_mode {
+                    let uv_opts = parse_uv_options(cmd, um);
+                    crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uv_opts);
+                    unwrapped += 1;
+                } else if p.mesh.uvs.len() != p.mesh.positions.len() {
+                    let uv_opts = parse_uv_options(cmd, "world_box");
+                    crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uv_opts);
+                    unwrapped += 1;
+                }
+                if !keep_vc {
+                    let vc = tint.unwrap_or([1.0, 1.0, 1.0]);
+                    for c in &mut p.mesh.colors { *c = vc; }
+                    p.mesh.face_colors.clear();
+                }
+                p.material.albedo_tex = Some(k_alb.clone());
+                p.material.normal_tex = Some(k_nrm.clone());
+                p.material.normal_scale = n_scale;
+                p.material.mr_tex = Some(k_orm.clone());
+                p.material.roughness = rough_mul;
+                p.material.metallic = metal_mul;
+                p.material.bump_type.clear();
+                p.material.bump_strength = 0.0;
+                if let Some(ref ke) = k_em {
+                    p.material.emissive_tex = Some(ke.clone());
+                    p.material.emissive = [1.0, 1.0, 1.0];
+                    p.material.emissive_strength = em_str;
+                } else {
+                    if p.material.emissive_tex.is_some() {
+                        p.material.emissive = [0.0, 0.0, 0.0];
+                        p.material.emissive_strength = 0.0;
+                    }
+                    p.material.emissive_tex = None;
+                }
+                if let Some(am) = alpha_mode_ov {
+                    p.material.alpha_mode = am.to_ascii_uppercase();
+                } else if has_alpha {
+                    p.material.alpha_mode = "MASK".into();
+                } else if p.material.alpha_mode == "MASK" {
+                    p.material.alpha_mode = "OPAQUE".into();
+                }
+            }
+            let resp = json!({
+                "ok": true, "cmd": "tex_apply", "tex": name, "parts": targets.len(),
+                "unwrapped": unwrapped, "normal_scale": n_scale, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        _ => {
+            let name = tex_name();
+            if name.is_empty() { return Err(format!("{action} requires 'name'")); }
+            let canvas = state.tex_canvases.get_mut(&name)
+                .ok_or_else(|| format!("texture canvas '{name}' not found (create with tex_new first)"))?;
+
+            match action {
+                "tex_transform" => {
+                    let (tx, ty) = if let Some(t) = cmd.get("translate").and_then(|v| v.as_array()) {
+                        (t.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                         t.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32)
+                    } else {
+                        (f1(cmd.get("tx").or_else(|| cmd.get("x")), 0.0), f1(cmd.get("ty").or_else(|| cmd.get("y")), 0.0))
+                    };
+                    let rot = f1(cmd.get("rotate_deg").or_else(|| cmd.get("angle")), 0.0);
+                    let (sx, sy) = match cmd.get("scale") {
+                        Some(v) if v.is_array() => {
+                            let a = v.as_array().unwrap();
+                            let s0 = a.first().and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                            let s1 = a.get(1).and_then(|x| x.as_f64()).unwrap_or(s0 as f64) as f32;
+                            (s0, s1)
+                        }
+                        Some(v) if v.is_number() => { let s = v.as_f64().unwrap_or(1.0) as f32; (s, s) }
+                        _ => (f1(cmd.get("sx"), 1.0), f1(cmd.get("sy"), 1.0)),
+                    };
+                    canvas.push_transform(tx, ty, rot, sx, sy);
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_transform", "name": name }), png_bytes: None })
+                }
+                "tex_pop_transform" => {
+                    canvas.pop_transform();
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_pop_transform", "name": name }), png_bytes: None })
+                }
+                "tex_reset_transform" => {
+                    canvas.reset_transform();
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_reset_transform", "name": name }), png_bytes: None })
+                }
+                "tex_layer_begin" => {
+                    canvas.layer_begin()?;
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_layer_begin", "name": name }), png_bytes: None })
+                }
+                "tex_layer_end" => {
+                    let op = f1(cmd.get("opacity").or_else(|| cmd.get("alpha")), 1.0);
+                    let blend = parse_blend_mode(s1(cmd.get("blend"), "normal"));
+                    let blur = f1(cmd.get("blur"), 0.0);
+                    canvas.layer_end(op, blend, blur)?;
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_layer_end", "name": name }), png_bytes: None })
+                }
+                "tex_clip" => {
+                    let path = if let Some(d) = cmd.get("d").or_else(|| cmd.get("path")).and_then(|v| v.as_str()) {
+                        parse_svg_path(d)?
+                    } else if cmd.get("points").or_else(|| cmd.get("pts")).is_some() {
+                        poly_to_path(&parse_pts2(cmd.get("points").or_else(|| cmd.get("pts")))?)?
+                    } else if let Some(r) = cmd.get("r").or_else(|| cmd.get("radius")).and_then(|v| v.as_f64()) {
+                        let cx = f1(cmd.get("cx").or_else(|| cmd.get("x")), canvas.width as f32 * 0.5);
+                        let cy = f1(cmd.get("cy").or_else(|| cmd.get("y")), canvas.height as f32 * 0.5);
+                        circle_path(cx, cy, r as f32).ok_or("invalid clip circle")?
+                    } else if cmd.get("rx").is_some() {
+                        let cx = f1(cmd.get("cx").or_else(|| cmd.get("x")), 0.0);
+                        let cy = f1(cmd.get("cy").or_else(|| cmd.get("y")), 0.0);
+                        ellipse_path(cx, cy, f1(cmd.get("rx"), 32.0), f1(cmd.get("ry"), 32.0)).ok_or("invalid clip ellipse")?
+                    } else {
+                        let x = f1(cmd.get("x"), 0.0);
+                        let y = f1(cmd.get("y"), 0.0);
+                        let w = f1(cmd.get("w").or_else(|| cmd.get("width")), canvas.width as f32);
+                        let h = f1(cmd.get("h").or_else(|| cmd.get("height")), canvas.height as f32);
+                        round_rect_path(x, y, w, h, f1(cmd.get("corner_radius"), 0.0)).ok_or("invalid clip rect")?
+                    };
+                    canvas.push_clip_path(&path)?;
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_clip", "name": name }), png_bytes: None })
+                }
+                "tex_unclip" => {
+                    if b1(cmd.get("all"), false) { canvas.clear_clip(); } else { canvas.pop_clip(); }
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_unclip", "name": name }), png_bytes: None })
+                }
+                "tex_fill" => {
+                    let style = DrawStyle::from_json(cmd);
+                    let path = round_rect_path(0.0, 0.0, canvas.width as f32, canvas.height as f32, 0.0).ok_or("fill rect failed")?;
+                    canvas.draw_path_multi(&path, &style);
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_fill", "name": name }), png_bytes: None })
+                }
+                "tex_poly" => {
+                    let pts = parse_pts2(cmd.get("points").or_else(|| cmd.get("pts")))?;
+                    let style = DrawStyle::from_json(cmd);
+                    let bevel = f1(cmd.get("bevel"), 0.0);
+                    let bevel_steps = u1(cmd.get("bevel_steps"), 9) as u32;
+                    let bevel_edge_h = f1(cmd.get("bevel_edge_h"), 0.22);
+                    let bevel_hl = parse_color_val(cmd.get("bevel_highlight"))
+                        .map(|c| (c, f1(cmd.get("bevel_highlight_width"), 4.0)));
+                    let tilt = cmd.get("tilt").and_then(|v| v.as_array()).and_then(|a| {
+                        if a.len() >= 2 { Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32]) } else { None }
+                    });
+                    canvas.draw_poly(&pts, &style, bevel, bevel_steps, bevel_edge_h, bevel_hl, tilt)?;
+                    if b1(cmd.get("clip_next"), false) {
+                        let cp = poly_to_path(&pts)?;
+                        canvas.push_clip_path(&cp)?;
+                    }
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_poly", "name": name }), png_bytes: None })
+                }
+                "tex_path" => {
+                    let d = s1(cmd.get("d").or_else(|| cmd.get("path")), "");
+                    let path = parse_svg_path(d)?;
+                    let mut style = DrawStyle::from_json(cmd);
+                    if b1(cmd.get("stroke_only"), false) { style.stroke_only = true; }
+                    canvas.draw_path_multi(&path, &style);
+                    if b1(cmd.get("clip_next"), false) {
+                        canvas.push_clip_path(&path)?;
+                    }
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_path", "name": name }), png_bytes: None })
+                }
+                "tex_rect" | "tex_round_rect" => {
+                    let (x, y, w, h) = if let Some(r) = cmd.get("rect").and_then(|v| v.as_array()) {
+                        (r.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                         r.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                         r.get(2).and_then(|v| v.as_f64()).unwrap_or(64.0) as f32,
+                         r.get(3).and_then(|v| v.as_f64()).unwrap_or(64.0) as f32)
+                    } else {
+                        (f1(cmd.get("x"), 0.0), f1(cmd.get("y"), 0.0),
+                         f1(cmd.get("w").or_else(|| cmd.get("width")), 64.0),
+                         f1(cmd.get("h").or_else(|| cmd.get("rect_height")), 64.0))
+                    };
+                    let rad = f1(cmd.get("radius").or_else(|| cmd.get("r")), 0.0);
+                    let path = round_rect_path(x, y, w, h, rad).ok_or("invalid rect")?;
+                    let style = DrawStyle::from_json(cmd);
+                    canvas.draw_path_multi(&path, &style);
+                    if b1(cmd.get("clip_next"), false) { canvas.push_clip_path(&path)?; }
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": action, "name": name }), png_bytes: None })
+                }
+                "tex_circle" => {
+                    let cx = f1(cmd.get("cx").or_else(|| cmd.get("x")), 0.0);
+                    let cy = f1(cmd.get("cy").or_else(|| cmd.get("y")), 0.0);
+                    let r = f1(cmd.get("r").or_else(|| cmd.get("radius")), 16.0);
+                    let path = circle_path(cx, cy, r).ok_or("invalid circle")?;
+                    let style = DrawStyle::from_json(cmd);
+                    canvas.draw_path_multi(&path, &style);
+                    if b1(cmd.get("clip_next"), false) { canvas.push_clip_path(&path)?; }
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_circle", "name": name }), png_bytes: None })
+                }
+                "tex_ellipse" => {
+                    let cx = f1(cmd.get("cx").or_else(|| cmd.get("x")), 0.0);
+                    let cy = f1(cmd.get("cy").or_else(|| cmd.get("y")), 0.0);
+                    let rx = f1(cmd.get("rx"), 24.0);
+                    let ry = f1(cmd.get("ry"), 16.0);
+                    let ang = f1(cmd.get("angle_deg").or_else(|| cmd.get("angle")), 0.0);
+                    let style = DrawStyle::from_json(cmd);
+                    let path = ellipse_path(0.0, 0.0, rx, ry).ok_or("invalid ellipse")?;
+                    canvas.push_transform(cx, cy, ang, 1.0, 1.0);
+                    canvas.draw_path_multi(&path, &style);
+                    if b1(cmd.get("clip_next"), false) { canvas.push_clip_path(&path)?; }
+                    canvas.pop_transform();
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_ellipse", "name": name }), png_bytes: None })
+                }
+                "tex_arc" => {
+                    let cx = f1(cmd.get("cx").or_else(|| cmd.get("x")), 0.0);
+                    let cy = f1(cmd.get("cy").or_else(|| cmd.get("y")), 0.0);
+                    let r = f1(cmd.get("r").or_else(|| cmd.get("radius")), 24.0);
+                    let start = f1(cmd.get("start_deg"), 0.0);
+                    let end = f1(cmd.get("end_deg"), 180.0);
+                    let pie = b1(cmd.get("pie").or_else(|| cmd.get("closed")), false);
+                    let path = arc_path(cx, cy, r, start, end, pie).ok_or("invalid arc")?;
+                    let mut style = DrawStyle::from_json(cmd);
+                    if !pie { style.stroke_only = true; }
+                    canvas.draw_path_multi(&path, &style);
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_arc", "name": name }), png_bytes: None })
+                }
+                "tex_line" => {
+                    let mut pb = tiny_skia::PathBuilder::new();
+                    if cmd.get("points").or_else(|| cmd.get("pts")).is_some() {
+                        let pts = parse_pts2(cmd.get("points").or_else(|| cmd.get("pts")))?;
+                        if pts.len() < 2 { return Err("tex_line requires at least 2 points".into()); }
+                        pb.move_to(pts[0][0], pts[0][1]);
+                        if b1(cmd.get("smooth"), false) && pts.len() >= 3 {
+                            for i in 1..(pts.len() - 1) {
+                                let xc = (pts[i][0] + pts[i + 1][0]) * 0.5;
+                                let yc = (pts[i][1] + pts[i + 1][1]) * 0.5;
+                                pb.quad_to(pts[i][0], pts[i][1], xc, yc);
+                            }
+                            let last = pts[pts.len() - 1];
+                            pb.line_to(last[0], last[1]);
+                        } else {
+                            for p in &pts[1..] { pb.line_to(p[0], p[1]); }
+                        }
+                    } else {
+                        pb.move_to(f1(cmd.get("x0"), 0.0), f1(cmd.get("y0"), 0.0));
+                        pb.line_to(f1(cmd.get("x1"), 64.0), f1(cmd.get("y1"), 64.0));
+                    }
+                    let path = pb.finish().ok_or("invalid line path")?;
+                    let mut style = DrawStyle::from_json(cmd);
+                    style.stroke_only = true;
+                    if style.stroke.is_none() {
+                        let col = parse_color_val(cmd.get("color")).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                        let w = f1(cmd.get("width").or_else(|| cmd.get("line_width")), 2.0).max(0.2);
+                        let dash: Vec<f32> = cmd.get("dash").and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_f64().map(|f| (f as f32).max(0.5))).collect())
+                            .unwrap_or_default();
+                        style.stroke = Some(crate::tex2d::StrokeSpec {
+                            color: col, width: w, cap: tiny_skia::LineCap::Round, join: tiny_skia::LineJoin::Round, dash,
+                        });
+                    }
+                    canvas.draw_path_multi(&path, &style);
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_line", "name": name }), png_bytes: None })
+                }
+                "tex_brush" => {
+                    let x = f1(cmd.get("x"), 0.0);
+                    let y = f1(cmd.get("y"), 0.0);
+                    let len = f1(cmd.get("len").or_else(|| cmd.get("length")), 20.0);
+                    let wid = f1(cmd.get("width").or_else(|| cmd.get("w")), 8.0);
+                    let ang = f1(cmd.get("angle_deg").or_else(|| cmd.get("angle")), 0.0);
+                    let style = DrawStyle::from_json(cmd);
+                    canvas.draw_brush(x, y, len, wid, ang, &style);
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_brush", "name": name }), png_bytes: None })
+                }
+                "tex_blade" => {
+                    let x = f1(cmd.get("x"), 0.0);
+                    let y = f1(cmd.get("y"), 0.0);
+                    let len = f1(cmd.get("len").or_else(|| cmd.get("length")), 24.0);
+                    let wid = f1(cmd.get("width").or_else(|| cmd.get("w")), 6.0);
+                    let ang = f1(cmd.get("angle_deg").or_else(|| cmd.get("angle")), -90.0);
+                    let bend = f1(cmd.get("bend"), 0.0);
+                    let cols: Vec<[f32; 4]> = cmd.get("colors").and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| parse_color_val(Some(x))).collect())
+                        .unwrap_or_default();
+                    let c0 = cols.first().copied().or_else(|| parse_color_val(cmd.get("color"))).unwrap_or([0.14, 0.30, 0.07, 1.0]);
+                    let c1 = cols.get(1).copied().or_else(|| parse_color_val(cmd.get("color2"))).unwrap_or([0.30, 0.55, 0.12, 1.0]);
+                    let c2 = cols.get(2).copied().or_else(|| parse_color_val(cmd.get("tip_color"))).unwrap_or([0.62, 0.80, 0.18, 1.0]);
+                    let (h0, h1) = match cmd.get("height_range").or_else(|| cmd.get("height")) {
+                        Some(v) if v.is_array() => {
+                            let a = v.as_array().unwrap();
+                            (a.first().and_then(|x| x.as_f64()).unwrap_or(0.35) as f32,
+                             a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.75) as f32)
+                        }
+                        Some(v) if v.is_number() => { let hv = v.as_f64().unwrap_or(0.6) as f32; ((hv - 0.2).max(0.05), hv) }
+                        _ => (0.35, 0.75),
+                    };
+                    let rough = f1(cmd.get("rough").or_else(|| cmd.get("roughness")), 0.72);
+                    let style = DrawStyle::from_json(cmd);
+                    canvas.draw_blade(x, y, len, wid, ang, bend, c0, c1, c2, h0, h1, rough, style.shadow);
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_blade", "name": name }), png_bytes: None })
+                }
+                "tex_crack" => {
+                    let pts = parse_pts2(cmd.get("points").or_else(|| cmd.get("pts")))?;
+                    let (w0, w1) = match cmd.get("width") {
+                        Some(v) if v.is_array() => {
+                            let a = v.as_array().unwrap();
+                            (a.first().and_then(|x| x.as_f64()).unwrap_or(3.0) as f32,
+                             a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.4) as f32)
+                        }
+                        Some(v) if v.is_number() => { let w = v.as_f64().unwrap_or(3.0) as f32; (w, (w * 0.15).max(0.3)) }
+                        _ => (3.0, 0.4),
+                    };
+                    let col = parse_color_val(cmd.get("color")).unwrap_or([0.10, 0.07, 0.04, 0.88]);
+                    let depth = f1(cmd.get("depth"), 0.55);
+                    let rough = f1(cmd.get("rough").or_else(|| cmd.get("roughness")), 0.94);
+                    canvas.draw_crack(&pts, w0, w1, col, depth, rough)?;
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_crack", "name": name }), png_bytes: None })
+                }
+                "tex_scatter" => {
+                    let drawn = canvas.draw_scatter(cmd)?;
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_scatter", "name": name, "drawn": drawn, "op_ms": ms(t0) }), png_bytes: None })
+                }
+                "tex_text" => {
+                    let text = s1(cmd.get("text"), "");
+                    if text.is_empty() { return Err("tex_text requires non-empty 'text'".into()); }
+                    let x = f1(cmd.get("x"), canvas.width as f32 * 0.5);
+                    let y = f1(cmd.get("y"), canvas.height as f32 * 0.5);
+                    let size = f1(cmd.get("size"), 36.0);
+                    let align = s1(cmd.get("align"), "center");
+                    let spacing = f1(cmd.get("letter_spacing"), 1.5);
+                    let path = build_text_path(text, x, y, size, align, spacing).ok_or("empty text path")?;
+                    let mut style = DrawStyle::from_json(cmd);
+                    style.stroke_only = true;
+                    if style.stroke.is_none() {
+                        let col = parse_color_val(cmd.get("color")).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                        let tw = f1(cmd.get("thickness").or_else(|| cmd.get("width")), (size * 0.12).max(1.5));
+                        style.stroke = Some(crate::tex2d::StrokeSpec {
+                            color: col, width: tw, cap: tiny_skia::LineCap::Round, join: tiny_skia::LineJoin::Round, dash: Vec::new(),
+                        });
+                    }
+                    canvas.draw_path_multi(&path, &style);
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_text", "name": name }), png_bytes: None })
+                }
+                "tex_noise" => {
+                    let kind = s1(cmd.get("kind").or_else(|| cmd.get("noise")), "fbm");
+                    let channel = s1(cmd.get("channel"), "albedo");
+                    let freq = f1(cmd.get("freq"), 6.0);
+                    let octaves = u1(cmd.get("octaves").or_else(|| cmd.get("oct")), 4) as u32;
+                    let seed = u1(cmd.get("seed"), 1) as u32;
+                    let warp_amp = cmd.get("warp_amp").and_then(|v| v.as_f64()).map(|v| v as f32)
+                        .unwrap_or_else(|| if kind.eq_ignore_ascii_case("wood") { 0.18 } else { 0.0 });
+                    let warp_freq = f1(cmd.get("warp_freq"), 4.0);
+                    let min_v = f1(cmd.get("min").or_else(|| cmd.get("min_val")), 0.0);
+                    let max_v = f1(cmd.get("max").or_else(|| cmd.get("max_val")), 1.0);
+                    let blend = ScalarBlend::from_str(s1(cmd.get("blend"), "replace"));
+                    let alpha = f1(cmd.get("alpha"), 1.0);
+                    let cols = f1(cmd.get("cols"), 4.0);
+                    let rows = f1(cmd.get("rows"), 8.0);
+                    let mortar = f1(cmd.get("mortar"), 0.05);
+                    let ramp: Vec<(f32, [f32; 4])> = cmd.get("ramp").or_else(|| cmd.get("colors"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            let mut out = Vec::new();
+                            let n = arr.len();
+                            for (idx, it) in arr.iter().enumerate() {
+                                if let Some(pair) = it.as_array() {
+                                    if pair.len() == 2 {
+                                        if let (Some(c), Some(t)) = (parse_color_val(Some(&pair[0])), pair[1].as_f64()) {
+                                            out.push(((t as f32).clamp(0.0, 1.0), c)); continue;
+                                        }
+                                        if let (Some(t), Some(c)) = (pair[0].as_f64(), parse_color_val(Some(&pair[1]))) {
+                                            out.push(((t as f32).clamp(0.0, 1.0), c)); continue;
+                                        }
+                                    }
+                                }
+                                if let Some(c) = parse_color_val(Some(it)) {
+                                    out.push((if n > 1 { idx as f32 / (n - 1) as f32 } else { 0.0 }, c));
+                                }
+                            }
+                            out.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            out
+                        })
+                        .unwrap_or_default();
+                    canvas.draw_noise(kind, channel, freq, octaves, seed, warp_amp, warp_freq, min_v, max_v, &ramp, blend, alpha, cols, rows, mortar)?;
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_noise", "name": name, "kind": kind, "channel": channel, "op_ms": ms(t0) }), png_bytes: None })
+                }
+                "tex_expr" => {
+                    let channel = s1(cmd.get("channel"), "albedo");
+                    let expr = s1(cmd.get("expr"), "");
+                    if expr.is_empty() { return Err("tex_expr requires 'expr'".into()); }
+                    let blend = ScalarBlend::from_str(s1(cmd.get("blend"), "replace"));
+                    let alpha = f1(cmd.get("alpha"), 1.0);
+                    canvas.apply_expr(channel, expr, blend, alpha)?;
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_expr", "name": name, "channel": channel, "op_ms": ms(t0) }), png_bytes: None })
+                }
+                "tex_filter" => {
+                    canvas.apply_filter(cmd)?;
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_filter", "name": name, "op_ms": ms(t0) }), png_bytes: None })
+                }
+                "tex_bake" => {
+                    let n_str = f1(cmd.get("normal_strength").or_else(|| cmd.get("strength")), canvas.normal_strength);
+                    let n_fmt = cmd.get("normal_format").and_then(|v| v.as_str()).map(NormalFormat::from_str).unwrap_or(canvas.normal_format);
+                    let smooth_h = u1(cmd.get("smooth_height"), 1) as u32;
+                    let ao_str = f1(cmd.get("ao_strength"), 0.55);
+                    let ao_rad = u1(cmd.get("ao_radius"), 5) as u32;
+                    let ao_alb = f1(cmd.get("ao_to_albedo"), 0.0);
+                    let grain = f1(cmd.get("micro_grain"), 0.0);
+                    if b1(cmd.get("recompute_normal"), false) {
+                        canvas.has_external_normal = false;
+                    }
+                    canvas.bake(n_str, n_fmt, smooth_h, ao_str, ao_rad, ao_alb, grain);
+                    let (sa, sh) = (round4(canvas.seam_error_albedo), round4(canvas.seam_error_height));
+                    let (he, ha, nf) = (canvas.has_emissive, canvas.has_alpha, canvas.normal_format.as_str().to_string());
+                    state.tex_canvases.get_mut(&name).unwrap().register_into_scene(&mut state.scene)?;
+                    Ok(ExecResult {
+                        json: json!({
+                            "ok": true, "cmd": "tex_bake", "name": name,
+                            "normal_strength": n_str, "normal_format": nf,
+                            "has_emissive": he, "has_alpha": ha,
+                            "seam_error_albedo": sa, "seam_error_height": sh, "op_ms": ms(t0)
+                        }),
+                        png_bytes: None,
+                    })
+                }
+                "tex_inspect" => {
+                    let ns_opt = cmd.get("normal_strength").and_then(|v| v.as_f64()).map(|v| v as f32);
+                    let nf_opt = cmd.get("normal_format").and_then(|v| v.as_str()).map(NormalFormat::from_str);
+                    if ns_opt.is_some() || nf_opt.is_some() {
+                        let ns = ns_opt.unwrap_or(canvas.normal_strength);
+                        let nf = nf_opt.unwrap_or(canvas.normal_format);
+                        canvas.rebake_preserving_params(ns, nf);
+                    }
+                    let view = s1(cmd.get("view"), "sheet");
+                    let tile_2x2 = b1(cmd.get("tile_2x2"), canvas.tile);
+                    let light = s1(cmd.get("light").or_else(|| cmd.get("lighting")), "sun");
+                    let lp = f3(cmd.get("light_pos"), [0.35, 0.28, 0.28]);
+                    let spec = f1(cmd.get("spec"), 0.38);
+                    let sz = u1(cmd.get("size").or_else(|| cmd.get("width")), 384) as u32;
+                    let (w, h, rgba) = canvas.render_inspect(view, tile_2x2, light, lp, spec, sz)?;
+                    let (sa, sh, nf) = (round4(canvas.seam_error_albedo), round4(canvas.seam_error_height), canvas.normal_format.as_str().to_string());
+                    let png = encode_png_bytes(w, h, &rgba)?;
+                    let out_s = s1(cmd.get("out"), "");
+                    let mut out_path = None;
+                    if !out_s.is_empty() {
+                        let op = resolve_write_path(state, out_s, false)?;
+                        std::fs::write(&op, &png).map_err(|e| format!("write failed: {e}"))?;
+                        out_path = Some(op.display().to_string());
+                    }
+                    let mut resp = json!({
+                        "ok": true, "cmd": "tex_inspect", "name": name, "view": view,
+                        "width": w, "height": h, "normal_format": nf,
+                        "seam_error_albedo": sa, "seam_error_height": sh,
+                        "out": out_path, "op_ms": ms(t0)
+                    });
+                    if b1(cmd.get("include_base64"), false) {
+                        resp["png_base64"] = json!(crate::io::base64_encode(&png));
+                    }
+                    Ok(ExecResult { json: resp, png_bytes: Some(png) })
+                }
+                "tex_export" => {
+                    let single_raw = s1(cmd.get("path"), "");
+                    let single_map = cmd.get("map").and_then(|v| v.as_str()).unwrap_or("albedo");
+                    let out_size = cmd.get("size").and_then(|v| v.as_f64()).map(|v| v.round().clamp(16.0, 2048.0) as u32);
+                    let fmt_ov = cmd.get("normal_format").and_then(|v| v.as_str()).map(NormalFormat::from_str);
+
+                    // Strictly validate prefix (never allow path separators, '..', drive colons, or NUL!)
+                    let prefix_raw = s1(cmd.get("prefix"), &name);
+                    if single_raw.is_empty() {
+                        if prefix_raw.is_empty()
+                            || prefix_raw.contains('/')
+                            || prefix_raw.contains('\\')
+                            || prefix_raw.contains("..")
+                            || prefix_raw.contains(':')
+                            || prefix_raw.contains('\0')
+                        {
+                            return Err(format!("invalid tex_export prefix '{prefix_raw}': must be a plain filename prefix without path separators or '..'"));
+                        }
+                    }
+
+                    // Resolve EVERY output file path through resolve_write_path BEFORE writing anything!
+                    let targets_to_write: Vec<(String, PathBuf)> = if !single_raw.is_empty() {
+                        vec![(single_map.to_string(), resolve_write_path(state, single_raw, false)?)]
+                    } else {
+                        let dir_raw = s1(cmd.get("dir"), "");
+                        let has_em = {
+                            let c = state.tex_canvases.get_mut(&name).unwrap();
+                            c.ensure_baked();
+                            c.has_emissive
+                        };
+                        let maps: Vec<String> = if let Some(arr) = cmd.get("maps").and_then(|v| v.as_array()) {
+                            arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+                        } else {
+                            let mut def = vec!["albedo".into(), "normal".into(), "roughness".into(), "height".into(), "ao".into(), "orm".into()];
+                            if has_em { def.push("emissive".into()); }
+                            def
+                        };
+                        let mut pairs = Vec::with_capacity(maps.len());
+                        for m in maps {
+                            let m_clean = m.trim().to_ascii_lowercase();
+                            if m_clean.contains('/') || m_clean.contains('\\') || m_clean.contains("..") || m_clean.contains(':') {
+                                return Err(format!("invalid map name '{m}'"));
+                            }
+                            let rel = if dir_raw.is_empty() {
+                                format!("{prefix_raw}_{m_clean}.png")
+                            } else {
+                                format!("{}/{prefix_raw}_{m_clean}.png", dir_raw.trim_end_matches(['/', '\\']))
+                            };
+                            pairs.push((m_clean, resolve_write_path(state, &rel, false)?));
+                        }
+                        pairs
+                    };
+
+                    let canvas = state.tex_canvases.get_mut(&name).unwrap();
+                    let written = canvas.export_resolved_pairs(&targets_to_write, out_size, fmt_ov)?;
+                    Ok(ExecResult {
+                        json: json!({ "ok": true, "cmd": "tex_export", "name": name, "files": written, "op_ms": ms(t0) }),
+                        png_bytes: None,
+                    })
+                }
+                _ => Err(format!("unknown texture command '{action}'")),
+            }
+        }
     }
 }
 
@@ -6433,4 +7268,8 @@ fn ms(t0: Instant) -> f64 {
 
 fn round3(v: f32) -> f32 {
     (v * 1000.0).round() / 1000.0
+}
+
+fn round4(v: f32) -> f32 {
+    (v * 10000.0).round() / 10000.0
 }
