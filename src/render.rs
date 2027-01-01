@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RenderMode {
     Shaded,
+    Toon,
     Studio,
     PathTrace,
     Clay,
@@ -21,6 +22,7 @@ impl RenderMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "pathtrace" | "pt" | "cycles_pt" | "cinema" | "cinematic" | "photoreal" => Self::PathTrace,
             "studio" | "ao" | "cycles" | "raytrace" => Self::Studio,
+            "toon" | "cel" | "anime" => Self::Toon,
             "clay" | "sculpt" => Self::Clay,
             "flat" | "facet" | "faceted" => Self::Flat,
             "wire" | "wireframe" | "mesh" => Self::Wire,
@@ -73,7 +75,10 @@ pub struct RenderOptions {
     pub fov_deg: Option<f32>,
     pub fixed_dist: Option<f32>,
     pub custom_camera: Option<crate::scene::RefCamera>,
-    pub align_mode: String, // "auto" | "camera" | "bbox"
+    pub align_mode: String, // "auto" | "camera" | "bbox" | "landmarks"
+    pub overlay_mode: String, // "anaglyph" | "blend"
+    pub ref_marks: Option<[f32; 4]>, // [x1, y1, x2, y2] in ref pixels or normalized 0..1
+    pub render_marks: Option<[f32; 4]>, // [x1, y1, x2, y2] in render pixels or normalized 0..1
     pub custom_mask: Option<CachedImage>,
     pub shadow_reject: bool,
     pub title: Option<String>,
@@ -121,6 +126,9 @@ impl Default for RenderOptions {
             fixed_dist: None,
             custom_camera: None,
             align_mode: "auto".into(),
+            overlay_mode: "anaglyph".into(),
+            ref_marks: None,
+            render_marks: None,
             custom_mask: None,
             shadow_reject: true,
             title: None,
@@ -686,6 +694,16 @@ fn zone_color(idx: usize) -> [f32; 3] {
     PAL[idx % PAL.len()]
 }
 
+fn lighting_key_dir(preset: &str) -> Vec3 {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "daylight" | "miami" | "sun" | "outdoor" => Vec3::new(0.54, 0.78, 0.42).norm(),
+        "sunset" | "golden" | "vice" => Vec3::new(0.82, 0.28, 0.50).norm(),
+        "night_neon" | "neon" | "cyber" | "night" => Vec3::new(0.66, 0.55, 0.52).norm(),
+        "dramatic" | "hero" | "dark" => Vec3::new(0.58, 0.70, 0.42).norm(),
+        _ => Vec3::new(0.55, 0.76, 0.58).norm(),
+    }
+}
+
 fn render_view(
     scene: &SceneData,
     opts: &RenderOptions,
@@ -726,29 +744,25 @@ fn render_view(
         if opts.sheet { None } else { opts.fixed_dist },
         if opts.sheet { None } else { opts.custom_camera.as_ref() },
     );
-    let (light_dir, fill_dir, key_tint, fill_tint, amb_tint) = match opts.lighting.trim().to_ascii_lowercase().as_str() {
+    let light_dir = lighting_key_dir(&opts.lighting);
+    let (fill_dir, key_tint, fill_tint, amb_tint) = match opts.lighting.trim().to_ascii_lowercase().as_str() {
         "daylight" | "miami" | "sun" | "outdoor" => (
-            Vec3::new(0.54, 0.78, 0.42).norm(),
             Vec3::new(-0.62, 0.45, -0.35).norm(),
             [1.18, 1.12, 0.98], [0.75, 0.92, 1.18], [0.95, 1.00, 1.08],
         ),
         "sunset" | "golden" | "vice" => (
-            Vec3::new(0.82, 0.28, 0.50).norm(),
             Vec3::new(-0.65, 0.50, -0.45).norm(),
             [1.32, 0.78, 0.48], [0.85, 0.72, 1.18], [0.86, 0.74, 0.76],
         ),
         "night_neon" | "neon" | "cyber" | "night" => (
-            Vec3::new(0.66, 0.55, 0.52).norm(),
             Vec3::new(-0.78, 0.28, 0.34).norm(),
             [0.36, 0.95, 1.28], [1.18, 0.28, 0.86], [0.22, 0.24, 0.38],
         ),
         "dramatic" | "hero" | "dark" => (
-            Vec3::new(0.58, 0.70, 0.42).norm(),
             Vec3::new(-0.70, 0.22, 0.28).norm(),
             [1.16, 1.10, 1.02], [0.42, 0.52, 0.72], [0.36, 0.40, 0.48],
         ),
         _ => (
-            Vec3::new(0.55, 0.76, 0.58).norm(),
             Vec3::new(-0.65, 0.25, 0.35).norm(),
             [1.00, 0.96, 0.90], [1.00, 1.02, 1.10], [1.00, 1.00, 1.04],
         ),
@@ -796,6 +810,12 @@ fn render_view(
     let slice_info = opts.slice;
     let only = opts.only_part.as_deref();
     let fset = opts.filter_parts.as_deref();
+    let is_toon_mode = matches!(opts.mode, RenderMode::Toon);
+    let px_count = (w as usize) * (h as usize);
+    let mut toon_n: Vec<Vec3> = if is_toon_mode { vec![Vec3::Z; px_count] } else { Vec::new() };
+    let mut toon_base: Vec<[f32; 3]> = if is_toon_mode { vec![[0.5; 3]; px_count] } else { Vec::new() };
+    let mut toon_part: Vec<u32> = if is_toon_mode { vec![u32::MAX; px_count] } else { Vec::new() };
+    let mut toon_skin: Vec<u8> = if is_toon_mode { vec![0; px_count] } else { Vec::new() };
 
     // Rasterize all visible parts (opaque pass 0, then transparent glass/water pass 1!)
     for trans_pass in 0..2 {
@@ -814,7 +834,7 @@ fn render_view(
             }
         }
         let is_blend = part.material.alpha_mode == "BLEND";
-        let is_trans = matches!(opts.mode, RenderMode::Shaded | RenderMode::Flat) && (part.material.opacity < 0.98 || is_blend);
+        let is_trans = matches!(opts.mode, RenderMode::Shaded | RenderMode::Flat | RenderMode::Toon) && (part.material.opacity < 0.98 || is_blend);
         if (trans_pass == 0 && is_trans) || (trans_pass == 1 && !is_trans) {
             continue;
         }
@@ -1030,12 +1050,99 @@ fn render_view(
                             let hemi = n.y * 0.5 + 0.5;
                             let ndv = n.dot(view_dir).abs().clamp(0.0, 1.0);
                             let rim = (1.0 - ndv).powi(3) * 0.16;
-                            let shadow = if let Some(sm) = shadow_map {
-                                0.78 + 0.22 * sm.sample_pcf(wp, 0.0065)
+                            let shadow_raw = if let Some(sm) = shadow_map {
+                                sm.sample_pcf(wp, 0.0065)
                             } else {
                                 1.0
                             };
+                            let shadow = 0.78 + 0.22 * shadow_raw;
 
+                            // Stylized 2-tone anime/cel shading with colored shadows + crisp shine + Fresnel rim
+                            if is_toon_mode {
+                                let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+                                    let t = ((x - e0) / (e1 - e0).max(1e-5)).clamp(0.0, 1.0);
+                                    t * t * (3.0 - 2.0 * t)
+                                };
+                                let (br, bg, bb) = (base_col[0], base_col[1], base_col[2]);
+                                let lum = 0.2126 * br + 0.7152 * bg + 0.0722 * bb;
+                                let maxc = br.max(bg).max(bb);
+                                let minc = br.min(bg).min(bb);
+                                let sat = (maxc - minc) / maxc.max(1e-4);
+                                let is_skin = pmat.subsurface > 0.05
+                                    || (br > bg && bg > bb && br > 0.55 && lum > 0.45 && sat > 0.07 && sat < 0.44 && pmat.metallic < 0.1);
+
+                                let turned = ndl_raw * 0.5 + 0.5;
+                                let (e0, e1) = if is_skin { (0.44, 0.55) } else { (0.48, 0.53) };
+                                let lit_n = smoothstep(e0, e1, turned);
+                                let lit_s = smoothstep(0.15, 0.85, shadow_raw);
+                                let lit = lit_n * (0.12 + 0.88 * lit_s);
+
+                                // Chromatic shadow tint (never muddy grey!)
+                                let shade_tint = if is_skin {
+                                    [0.92, 0.75, 0.73]
+                                } else if lum > 0.70 && sat < 0.22 {
+                                    [0.68, 0.67, 0.84] // white/ivory cloth -> cool lavender
+                                } else if lum < 0.28 {
+                                    [0.50, 0.52, 0.72] // dark cloth/metal -> deep indigo
+                                } else {
+                                    [0.63, 0.61, 0.76] // saturated colors & hair -> cool violet-tinted shade
+                                };
+                                // Subtle front-facing lift on shaded cloth so large shaded zones never go dead flat
+                                let shade_lift = 1.0 + 0.08 * ndv * (1.0 - lit);
+                                let mut r = br * (shade_tint[0] * shade_lift * (1.0 - lit) + key_tint[0] * 1.04 * lit);
+                                let mut g = bg * (shade_tint[1] * shade_lift * (1.0 - lit) + key_tint[1] * 1.02 * lit);
+                                let mut b = bb * (shade_tint[2] * shade_lift * (1.0 - lit) + key_tint[2] * 1.00 * lit);
+
+                                // Crisp specular shine band on glossy/metal/clearcoat/hair surfaces
+                                let (mut metal, mut rough) = (pmat.metallic.clamp(0.0, 1.0), pmat.roughness.clamp(0.04, 1.0));
+                                if let Some(mt) = mr_tex {
+                                    let ms = mt.sample_bilinear(tex_uv[0], tex_uv[1]);
+                                    rough = (rough * ms[1]).clamp(0.04, 1.0);
+                                    metal = (metal * ms[2]).clamp(0.0, 1.0);
+                                }
+                                if !is_skin && (rough < 0.56 || metal > 0.25 || pmat.clearcoat > 0.10) {
+                                    let half_v = (light_dir + view_dir).norm_or(n);
+                                    let ndh = n.dot(half_v).max(0.0);
+                                    let band = smoothstep(0.88 - rough * 0.08, 0.94 - rough * 0.05, ndh) * (0.35 + 0.65 * lit);
+                                    let sw = (1.0 - rough * 0.75) * (0.28 + 0.45 * metal + 0.35 * pmat.clearcoat);
+                                    r += (br * 0.7 + 0.3) * band * sw;
+                                    g += (bg * 0.7 + 0.3) * band * sw;
+                                    b += (bb * 0.7 + 0.3) * band * sw;
+                                }
+                                // Crisp Fresnel rim separating dark shapes from dark backgrounds (off on face/skin!)
+                                if !is_skin {
+                                    let rim_e = smoothstep(0.60, 0.82, 1.0 - ndv) * (0.10 + 0.26 * lit);
+                                    r += (br * 0.35 + 0.06) * rim_e;
+                                    g += (bg * 0.35 + 0.07) * rim_e;
+                                    b += (bb * 0.35 + 0.10) * rim_e;
+                                }
+                                // Emissives stay bright
+                                if pmat.emissive_strength > 0.01 {
+                                    let es = if let Some(et) = em_tex { et.sample_bilinear(tex_uv[0], tex_uv[1]) } else if pmat.emissive_tex.is_some() { [0.0; 4] } else { [1.0; 4] };
+                                    r += pmat.emissive[0] * es[0] * pmat.emissive_strength;
+                                    g += pmat.emissive[1] * es[1] * pmat.emissive_strength;
+                                    b += pmat.emissive[2] * es[2] * pmat.emissive_strength;
+                                }
+                                if opts.show_wire {
+                                    let px_dist = (w0 * px_k0).min(w1 * px_k1).min(w2 * px_k2);
+                                    let stroke = if opts.ssaa { 1.45 } else { 0.85 };
+                                    if px_dist < stroke { r *= 0.25; g *= 0.27; b *= 0.30; }
+                                }
+                                // Match depth-write condition strictly so transparent/BLEND passes never
+                                // desync toon_* AOVs from fb.depth or inflate outline dz_thresh!
+                                if !is_trans || eff_alpha >= 0.98 {
+                                    toon_n[idx] = n;
+                                    toon_base[idx] = base_col;
+                                    toon_part[idx] = p_idx as u32;
+                                    toon_skin[idx] = if is_skin { 1 } else { 0 };
+                                }
+                                // Neutral crisp sRGB output (no heavy filmic crush on cel colors!)
+                                [
+                                    (r.clamp(0.0, 1.0) * 255.0) as u8,
+                                    (g.clamp(0.0, 1.0) * 255.0) as u8,
+                                    (b.clamp(0.0, 1.0) * 255.0) as u8,
+                                ]
+                            } else {
                             // Fast real-time PBR lighting (metallic, GGX-like specular, clearcoat, sheen, SSS, emissive!)
                             let is_shaded = matches!(opts.mode, RenderMode::Shaded | RenderMode::Flat);
                             let (mut r, mut g, mut b) = if is_shaded {
@@ -1130,6 +1237,7 @@ fn render_view(
                                 (g / (0.82 + g * 0.26)).clamp(0.0, 1.0).mul_add(255.0, 0.0) as u8,
                                 (b / (0.82 + b * 0.26)).clamp(0.0, 1.0).mul_add(255.0, 0.0) as u8,
                             ]
+                            }
                         }
                     };
                     let p4 = idx * 4;
@@ -1150,6 +1258,82 @@ fn render_view(
             }
         }
       }
+    }
+
+    // Post-pass constant-pixel-width tinted ink outline for Toon / Cel mode!
+    // Gates strictly on opaque depth-written pixels (toon_part != u32::MAX) so glass/water/BLEND
+    // never poison z_max/dz_thresh or receive bogus opaque grey ink outlines.
+    if is_toon_mode {
+        let mut z_min = f32::INFINITY;
+        let mut z_max = f32::NEG_INFINITY;
+        for i in 0..px_count {
+            if toon_part[i] != u32::MAX && fb.depth[i].is_finite() {
+                z_min = z_min.min(fb.depth[i]);
+                z_max = z_max.max(fb.depth[i]);
+            }
+        }
+        let dz_thresh = ((z_max - z_min).max(1e-4) * 0.018).max(1e-4);
+        let wi = w as usize;
+        let hi = h as usize;
+        for y in 0..hi {
+            for x in 0..wi {
+                let i = y * wi + x;
+                let p0 = toon_part[i];
+                if p0 == u32::MAX { continue; }
+                let d0 = fb.depth[i];
+                let n0 = toon_n[i];
+                let skin0 = toon_skin[i] != 0;
+                let mut edge = 0.0f32;
+                let dirs: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+                for &(dx, dy) in &dirs {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    if nx < 0 || nx >= wi as isize || ny < 0 || ny >= hi as isize {
+                        edge = edge.max(0.85);
+                        continue;
+                    }
+                    let ni = ny as usize * wi + nx as usize;
+                    let pn = toon_part[ni];
+                    if pn == u32::MAX {
+                        edge = 1.0;
+                        break;
+                    }
+                    let dn = fb.depth[ni];
+                    // Draw internal silhouette ink strictly on the closer foreground pixel (crisp ~1.2px line)
+                    if dn > d0 + dz_thresh {
+                        edge = edge.max(0.92);
+                    } else if p0 != pn && dn > d0 + dz_thresh * 0.25 {
+                        edge = edge.max(0.65);
+                    } else if !skin0 && p0 == pn && n0.dot(toon_n[ni]) < 0.40 {
+                        edge = edge.max(0.55);
+                    }
+                }
+                if edge > 0.01 {
+                    let b = toon_base[i];
+                    let ink = if skin0 {
+                        // Warm dark brown-rose ink on skin (never harsh muddy black!)
+                        [
+                            (b[0] * 0.24 + 0.05).clamp(0.0, 1.0) * 255.0,
+                            (b[1] * 0.12 + 0.02).clamp(0.0, 1.0) * 255.0,
+                            (b[2] * 0.11 + 0.02).clamp(0.0, 1.0) * 255.0,
+                        ]
+                    } else {
+                        // Cool tinted deep ink keyed to the surface's own color
+                        [
+                            (b[0] * 0.12 + 0.015).clamp(0.0, 1.0) * 255.0,
+                            (b[1] * 0.12 + 0.018).clamp(0.0, 1.0) * 255.0,
+                            (b[2] * 0.16 + 0.032).clamp(0.0, 1.0) * 255.0,
+                        ]
+                    };
+                    let a = (edge * 0.88).clamp(0.0, 0.92);
+                    let ia = 1.0 - a;
+                    let p4 = i * 4;
+                    fb.rgba[p4] = (fb.rgba[p4] as f32 * ia + ink[0] * a) as u8;
+                    fb.rgba[p4 + 1] = (fb.rgba[p4 + 1] as f32 * ia + ink[1] * a) as u8;
+                    fb.rgba[p4 + 2] = (fb.rgba[p4 + 2] as f32 * ia + ink[2] * a) as u8;
+                }
+            }
+        }
     }
 
     // Normalize Depth visualization across the visible foreground [z_min..z_max] so close surfaces shine bright
@@ -1189,14 +1373,16 @@ fn render_view(
         draw_view_annotations(&mut fb, scene, opts, &cam, bounds, w, h);
     }
 
-    // Subtle border
-    for x in 0..w as i32 {
-        fb.blend_px(x, 0, [110, 125, 145], 0.5);
-        fb.blend_px(x, h as i32 - 1, [110, 125, 145], 0.5);
-    }
-    for y in 0..h as i32 {
-        fb.blend_px(0, y, [110, 125, 145], 0.5);
-        fb.blend_px(w as i32 - 1, y, [110, 125, 145], 0.5);
+    // Subtle border (skip during ref_compare/part_compare so frame edges don't bleed into anaglyph/Sobel metrics!)
+    if !opts.ref_compare && !opts.part_compare {
+        for x in 0..w as i32 {
+            fb.blend_px(x, 0, [110, 125, 145], 0.5);
+            fb.blend_px(x, h as i32 - 1, [110, 125, 145], 0.5);
+        }
+        for y in 0..h as i32 {
+            fb.blend_px(0, y, [110, 125, 145], 0.5);
+            fb.blend_px(w as i32 - 1, y, [110, 125, 145], 0.5);
+        }
     }
 
     fb
@@ -1282,22 +1468,24 @@ fn draw_view_annotations(fb: &mut Framebuffer, scene: &SceneData, opts: &RenderO
         fb.draw_pill_label(4, 24, &format!("{v_ax}"), [140, 230, 160], [24, 30, 40], 1);
     }
 
-    // Small world XYZ axis triad in bottom-right corner
-    let triad_x = w as i32 - 36;
-    let triad_y = h as i32 - 42;
-    let ori = cam.project(bounds.center(), w, h).unwrap_or((0.0, 0.0, 0.0));
-    let axis_len = bounds.size().len().max(0.5) * 0.2;
-    for (dir, col, lbl) in [
-        (Vec3::X, [235, 72, 72], "X"),
-        (Vec3::Y, [72, 200, 96], "Y"),
-        (Vec3::Z, [72, 130, 240], "Z"),
-    ] {
-        if let Some(ep) = cam.project(bounds.center() + dir * axis_len, w, h) {
-            let v = crate::math::Vec2::new(ep.0 - ori.0, ep.1 - ori.1).norm() * 20.0;
-            let ex = triad_x + v.x as i32;
-            let ey = triad_y + v.y as i32;
-            fb.draw_line(triad_x, triad_y, ex, ey, col, 0.95);
-            fb.draw_text(ex - 2, ey - 3, lbl, col, 1);
+    // Small world XYZ axis triad in bottom-right corner (skip during ref_compare/part_compare!)
+    if !opts.ref_compare && !opts.part_compare {
+        let triad_x = w as i32 - 36;
+        let triad_y = h as i32 - 42;
+        let ori = cam.project(bounds.center(), w, h).unwrap_or((0.0, 0.0, 0.0));
+        let axis_len = bounds.size().len().max(0.5) * 0.2;
+        for (dir, col, lbl) in [
+            (Vec3::X, [235, 72, 72], "X"),
+            (Vec3::Y, [72, 200, 96], "Y"),
+            (Vec3::Z, [72, 130, 240], "Z"),
+        ] {
+            if let Some(ep) = cam.project(bounds.center() + dir * axis_len, w, h) {
+                let v = crate::math::Vec2::new(ep.0 - ori.0, ep.1 - ori.1).norm() * 20.0;
+                let ex = triad_x + v.x as i32;
+                let ey = triad_y + v.y as i32;
+                fb.draw_line(triad_x, triad_y, ex, ey, col, 0.95);
+                fb.draw_text(ex - 2, ey - 3, lbl, col, 1);
+            }
         }
     }
 
@@ -1618,7 +1806,7 @@ pub fn render_scene(
     } else {
         scene.bbox(focus_part)
     };
-    let light_dir = Vec3::new(0.55, 0.76, 0.58).norm();
+    let light_dir = lighting_key_dir(&opts.lighting);
 
     let shadow_map = if opts.shadows && !matches!(opts.mode, RenderMode::Normal | RenderMode::Depth | RenderMode::Diff | RenderMode::Studio | RenderMode::PathTrace) {
         Some(ShadowMap::build(scene, bounds, light_dir, opts.only_part.as_deref(), opts.filter_parts.as_deref()))
@@ -1748,41 +1936,187 @@ pub fn render_scene(
             local_opts.sheet = false;
             local_opts.show_rulers = false;
             local_opts.show_grid = false;
+            local_opts.show_labels = false;
             local_opts.custom_camera = active_ref_cam.clone();
             let front = render_view(scene, &local_opts, bounds, cmp_view, pw, ph, shadow_map.as_ref(), diff_map_opt.as_ref());
             let ref_resized = resize_fit_rgba(ri, pw, ph, [224, 236, 246], opts.custom_mask.as_ref(), opts.shadow_reject);
-            let mut blend = Framebuffer::new(pw, ph, [224, 236, 246]);
+
+            // Optional 2-landmark alignment (pins two named landmarks like crown & chin -> exact scale + offset!)
+            let landmark_xform = if let (Some(rm), Some(qm)) = (opts.ref_marks, opts.render_marks) {
+                let s_fit = (pw as f32 / ri.width.max(1) as f32).min(ph as f32 / ri.height.max(1) as f32);
+                let rw_fit = (ri.width as f32 * s_fit).round().max(1.0);
+                let rh_fit = (ri.height as f32 * s_fit).round().max(1.0);
+                let ox_fit = (pw as f32 - rw_fit) * 0.5;
+                let oy_fit = (ph as f32 - rh_fit) * 0.5;
+                let map_ref = |x: f32, y: f32| -> (f32, f32) {
+                    let (sx, sy) = if rm.iter().all(|&v| v.abs() <= 1.05) {
+                        (x * ri.width as f32, y * ri.height as f32)
+                    } else {
+                        (x, y)
+                    };
+                    (ox_fit + sx * s_fit, oy_fit + sy * s_fit)
+                };
+                let map_ren = |x: f32, y: f32| -> (f32, f32) {
+                    if qm.iter().all(|&v| v.abs() <= 1.05) {
+                        (x * pw as f32, y * ph as f32)
+                    } else {
+                        (x, y)
+                    }
+                };
+                let (rx0, ry0) = map_ref(rm[0], rm[1]);
+                let (rx1, ry1) = map_ref(rm[2], rm[3]);
+                let (qx0, qy0) = map_ren(qm[0], qm[1]);
+                let (qx1, qy1) = map_ren(qm[2], qm[3]);
+                let d_ref = (rx1 - rx0).hypot(ry1 - ry0);
+                let d_ren = (qx1 - qx0).hypot(qy1 - qy0);
+                if d_ref >= 1.0 && d_ren >= 1.0 {
+                    let k = (d_ref / d_ren).clamp(0.05, 20.0);
+                    Some((k, rx0, ry0, qx0, qy0, rx1, ry1))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let cam_mode_actual = landmark_xform.is_none() && use_cam_align && active_ref_cam.is_some();
+            // Build aligned render buffer in reference pixel space for crisp Cyan/Red internal-line anaglyph & edge metrics!
+            let rbb = mask_bbox(&ref_resized.sil_mask, pw as usize, ph as usize);
+            let mbb = mask_bbox(&front.sil_mask, pw as usize, ph as usize);
+            let rh_bb = (rbb.3.saturating_sub(rbb.1)).max(1) as f32;
+            let mh_bb = (mbb.3.saturating_sub(mbb.1)).max(1) as f32;
+            let rcx_bb = (rbb.0 + rbb.2) as f32 * 0.5;
+            let rcy_bb = (rbb.1 + rbb.3) as f32 * 0.5;
+            let mcx_bb = (mbb.0 + mbb.2) as f32 * 0.5;
+            let mcy_bb = (mbb.1 + mbb.3) as f32 * 0.5;
+            let k_bb = rh_bb / mh_bb;
+
+            let mut aligned_ren = Framebuffer::new(pw, ph, [224, 236, 246]);
+            for y in 0..ph as usize {
+                for x in 0..pw as usize {
+                    let (mx, my) = if let Some((k, rx0, ry0, qx0, qy0, _, _)) = landmark_xform {
+                        (qx0 + (x as f32 - rx0) / k, qy0 + (y as f32 - ry0) / k)
+                    } else if cam_mode_actual {
+                        (x as f32, y as f32)
+                    } else {
+                        (mcx_bb + (x as f32 - rcx_bb) / k_bb, mcy_bb + (y as f32 - rcy_bb) / k_bb)
+                    };
+                    let ix = mx.round() as isize;
+                    let iy = my.round() as isize;
+                    let di = y * pw as usize + x;
+                    if ix >= 0 && ix < pw as isize && iy >= 0 && iy < ph as isize {
+                        let si = iy as usize * pw as usize + ix as usize;
+                        aligned_ren.sil_mask[di] = front.sil_mask[si];
+                        let sp = si * 4;
+                        let dp = di * 4;
+                        aligned_ren.rgba[dp..dp + 4].copy_from_slice(&front.rgba[sp..sp + 4]);
+                    }
+                }
+            }
+
+            // Panel 3: Internal-Line Cyan/Red Anaglyph (R = ref luma, G/B = aligned render luma ->
+            // dark lines ONLY in reference glow CYAN, ONLY in 3D glow RED, matching lines turn neutral GREY!)
+            let use_blend = opts.overlay_mode.eq_ignore_ascii_case("blend");
+            let mut panel3 = Framebuffer::new(pw, ph, [224, 236, 246]);
+            let mut ref_luma = vec![0.0f32; (pw * ph) as usize];
+            let mut ren_luma = vec![0.0f32; (pw * ph) as usize];
             for i in 0..(pw * ph) as usize {
                 let p = i * 4;
-                blend.rgba[p] = ((ref_resized.rgba[p] as u16 + front.rgba[p] as u16) / 2) as u8;
-                blend.rgba[p + 1] = ((ref_resized.rgba[p + 1] as u16 + front.rgba[p + 1] as u16) / 2) as u8;
-                blend.rgba[p + 2] = ((ref_resized.rgba[p + 2] as u16 + front.rgba[p + 2] as u16) / 2) as u8;
-                blend.rgba[p + 3] = 255;
+                let g_raw = 0.299 * ref_resized.rgba[p] as f32 + 0.587 * ref_resized.rgba[p + 1] as f32 + 0.114 * ref_resized.rgba[p + 2] as f32;
+                let h_raw = 0.299 * aligned_ren.rgba[p] as f32 + 0.587 * aligned_ren.rgba[p + 1] as f32 + 0.114 * aligned_ren.rgba[p + 2] as f32;
+                ref_luma[i] = g_raw;
+                ren_luma[i] = h_raw;
+                if use_blend {
+                    panel3.rgba[p] = ((ref_resized.rgba[p] as u16 + aligned_ren.rgba[p] as u16) / 2) as u8;
+                    panel3.rgba[p + 1] = ((ref_resized.rgba[p + 1] as u16 + aligned_ren.rgba[p + 1] as u16) / 2) as u8;
+                    panel3.rgba[p + 2] = ((ref_resized.rgba[p + 2] as u16 + aligned_ren.rgba[p + 2] as u16) / 2) as u8;
+                } else {
+                    // Normalize empty background to clean neutral 236 so ONLY subject silhouettes & internal lines glow Cyan/Red!
+                    let g = if ref_resized.sil_mask[i] { g_raw } else { 236.0 };
+                    let h = if aligned_ren.sil_mask[i] { h_raw } else { 236.0 };
+                    panel3.rgba[p] = g.clamp(0.0, 255.0) as u8;
+                    panel3.rgba[p + 1] = h.clamp(0.0, 255.0) as u8;
+                    panel3.rgba[p + 2] = h.clamp(0.0, 255.0) as u8;
+                }
+                panel3.rgba[p + 3] = 255;
             }
+            if let Some((_, rx0, ry0, _, _, rx1, ry1)) = landmark_xform {
+                for &(cx, cy) in &[(rx0.round() as i32, ry0.round() as i32), (rx1.round() as i32, ry1.round() as i32)] {
+                    panel3.draw_line(cx - 6, cy, cx + 6, cy, [40, 235, 110], 0.95);
+                    panel3.draw_line(cx, cy - 6, cx, cy + 6, [40, 235, 110], 0.95);
+                }
+            }
+            // Quantitative internal-feature edge agreement via 3x3 Sobel gradients inside overlapping foreground
+            let mut edge_inter = 0.0f64;
+            let mut edge_union = 0.0f64;
+            let pw_u = pw as usize;
+            let ph_u = ph as usize;
+            if pw_u > 2 && ph_u > 2 {
+                let sobel = |buf: &[f32], x: usize, y: usize| -> f32 {
+                    let gx = -buf[(y - 1) * pw_u + (x - 1)] + buf[(y - 1) * pw_u + (x + 1)]
+                        - 2.0 * buf[y * pw_u + (x - 1)] + 2.0 * buf[y * pw_u + (x + 1)]
+                        - buf[(y + 1) * pw_u + (x - 1)] + buf[(y + 1) * pw_u + (x + 1)];
+                    let gy = -buf[(y - 1) * pw_u + (x - 1)] - 2.0 * buf[(y - 1) * pw_u + x] - buf[(y - 1) * pw_u + (x + 1)]
+                        + buf[(y + 1) * pw_u + (x - 1)] + 2.0 * buf[(y + 1) * pw_u + x] + buf[(y + 1) * pw_u + (x + 1)];
+                    (gx.hypot(gy) * 0.25).clamp(0.0, 255.0)
+                };
+                for y in 1..ph_u - 1 {
+                    for x in 1..pw_u - 1 {
+                        let idx = y * pw_u + x;
+                        if !(ref_resized.sil_mask[idx] || aligned_ren.sil_mask[idx]) { continue; }
+                        let er = (sobel(&ref_luma, x, y) - 14.0).max(0.0) as f64;
+                        let em = (sobel(&ren_luma, x, y) - 14.0).max(0.0) as f64;
+                        edge_inter += er.min(em);
+                        edge_union += er.max(em);
+                    }
+                }
+            }
+            let internal_edge_agree = if edge_union > 1e-3 { (edge_inter / edge_union) as f32 } else { 0.0 };
+
             let mut onion = Framebuffer::new(pw, ph, [224, 236, 246]);
-            let cam_mode_actual = use_cam_align && active_ref_cam.is_some();
-            let cmp = compute_silhouette_metrics(&front, &ref_resized, cam_mode_actual, &mut onion);
+            let cmp = if landmark_xform.is_some() {
+                compute_silhouette_metrics(&aligned_ren, &ref_resized, true, &mut onion)
+            } else {
+                compute_silhouette_metrics(&front, &ref_resized, cam_mode_actual, &mut onion)
+            };
 
             let mut out = Framebuffer::new(pw * 4, ph + 28, [22, 26, 34]);
             out.blit(&ref_resized, 0, 28);
             out.blit(&front, pw, 28);
-            out.blit(&blend, pw * 2, 28);
+            out.blit(&panel3, pw * 2, 28);
             out.blit(&onion, pw * 3, 28);
             out.draw_pill_label(8, 6, "REFERENCE", [255, 255, 255], [32, 42, 56], 1);
-            out.draw_pill_label(pw as i32 + 8, 6, if cam_mode_actual { "3D (CAM LOCK)" } else { "3D RENDER" }, [255, 255, 255], [32, 42, 56], 1);
-            out.draw_pill_label((pw * 2) as i32 + 8, 6, "50/50 OVERLAY", [180, 235, 255], [32, 42, 56], 1);
+            out.draw_pill_label(
+                pw as i32 + 8,
+                6,
+                if landmark_xform.is_some() { "3D (LANDMARKS)" } else if cam_mode_actual { "3D (CAM LOCK)" } else { "3D RENDER" },
+                [255, 255, 255],
+                [32, 42, 56],
+                1,
+            );
+            out.draw_pill_label(
+                (pw * 2) as i32 + 8,
+                6,
+                if use_blend { "50/50 OVERLAY" } else { "LINES: CYAN=REF RED=3D" },
+                [140, 245, 255],
+                [32, 42, 56],
+                1,
+            );
             out.draw_pill_label(
                 (pw * 3) as i32 + 8,
                 6,
-                &format!("IoU={:.1}% COL={:.0}%", cmp.iou * 100.0, cmp.color_score * 100.0),
+                &format!("IoU={:.1}% EDGE={:.0}% COL={:.0}%", cmp.iou * 100.0, internal_edge_agree * 100.0, cmp.color_score * 100.0),
                 [255, 230, 120],
                 [32, 42, 56],
                 1,
             );
             let meta = serde_json::json!({
                 "mode": "ref_compare",
-                "align_used": if cam_mode_actual { "camera" } else { "bbox" },
+                "align_used": if landmark_xform.is_some() { "landmarks" } else if cam_mode_actual { "camera" } else { "bbox" },
+                "overlay": if use_blend { "blend" } else { "anaglyph" },
+                "landmark_scale": landmark_xform.map(|(k, ..)| (k * 10000.0).round() / 10000.0),
                 "silhouette_iou": (cmp.iou * 1000.0).round() / 1000.0,
+                "internal_edge_agree": (internal_edge_agree * 1000.0).round() / 1000.0,
                 "color_score": (cmp.color_score * 1000.0).round() / 1000.0,
                 "mean_rgb_err": (cmp.mean_rgb_err * 10.0).round() / 10.0,
                 "ref_aspect": (cmp.ref_aspect * 100.0).round() / 100.0,

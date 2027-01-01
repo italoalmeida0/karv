@@ -48,12 +48,13 @@ const TOPIC_DOCS: &[(&str, &str)] = &[
 - SDF Clay: clay_init -> clay_add(op='smooth_union'|'subtract'|..., shape='sphere'|'ellipsoid'|'capsule'|'rbox'|'tube'|'plane', blend, mirror_x) -> clay_build(res=32..160, flat=bool).
 - Surface Placement & Dioramas: place_on(part, target, point|ray_from+ray_dir, align_normal=true, sink=0.0) snaps onto exact BVH normal; scatter_on(part, target, prefix, count<=500, min_dist, scale_range) scatters props/foliage/rocks.
 - Check seating: measure_gap(part, target) -> min_gap_m, penetrating_ratio, status ('flush'|'floating_gap'|'deep_clip').
-- Shading: shade(part|'all', flat=false) enables smooth vertex normals in BOTH shaded and studio PBR modes."),
+- Shading: shade(part|'all', flat=false, normal_target='auto'|'ellipsoid'|'sphere', normal_blend=0.75) enables smooth vertex normals and optional egg/sphere normal transfer (great for anime faces & stylized foliage) across all renderers and .glb export."),
 
     ("hardsurface", "Hard-Surface & Architectural Modeling (Vehicles, Weapons, Buildings, Props):
 - boolean(part, other, op='union'|'subtract'|'intersect', res=48..160, smooth_k=0.0, decimate_tris?, keep_dense=false, keep_other=false): solid 3D CSG preserving colors with auto planar-safe simplification.
 - bevel(part, width=0.015, segments=1..4, angle_deg=32, clamp_overlap=true): smooth quadratic fillets on sharp edges for photorealistic catchlights.
 - shell(part, thickness=0.02, offset=-1..+1): solidifies thin panels/fenders/clothing/glass with stitched boundary rims.
+- cut_mesh(part, to?, x_min/x_max/y_min/y_max/z_min/z_max?, plane[nx,ny,nz,d]? | plane_point+plane_normal?, sphere_center+sphere_radius+sphere_inside=false?, cyl_center+cyl_radius+cyl_axis+cyl_inside=true?, invert=false, offset=0.0, thickness=0.0, hem_radius=0.0, hem_sides=8, hem_color?, hem_part?, hem_merge=true): exact sequential Sutherland-Hodgman mesh tailoring + automatic Taubin-smoothed tubular hem piping (zero-clipping clothes, armor plates, cutouts, chest lids).
 - inset_extrude(part, faces[]? | dir+angle_deg+center+radius, inset=0.15, extrude=0.04, individual=false): recessed windows, doors, grilles, vents, armor seams.
 - subdivide(part, levels=1..4, smooth=true, crease_angle_deg=35): Loop subdivision preserving sharp creases, face_colors, and skin weights.
 - array(part, to?, count=1..256, offset?, rotate_deg?, radial_axis?, radial_center?, radial_angle_deg=360): bolts, wheel spokes, stairs, windows, colonnades.
@@ -78,7 +79,8 @@ const TOPIC_DOCS: &[(&str, &str)] = &[
 - uv_unwrap(part|'all', mode='box'|'planar'|'cylindrical'|'spherical', scale=1.0): generates TEXCOORD_0."),
 
     ("lighting", "Inspection, Studio Raytracer, Monte Carlo Path Tracer & Physical Lighting:
-- inspect(mode='shaded'|'studio'|'pathtrace'|'clay'|'flat'|'wire'|'normal'|'depth'|'zones'|'diff', sheet=bool, view='hero'|'front'|'back'|'left'|'right'|'top'|'angle'|'ref', yaw?, pitch?, fov_deg?, target?, dist?, samples=32, bounces=5, denoise=true, exposure?, aperture?, focus_dist?, zoom_part?, zoom_box?, only_part?, parts[]?, exclude_groups[]?, skeleton=bool, width, height, out?).
+- inspect(mode='shaded'|'toon'|'studio'|'pathtrace'|'clay'|'flat'|'wire'|'normal'|'depth'|'zones'|'diff', sheet=bool, view='hero'|'front'|'back'|'left'|'right'|'top'|'angle'|'ref', yaw?, pitch?, fov_deg?, target?, dist?, samples=32, bounces=5, denoise=true, exposure?, aperture?, focus_dist?, zoom_part?, zoom_box?, only_part?, parts[]?, exclude_groups[]?, skeleton=bool, width, height, out?).
+- Cel/Anime Toon Renderer (mode='toon'): crisp 2-tone cel shading with chromatic colored shadows (rosy skin, cool lavender white cloth, deep indigo darks), anime shine band, Fresnel rim, and constant-pixel tinted ink outline — works in inspect, anim_sheet, and anim_video!
 - Monte Carlo Path Tracer (mode='pathtrace'): full multi-bounce GI, GGX VNDF, NEE + Veach MIS, physical glass/water Snell refraction + Beer-Lambert absorption, thin-lens DoF, SVGF wavelet + temporal denoiser, AgX-neutral tone map.
 - Custom physical lighting for pathtrace: light_add(name, kind='area'|'disk'|'point'|'sun', pos, target?, color?, intensity, size, height?, visible?), light_list(), light_delete(name), light_clear(), set_environment(env_top?, env_bot?, env_strength?, floor_enabled?, floor_y?, floor_color?, floor_roughness?, floor_metallic?, exposure?, aperture?, focus_dist?).
 - Studio PBR raytracer (mode='studio', single views & sheet=true 6-panel turnarounds): fast cross-part AO, soft shadows, GGX + clearcoat, 1-bounce reflections, footprint-filtered 3D procedural bump, ACES tone mapping.
@@ -91,7 +93,7 @@ const TOPIC_DOCS: &[(&str, &str)] = &[
 - ref_solve_camera(pairs[[u,v,x,y,z]] | part_pairs[[u,v,part]] | ground_ellipse[cx,cy,rx,ry] | auto silhouette fit) saves scene.ref_camera.
 - ref_unproject(x, y, plane_z|plane_y|plane_x|depth|part) converts reference pixels to 3D world coords.
 - Vector traces: ref_trace_seed -> ref_trace_set / ref_trace_edit(move, delete, insert, verified=true) -> ref_trace_view -> ref_trace_to_3d(kind='loft_sym'|'extrude'|'strand', build=true).
-- Compare: part_compare(only_part|parts[], ref_crop?) and ref_compare(align='camera'|'bbox', mask?, shadow_reject=true) -> silhouette IoU + regional IoU + color_score."),
+- Compare: part_compare(only_part|parts[], ref_crop?) and ref_compare(align='camera'|'bbox', overlay='anaglyph'|'blend', ref_marks[x1,y1,x2,y2]?, render_marks[x1,y1,x2,y2]?, mask?, shadow_reject=true) -> Cyan=Ref / Red=3D internal-line overlay + internal_edge_agree + silhouette IoU + regional IoU + color_score."),
 
     ("rigging", "Two-Tier Game-Ready Skeletal Rigging:
 - rig_template(preset='humanoid'|'chibi'|'biped'|'quadruped'|'humanoid_fingers'|'chibi_fingers', auto_fit=true, fingers=false, floor_y?) creates skeleton fitted to the character's primary body cluster (auto-excludes ground slabs & floating side props, works at any character scale, measures real arm/leg stance; fingers=true adds 20 articulated finger bones on L/R hands).
@@ -107,8 +109,8 @@ const TOPIC_DOCS: &[(&str, &str)] = &[
     ("animation", "Animation Cycles, Visual Contact Sheets & Automated 3D QA:
 - Ready parametric cycles: anim_preset(preset='idle'|'walk'|'run'|'jump'|'wave'|'attack'|'celebrate', name?, duration?, stride=1.0, arm_swing=1.0, bounce=1.0, lean=0.0, fps=24).
 - Custom clips: anim_create(name, duration, fps=24, looping=true) -> anim_keyframe(clip, time, bone, rot_deg, pos?, scale? | keyframes:[...]). Manage via anim_list() / anim_delete(clip).
-- Visual Contact Sheet (never animate blind!): anim_sheet(clip, frames=8..12, view='hero'|'right', yaw?, pitch?, mode='shaded'|'studio'|'pathtrace', skeleton=bool, floor_y?, width=260, height=260, out?) renders all frames in ONE PNG with timestamps, red error badges, and full diagnostics.
-- Fast Video Export (100% self-contained compressed H.264 Constrained Baseline MP4 with BT.601 VUI or GIF89a, zero external ffmpeg): anim_video(clip?, turntable=bool, frames=24..600, fps=24..60, speed=1.0, qp=22, mode='shaded'|'studio'|'pathtrace', samples=24, bounces=5, denoise=true, temporal=true, lighting='studio', yaw?, pitch?, fov?, target?, dist?, exposure?, aperture?, focus_dist?, skeleton=bool, width=480..1920, height=480..1920, out='walk.mp4'|'walk.gif') plays clips at real-time speed (looping clips repeat automatically!) and returns path + MCP resource_link.
+- Visual Contact Sheet (never animate blind!): anim_sheet(clip, frames=8..12, view='hero'|'right', yaw?, pitch?, mode='shaded'|'toon'|'studio'|'pathtrace', skeleton=bool, floor_y?, width=260, height=260, out?) renders all frames in ONE PNG with timestamps, red error badges, and full diagnostics.
+- Fast Video Export (100% self-contained compressed H.264 Constrained Baseline MP4 with BT.601 VUI or GIF89a, zero external ffmpeg): anim_video(clip?, turntable=bool, frames=24..600, fps=24..60, speed=1.0, qp=22, mode='shaded'|'toon'|'studio'|'pathtrace', samples=24, bounces=5, denoise=true, temporal=true, lighting='studio', yaw?, pitch?, fov?, target?, dist?, exposure?, aperture?, focus_dist?, skeleton=bool, width=480..1920, height=480..1920, out='walk.mp4'|'walk.gif') plays clips at real-time speed (looping clips repeat automatically!) and returns path + MCP resource_link.
 - Automated QA (anim_diagnose / anim_sheet): checks FLOOR_PENETRATION (exact frame, part & cm depth), FLOATING_CYCLE, LOOP_SEAM_POP, EXTREME_JOINT_ANGLE, KNEE_HYPEREXTENSION, MESH_SELF_CLIP."),
 
     ("morphs", "Morph Targets / Blendshapes (Facial Expressions, Damage, Muscle Flex):
@@ -247,7 +249,7 @@ pub fn schema_json() -> Value {
         ("delete", "part (rejected if locked)"),
         ("rename", "part, to, overwrite(false) (rejected if locked)"),
         ("visible", "part, visible(bool)"),
-        ("shade", "part ('all'|'*'|name), flat(bool) | smooth(bool) | mode('flat'|'smooth')"),
+        ("shade", "part ('all'|'*'|name), flat(bool) | smooth(bool) | mode('flat'|'smooth'), normal_target('auto'|'none'|'ellipsoid'|'sphere'), normal_blend(0..1)"),
         ("lock_part", "part, lock(true|false) -> locks/unlocks part"),
         ("group_visible", "group, visible(bool), solo(bool)"),
         ("solo_group", "group"),
@@ -302,9 +304,9 @@ pub fn schema_json() -> Value {
         ("anim_list", "no args -> clips[]"),
         ("anim_delete", "clip"),
         ("anim_diagnose", "clip, floor_y? -> checks FLOOR_PENETRATION, FLOATING_CYCLE, LOOP_SEAM_POP, EXTREME_JOINT_ANGLE, KNEE_HYPEREXTENSION, MESH_SELF_CLIP"),
-        ("anim_sheet", "clip, frames(8; 4..16), view('hero'|'right'|...), yaw?, pitch?, mode('shaded'|'studio'|'pathtrace'), skeleton(false), floor_y?, width(260), height(260), out? -> multi-frame PNG + diagnostics"),
-        ("anim_video", "clip? | turntable(false), frames(2..600; default 24), fps(24; 4..60), speed(1.0), qp(22), view('hero'), yaw?, pitch?, fov?, target?, dist?, mode('shaded'|'studio'|'pathtrace'), lighting('studio'), samples(24), bounces(5), denoise(true), temporal(true), exposure?, aperture?, focus_dist?, skeleton(false), ao_rays(8), width(480; up to 1920), height(480; up to 1920), out('clip.mp4'|'clip.gif') -> compressed pure-Rust faststart H.264 MP4 or GIF89a"),
-        ("turntable", "out('turntable.mp4'|'.gif'), frames(36), fps(24), mode('shaded'|'studio'|'pathtrace'), samples(24), lighting, yaw?, pitch?, width(480), height(480) -> 360-degree constant-radius orbit video"),
+        ("anim_sheet", "clip, frames(8; 4..16), view('hero'|'right'|...), yaw?, pitch?, mode('shaded'|'toon'|'studio'|'pathtrace'), skeleton(false), floor_y?, width(260), height(260), out? -> multi-frame PNG + diagnostics"),
+        ("anim_video", "clip? | turntable(false), frames(2..600; default 24), fps(24; 4..60), speed(1.0), qp(22), view('hero'), yaw?, pitch?, fov?, target?, dist?, mode('shaded'|'toon'|'studio'|'pathtrace'), lighting('studio'), samples(24), bounces(5), denoise(true), temporal(true), exposure?, aperture?, focus_dist?, skeleton(false), ao_rays(8), width(480; up to 1920), height(480; up to 1920), out('clip.mp4'|'clip.gif') -> compressed pure-Rust faststart H.264 MP4 or GIF89a"),
+        ("turntable", "out('turntable.mp4'|'.gif'), frames(36), fps(24), mode('shaded'|'toon'|'studio'|'pathtrace'), samples(24), lighting, yaw?, pitch?, width(480), height(480) -> 360-degree constant-radius orbit video"),
         ("light_add", "name, kind('area'|'disk'|'point'|'sun'), pos[x,y,z], target[x,y,z]?, color?, intensity(12.0), size(1.5), height?, visible(true) -> custom physical light for mode='pathtrace'"),
         ("light_list", "no args -> lists custom scene lights"),
         ("light_delete", "name -> removes a scene light"),
@@ -352,8 +354,9 @@ pub fn schema_json() -> Value {
         ("ref_trace_to_3d", "name, kind(loft_sym|extrude|strand), z_ratio(0.88), z(0), rings(8), center_on_trace(true), build(false), part?, depth?, bevel?, radius?, profile?, sides?, flat_front?, flat?, color?"),
         ("fit_to_ref", "part, ref_crop, color?, tolerance(42), strength(1.0), sym_x(true), scale_z(true)"),
         ("part_compare", "only_part|parts[], ref_crop, mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, width, height"),
-        ("ref_compare", "align('auto'|'camera'|'bbox'), mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, exclude_groups[]?, exclude_parts[]?, parts[]?, width, height"),
-        ("inspect", "out?, sheet, view(hero|front|back|left|right|top|angle|ref), use_ref_camera(false), yaw?, pitch?, fov_deg?, target?, dist?, zoom_part, zoom_box[6], only_part|only, parts[], exclude_groups[], exclude_parts[], mode(shaded|studio|pathtrace|clay|flat|wire|normal|depth|zones|diff), lighting(studio|daylight|miami|sunset|night_neon|dramatic), samples(32), bounces(5), denoise(true), exposure?, aperture?, focus_dist?, ao_rays(4..32), skeleton(false), wire, bbox, grid, rulers, handles, lattice, faces, verts, ssaa, width(<=4096 w/ out, <=2048 inline), height, verbose(false)"),
+        ("ref_compare", "align('auto'|'camera'|'bbox'), overlay('anaglyph'|'blend'), ref_marks[x1,y1,x2,y2]?, render_marks[x1,y1,x2,y2]?, mask?, shadow_reject(true), out?, yaw?, pitch?, fov_deg?, exclude_groups[]?, exclude_parts[]?, parts[]?, width, height"),
+        ("cut_mesh", "part, to?, group?, overwrite(false), x_min/x_max/y_min/y_max/z_min/z_max?, plane[nx,ny,nz,d]? | plane_point+plane_normal?, sphere_center+sphere_radius+sphere_inside(false)?, cyl_center+cyl_radius+cyl_axis+cyl_inside(true)?, invert(false), offset(0.0), thickness(0.0), hem_radius(0.0), hem_sides(8), hem_color?, hem_part?, hem_merge(true) -> exact sequential triangle-bisection tailoring + automatic smooth hem piping"),
+        ("inspect", "out?, sheet, view(hero|front|back|left|right|top|angle|ref), use_ref_camera(false), yaw?, pitch?, fov_deg?, target?, dist?, zoom_part, zoom_box[6], only_part|only, parts[], exclude_groups[], exclude_parts[], mode(shaded|toon|studio|pathtrace|clay|flat|wire|normal|depth|zones|diff), lighting(studio|daylight|miami|sunset|night_neon|dramatic), samples(32), bounces(5), denoise(true), exposure?, aperture?, focus_dist?, ao_rays(4..32), skeleton(false), wire, bbox, grid, rulers, handles, lattice, faces, verts, ssaa, width(<=4096 w/ out, <=2048 inline), height, verbose(false)"),
         ("diff", "snapshot?|baseline?, out?, width, height -> before/after displacement heatmap vs last op or named snapshot"),
         ("batch", "commands[], atomic(true), render?, sheet?, mode?, out?"),
         ("script", "code, no_prelude(false), render?, out? (isolated Python 3 sandbox; `import karv`; 512MB, 250k karv.* calls, 120s; rolls back on error)"),

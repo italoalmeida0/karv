@@ -2078,9 +2078,12 @@ pub fn shell_mesh(mesh: &Mesh, thickness: f32, offset: f32) -> Result<Mesh, Stri
         return Err("shell requires non-empty mesh".into());
     }
     let thick = thickness.abs().max(1e-4);
-    // Auto-weld unwelded split-normal imports so adjacent faces offset smoothly together instead of tearing apart!
+    let preserve_attrs = mesh.uvs.len() == mesh.positions.len()
+        || (mesh.skin_joints.len() == mesh.positions.len() && mesh.skin_weights.len() == mesh.positions.len());
+    // Auto-weld unwelded split-normal imports when no UV/skin attrs would be lost; otherwise use quantized
+    // averaged normals so UV/skin seams stay closed and watertight without destroying UVs or skin weights!
     let orig_open = count_open_edges(mesh);
-    let mut m = if orig_open > 0 {
+    let mut m = if !preserve_attrs && orig_open > 0 {
         let (welded, removed) = weld_positions_for_topology(mesh);
         if removed > 0 && count_open_edges(&welded) < orig_open {
             welded
@@ -2094,6 +2097,20 @@ pub fn shell_mesh(mesh: &Mesh, thickness: f32, offset: f32) -> Result<Mesh, Stri
     let nv = m.positions.len();
     let nt = m.indices.len();
     let has_fc = m.face_colors.len() == nt;
+    let has_uv = m.uvs.len() == nv;
+    let has_skin = m.skin_joints.len() == nv && m.skin_weights.len() == nv;
+
+    // Position-averaged displacement normals prevent UV seam cracking when preserve_attrs == true
+    let disp_normals: Vec<Vec3> = if preserve_attrs {
+        let mut nsum: HashMap<(i64, i64, i64), Vec3> = HashMap::with_capacity(nv);
+        let qk = |p: Vec3| ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64, (p.z * 1e4).round() as i64);
+        for i in 0..nv {
+            *nsum.entry(qk(m.positions[i])).or_insert(Vec3::ZERO) += m.normals[i];
+        }
+        (0..nv).map(|i| nsum.get(&qk(m.positions[i])).copied().unwrap_or(m.normals[i]).norm_or(m.normals[i])).collect()
+    } else {
+        m.normals.clone()
+    };
 
     let eff_off = if thickness < 0.0 && offset.abs() < 1e-5 { -1.0 } else { offset.clamp(-1.0, 1.0) };
     let d_out = thick * (0.5 + 0.5 * eff_off);
@@ -2104,7 +2121,7 @@ pub fn shell_mesh(mesh: &Mesh, thickness: f32, offset: f32) -> Result<Mesh, Stri
     for (ti, &[a, b, c]) in m.indices.iter().enumerate() {
         let fnrm = m.tri_normals.get(ti).copied().unwrap_or(Vec3::Y);
         for vi in [a as usize, b as usize, c as usize] {
-            let d = m.normals[vi].dot(fnrm).abs();
+            let d = disp_normals[vi].dot(fnrm).abs();
             if d > 0.1 {
                 dot_sum[vi] += d;
                 dot_cnt[vi] += 1;
@@ -2114,21 +2131,37 @@ pub fn shell_mesh(mesh: &Mesh, thickness: f32, offset: f32) -> Result<Mesh, Stri
 
     let mut out = Mesh::new();
     out.flat_shading = m.flat_shading;
+    out.normal_target = m.normal_target.clone();
+    out.normal_blend = m.normal_blend;
     let mut new_fc: Vec<[f32; 3]> = Vec::new();
 
     for i in 0..nv {
         let miter = if dot_cnt[i] > 0 { (dot_cnt[i] as f32 / dot_sum[i]).clamp(1.0, 1.75) } else { 1.0 };
-        let p = m.positions[i] + m.normals[i] * (d_out * miter);
+        let p = m.positions[i] + disp_normals[i] * (d_out * miter);
         out.add_vert(p, m.colors[i]);
+        if has_uv { out.uvs.push(m.uvs[i]); }
+        if has_skin {
+            out.skin_joints.push(m.skin_joints[i]);
+            out.skin_weights.push(m.skin_weights[i]);
+        }
     }
     for i in 0..nv {
         let miter = if dot_cnt[i] > 0 { (dot_cnt[i] as f32 / dot_sum[i]).clamp(1.0, 1.75) } else { 1.0 };
-        let p = m.positions[i] + m.normals[i] * (d_in * miter);
+        let p = m.positions[i] + disp_normals[i] * (d_in * miter);
         out.add_vert(p, m.colors[i]);
+        if has_uv { out.uvs.push(m.uvs[i]); }
+        if has_skin {
+            out.skin_joints.push(m.skin_joints[i]);
+            out.skin_weights.push(m.skin_weights[i]);
+        }
     }
 
-    // Track directed edges to detect open boundary edges cleanly
-    let mut edge_count: HashMap<(u32, u32), usize> = HashMap::new();
+    // Track directed edges (quantized by 3D position so UV-seam edges aren't falsely stitched as open rims!)
+    let qk = |vi: u32| -> (i64, i64, i64) {
+        let p = m.positions[vi as usize];
+        ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64, (p.z * 1e4).round() as i64)
+    };
+    let mut edge_count: HashMap<((i64, i64, i64), (i64, i64, i64)), usize> = HashMap::new();
     let mut edge_color: HashMap<(u32, u32), [f32; 3]> = HashMap::new();
     for (ti, &[a, b, c]) in m.indices.iter().enumerate() {
         let col = if has_fc { m.face_colors[ti] } else {
@@ -2143,18 +2176,21 @@ pub fn shell_mesh(mesh: &Mesh, thickness: f32, offset: f32) -> Result<Mesh, Stri
         out.add_tri(a + o, c + o, b + o);
         new_fc.push(col);
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            let k = if u < v { (u, v) } else { (v, u) };
+            let ku = qk(u);
+            let kv = qk(v);
+            let k = if ku < kv { (ku, kv) } else { (kv, ku) };
             *edge_count.entry(k).or_insert(0) += 1;
             edge_color.insert((u, v), col);
         }
     }
 
-    // Stitch every open boundary edge with clean quad rim!
+    // Stitch every true geometric open boundary edge with clean quad rim!
     let o = nv as u32;
     for (&(u, v), &col) in &edge_color {
-        let k = if u < v { (u, v) } else { (v, u) };
+        let ku = qk(u);
+        let kv = qk(v);
+        let k = if ku < kv { (ku, kv) } else { (kv, ku) };
         if edge_count.get(&k).copied().unwrap_or(0) == 1 {
-            // Directed boundary edge u -> v on outer shell; stitch outer (u,v) to inner (v+o, u+o)
             out.add_tri(u, v + o, v);
             new_fc.push(col);
             out.add_tri(u, u + o, v + o);
@@ -2730,4 +2766,652 @@ pub fn displace_detail(mesh: &mut Mesh, detail_type: &str, scale: f32, strength:
     }
     mesh.compute_normals();
     nv
+}
+
+// ---------------------------------------------------------------------------
+// 12) Clean Triangle-Bisection Mesh Tailoring & Automatic Hem Piping (`cut_mesh`)
+// ---------------------------------------------------------------------------
+
+pub struct CutSpec {
+    pub x_min: Option<f32>,
+    pub x_max: Option<f32>,
+    pub y_min: Option<f32>,
+    pub y_max: Option<f32>,
+    pub z_min: Option<f32>,
+    pub z_max: Option<f32>,
+    pub plane: Option<(Vec3, Vec3)>,          // (point, unit normal): keep dot(p - pt, n) >= 0
+    pub sphere: Option<(Vec3, f32, bool)>,    // (center, radius, keep_inside)
+    pub cylinder: Option<(Vec3, f32, char, bool)>, // (center, radius, axis, keep_inside)
+    pub invert: bool,
+    pub offset: f32,
+    pub thickness: f32,
+    pub hem_radius: f32,
+    pub hem_sides: u32,
+    pub hem_color: Option<[f32; 3]>,
+}
+
+pub struct CutMeshResult {
+    pub mesh: Mesh,
+    pub hem_mesh: Option<Mesh>,
+    pub loop_count: usize,
+    pub open_chain_count: usize,
+}
+
+#[derive(Clone, Copy)]
+enum CutConstraint {
+    Plane(Vec3, Vec3),               // (point, unit normal): keep dot(p - pt, n) >= 0
+    Sphere(Vec3, f32, bool),         // (center, radius, keep_inside)
+    Cylinder(Vec3, f32, char, bool), // (center, radius, axis, keep_inside)
+}
+
+impl CutConstraint {
+    #[inline]
+    fn eval(&self, p: Vec3) -> f32 {
+        match *self {
+            Self::Plane(pt, n) => (p - pt).dot(n),
+            Self::Sphere(c, r, inside) => {
+                let d = (p - c).len();
+                if inside { r - d } else { d - r }
+            }
+            Self::Cylinder(c, r, ax, inside) => {
+                let d = match ax {
+                    'x' | 'X' => (p.y - c.y).hypot(p.z - c.z),
+                    'z' | 'Z' => (p.x - c.x).hypot(p.y - c.y),
+                    _ => (p.x - c.x).hypot(p.z - c.z),
+                };
+                if inside { r - d } else { d - r }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_linear(&self) -> bool {
+        matches!(self, Self::Plane(..))
+    }
+}
+
+impl CutSpec {
+    fn to_constraints(&self) -> Vec<CutConstraint> {
+        let mut out = Vec::new();
+        if let Some(xm) = self.x_min { out.push(CutConstraint::Plane(Vec3::new(xm, 0.0, 0.0), Vec3::X)); }
+        if let Some(xx) = self.x_max { out.push(CutConstraint::Plane(Vec3::new(xx, 0.0, 0.0), -Vec3::X)); }
+        if let Some(ym) = self.y_min { out.push(CutConstraint::Plane(Vec3::new(0.0, ym, 0.0), Vec3::Y)); }
+        if let Some(yx) = self.y_max { out.push(CutConstraint::Plane(Vec3::new(0.0, yx, 0.0), -Vec3::Y)); }
+        if let Some(zm) = self.z_min { out.push(CutConstraint::Plane(Vec3::new(0.0, 0.0, zm), Vec3::Z)); }
+        if let Some(zx) = self.z_max { out.push(CutConstraint::Plane(Vec3::new(0.0, 0.0, zx), -Vec3::Z)); }
+        if let Some((pt, n)) = self.plane { out.push(CutConstraint::Plane(pt, n)); }
+        if let Some((c, r, inside)) = self.sphere { out.push(CutConstraint::Sphere(c, r, inside)); }
+        if let Some((c, r, ax, inside)) = self.cylinder { out.push(CutConstraint::Cylinder(c, r, ax, inside)); }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChainVert {
+    pos: Vec3,
+    skin: Option<([u16; 4], [f32; 4])>,
+}
+
+fn resample_and_smooth_chain(pts: &[ChainVert], closed: bool, step: f32) -> Vec<ChainVert> {
+    let n = pts.len();
+    if n < 2 {
+        return pts.to_vec();
+    }
+    let segs = if closed { n } else { n - 1 };
+    let mut cum = Vec::with_capacity(segs + 1);
+    cum.push(0.0f32);
+    for i in 0..segs {
+        let a = pts[i].pos;
+        let b = pts[(i + 1) % n].pos;
+        cum.push(cum[i] + (b - a).len());
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total < 1e-6 {
+        return pts.to_vec();
+    }
+    let min_cnt = if closed { 8 } else { 4 };
+    let count = ((total / step.max(1e-4)).round() as usize).clamp(min_cnt, 192);
+    let mut out = Vec::with_capacity(count);
+    let mut k = 0usize;
+    let denom = if closed { count as f32 } else { (count - 1).max(1) as f32 };
+    for i in 0..count {
+        let s = total * (i as f32 / denom);
+        while k + 1 < segs && cum[k + 1] < s {
+            k += 1;
+        }
+        let seg_len = (cum[k + 1] - cum[k]).max(1e-9);
+        let t = ((s - cum[k]) / seg_len).clamp(0.0, 1.0);
+        let a = pts[k];
+        let b = pts[(k + 1) % n];
+        let skin = if t < 0.5 { a.skin } else { b.skin };
+        out.push(ChainVert { pos: a.pos + (b.pos - a.pos) * t, skin });
+    }
+    // Shrink-free Taubin smoothing (+0.50 / -0.53 twice) preserves corners & radius cleanly!
+    if out.len() >= 4 {
+        for &pull in &[0.50f32, -0.53, 0.50, -0.53] {
+            let prev: Vec<Vec3> = out.iter().map(|v| v.pos).collect();
+            let m = prev.len();
+            let start = if closed { 0 } else { 1 };
+            let end = if closed { m } else { m - 1 };
+            for i in start..end {
+                let p_l = prev[(i + m - 1) % m];
+                let p_r = prev[(i + 1) % m];
+                let avg = (p_l + p_r) * 0.5;
+                out[i].pos = prev[i] * (1.0 - pull) + avg * pull;
+            }
+        }
+    }
+    out
+}
+
+/// Wang et al. 2008 Double-Reflection Rotation-Minimizing Frame transport from `(p0, t0, r0)` to `(p1, t1)`.
+#[inline]
+fn transport_rmf(p0: Vec3, t0: Vec3, r0: Vec3, p1: Vec3, t1: Vec3) -> Vec3 {
+    let v1 = p1 - p0;
+    let c1 = v1.dot(v1);
+    let (r_l, t_l) = if c1 > 1e-12 {
+        (r0 - v1 * (2.0 / c1 * v1.dot(r0)), t0 - v1 * (2.0 / c1 * v1.dot(t0)))
+    } else {
+        (r0, t0)
+    };
+    let v2 = t1 - t_l;
+    let c2 = v2.dot(v2);
+    let r1 = if c2 > 1e-12 {
+        r_l - v2 * (2.0 / c2 * v2.dot(r_l))
+    } else {
+        r_l
+    };
+    (r1 - t1 * r1.dot(t1)).norm_or_else_fallback(t1)
+}
+
+trait Vec3Fallback {
+    fn norm_or_else_fallback(self, t: Vec3) -> Vec3;
+}
+impl Vec3Fallback for Vec3 {
+    #[inline]
+    fn norm_or_else_fallback(self, t: Vec3) -> Vec3 {
+        if self.len_sq() > 1e-10 {
+            self.norm()
+        } else {
+            let ref_v = if t.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            t.cross(ref_v).norm_or(Vec3::Z)
+        }
+    }
+}
+
+fn build_hem_tube(chains: &[(Vec<ChainVert>, bool)], radius: f32, sides: u32, color: [f32; 3], has_skin: bool) -> Mesh {
+    let mut out = Mesh::new();
+    out.flat_shading = false;
+    let s = sides.clamp(4, 16) as usize;
+    let r = radius.max(1e-4);
+
+    for (raw_pts, closed) in chains {
+        let step = (r * 2.2).max(0.004);
+        let pts = resample_and_smooth_chain(raw_pts, *closed, step);
+        let n = pts.len();
+        if n < 2 { continue; }
+        let base_v = out.positions.len() as u32;
+
+        // Compute unit tangents along the curve
+        let mut tangs = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = if *closed {
+                (pts[(i + 1) % n].pos - pts[(i + n - 1) % n].pos).norm_or(Vec3::X)
+            } else if i == 0 {
+                (pts[1].pos - pts[0].pos).norm_or(Vec3::X)
+            } else if i + 1 == n {
+                (pts[n - 1].pos - pts[n - 2].pos).norm_or(Vec3::X)
+            } else {
+                (pts[i + 1].pos - pts[i - 1].pos).norm_or(Vec3::X)
+            };
+            tangs.push(t);
+        }
+
+        // Double-reflection RMF across all vertices + Gauss-Bonnet closure holonomy correction on closed loops!
+        let init_up = if tangs[0].y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let r0 = tangs[0].cross(init_up).norm_or(Vec3::Z);
+        let mut rights = Vec::with_capacity(n);
+        rights.push(r0);
+        for i in 1..n {
+            let ri = transport_rmf(pts[i - 1].pos, tangs[i - 1], rights[i - 1], pts[i].pos, tangs[i]);
+            rights.push(ri);
+        }
+        if *closed && n >= 3 {
+            let r_end = transport_rmf(pts[n - 1].pos, tangs[n - 1], rights[n - 1], pts[0].pos, tangs[0]);
+            let u0 = tangs[0].cross(r0).norm_or(Vec3::Y);
+            let twist = r_end.dot(u0).atan2(r_end.dot(r0));
+            if twist.abs() > 1e-4 {
+                for i in 1..n {
+                    let ang = -twist * (i as f32 / n as f32);
+                    let ri = rights[i];
+                    let ui = tangs[i].cross(ri).norm_or(Vec3::Y);
+                    rights[i] = (ri * ang.cos() + ui * ang.sin()).norm_or(ri);
+                }
+            }
+        }
+
+        for i in 0..n {
+            let right = rights[i];
+            let up = tangs[i].cross(right).norm_or(Vec3::Y);
+            let (sj, sw) = pts[i].skin.unwrap_or(([0; 4], [1.0, 0.0, 0.0, 0.0]));
+            for k in 0..s {
+                let ang = std::f32::consts::TAU * (k as f32 / s as f32);
+                let dir = right * ang.cos() + up * ang.sin();
+                out.add_vert(pts[i].pos + dir * r, color);
+                if has_skin {
+                    out.skin_joints.push(sj);
+                    out.skin_weights.push(sw);
+                }
+            }
+        }
+        let segs = if *closed { n } else { n - 1 };
+        for i in 0..segs {
+            let r0_v = base_v + (i * s) as u32;
+            let r1_v = base_v + (((i + 1) % n) * s) as u32;
+            for k in 0..s {
+                let k1 = (k + 1) % s;
+                out.add_quad(r0_v + k as u32, r0_v + k1 as u32, r1_v + k1 as u32, r1_v + k as u32);
+            }
+        }
+        // Cap open hem ends neatly (inheriting endpoint skin weights!)
+        if !*closed && n >= 2 {
+            let c0 = out.add_vert(pts[0].pos, color);
+            if has_skin {
+                let (sj, sw) = pts[0].skin.unwrap_or(([0; 4], [1.0, 0.0, 0.0, 0.0]));
+                out.skin_joints.push(sj);
+                out.skin_weights.push(sw);
+            }
+            let r0_v = base_v;
+            for k in 0..s {
+                let k1 = (k + 1) % s;
+                out.add_tri(c0, r0_v + k1 as u32, r0_v + k as u32);
+            }
+            let c1 = out.add_vert(pts[n - 1].pos, color);
+            if has_skin {
+                let (sj, sw) = pts[n - 1].skin.unwrap_or(([0; 4], [1.0, 0.0, 0.0, 0.0]));
+                out.skin_joints.push(sj);
+                out.skin_weights.push(sw);
+            }
+            let r1_v = base_v + ((n - 1) * s) as u32;
+            for k in 0..s {
+                let k1 = (k + 1) % s;
+                out.add_tri(c1, r1_v + k as u32, r1_v + k1 as u32);
+            }
+        }
+    }
+    out.compute_normals();
+    out
+}
+
+#[derive(Clone, Copy)]
+struct CutTri {
+    verts: [u32; 3],
+    cut_edge: [bool; 3], // true if edge (v0->v1), (v1->v2), (v2->v0) was created by a cut
+    fc: [f32; 3],
+}
+
+/// Exact sequential Sutherland-Hodgman triangle-bisection mesh cutter with seam-safe averaged normal offset,
+/// solid shell thickness, inherited skin weights, and holonomy-free Taubin-smoothed tubular hem piping!
+pub fn cut_mesh_with_hem(src: &Mesh, spec: &CutSpec) -> Result<CutMeshResult, String> {
+    if src.is_empty() {
+        return Err("cut_mesh requires a non-empty mesh".into());
+    }
+    let constraints = spec.to_constraints();
+    if constraints.is_empty() {
+        return Err("cut_mesh requires at least one cut boundary (y_min/y_max/x_min/x_max/z_min/z_max, plane, sphere, or cylinder)".into());
+    }
+
+    let mut m = src.clone();
+    m.ensure_normals();
+    let nv = m.positions.len();
+    // Seam-safe position-averaged normal offset (never rips UV seams on imported .glb/.obj!)
+    if spec.offset.abs() > 1e-6 {
+        let mut nsum: HashMap<(i64, i64, i64), Vec3> = HashMap::with_capacity(nv);
+        let qk = |p: Vec3| ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64, (p.z * 1e4).round() as i64);
+        for i in 0..nv {
+            *nsum.entry(qk(m.positions[i])).or_insert(Vec3::ZERO) += m.normals[i];
+        }
+        for i in 0..nv {
+            let avg_n = nsum.get(&qk(m.positions[i])).copied().unwrap_or(m.normals[i]).norm_or(m.normals[i]);
+            m.positions[i] += avg_n * spec.offset;
+        }
+    }
+
+    let has_uv = m.uvs.len() == nv;
+    let has_skin = m.skin_joints.len() == nv && m.skin_weights.len() == nv;
+    let has_fc = m.face_colors.len() == m.indices.len();
+
+    let mut work_pos = m.positions.clone();
+    let mut work_col = m.colors.clone();
+    let mut work_uv = if has_uv { m.uvs.clone() } else { Vec::new() };
+    let mut work_sj = if has_skin { m.skin_joints.clone() } else { Vec::new() };
+    let mut work_sw = if has_skin { m.skin_weights.clone() } else { Vec::new() };
+
+    let mut cur_tris: Vec<CutTri> = m.indices.iter().enumerate().map(|(ti, &[a, b, c])| CutTri {
+        verts: [a, b, c],
+        cut_edge: [false; 3],
+        fc: if has_fc { m.face_colors[ti] } else { [0.8, 0.8, 0.8] },
+    }).collect();
+
+    // Exact single-constraint clipper returning (inside_tris, outside_tris) without sliver triangles
+    let clip_one = |tris: &[CutTri],
+                    con: CutConstraint,
+                    work_pos: &mut Vec<Vec3>,
+                    work_col: &mut Vec<[f32; 3]>,
+                    work_uv: &mut Vec<[f32; 2]>,
+                    work_sj: &mut Vec<[u16; 4]>,
+                    work_sw: &mut Vec<[f32; 4]>|
+     -> (Vec<CutTri>, Vec<CutTri>) {
+        let vals: Vec<f32> = work_pos.iter().map(|&p| con.eval(p)).collect();
+        let mut split_cache: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut inside_out = Vec::with_capacity(tris.len());
+        let mut outside_out = Vec::new();
+
+        for &tri in tris {
+            let [ia, ib, ic] = tri.verts;
+            let in_flags = [
+                vals[ia as usize] >= 0.0,
+                vals[ib as usize] >= 0.0,
+                vals[ic as usize] >= 0.0,
+            ];
+            let n_in = in_flags.iter().filter(|&&b| b).count();
+            if n_in == 3 {
+                inside_out.push(tri);
+                continue;
+            }
+            if n_in == 0 {
+                outside_out.push(tri);
+                continue;
+            }
+            let lone_in = n_in == 1;
+            let alone_k = if lone_in {
+                in_flags.iter().position(|&b| b).unwrap()
+            } else {
+                in_flags.iter().position(|&b| !b).unwrap()
+            };
+            let la = tri.verts[alone_k];
+            let lb = tri.verts[(alone_k + 1) % 3];
+            let lc = tri.verts[(alone_k + 2) % 3];
+            let e_ab = tri.cut_edge[alone_k];
+            let e_bc = tri.cut_edge[(alone_k + 1) % 3];
+            let e_ca = tri.cut_edge[(alone_k + 2) % 3];
+
+            let mut split_edge = |u: u32, v: u32| -> u32 {
+                let key = if u < v { (u, v) } else { (v, u) };
+                if let Some(&id) = split_cache.get(&key) {
+                    return id;
+                }
+                let (a, b) = key;
+                let pa = work_pos[a as usize];
+                let pb = work_pos[b as usize];
+                let va = vals[a as usize];
+                let vb = vals[b as usize];
+                let t = if con.is_linear() {
+                    let denom = va - vb;
+                    if denom.abs() > 1e-12 { (va / denom).clamp(0.0, 1.0) } else { 0.5 }
+                } else {
+                    let mut lo = 0.0f32;
+                    let mut hi = 1.0f32;
+                    for _ in 0..12 {
+                        let mid = 0.5 * (lo + hi);
+                        if (con.eval(pa + (pb - pa) * mid) >= 0.0) == (va >= 0.0) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    0.5 * (lo + hi)
+                };
+                // Snap endpoints cleanly so exact ring-aligned cuts produce ZERO degenerate slivers!
+                if t <= 1e-4 {
+                    split_cache.insert(key, a);
+                    return a;
+                }
+                if t >= 1.0 - 1e-4 {
+                    split_cache.insert(key, b);
+                    return b;
+                }
+                let id = work_pos.len() as u32;
+                work_pos.push(pa + (pb - pa) * t);
+                let ca = work_col[a as usize];
+                let cb = work_col[b as usize];
+                work_col.push([
+                    ca[0] + (cb[0] - ca[0]) * t,
+                    ca[1] + (cb[1] - ca[1]) * t,
+                    ca[2] + (cb[2] - ca[2]) * t,
+                ]);
+                if has_uv {
+                    let ua = work_uv[a as usize];
+                    let ub = work_uv[b as usize];
+                    work_uv.push([ua[0] + (ub[0] - ua[0]) * t, ua[1] + (ub[1] - ua[1]) * t]);
+                }
+                if has_skin {
+                    let src_v = if t < 0.5 { a as usize } else { b as usize };
+                    work_sj.push(work_sj[src_v]);
+                    work_sw.push(work_sw[src_v]);
+                }
+                split_cache.insert(key, id);
+                id
+            };
+
+            let ab = split_edge(la, lb);
+            let ac = split_edge(la, lc);
+            let (lone_dst, pair_dst) = if lone_in {
+                (&mut inside_out, &mut outside_out)
+            } else {
+                (&mut outside_out, &mut inside_out)
+            };
+            if la != ab && ab != ac && la != ac {
+                lone_dst.push(CutTri {
+                    verts: [la, ab, ac],
+                    cut_edge: [e_ab, true, e_ca],
+                    fc: tri.fc,
+                });
+            }
+            if ab != lb && lb != lc && ab != lc {
+                pair_dst.push(CutTri {
+                    verts: [ab, lb, lc],
+                    cut_edge: [e_ab, e_bc, ac == lc],
+                    fc: tri.fc,
+                });
+            }
+            if ab != lc && lc != ac && ab != ac {
+                pair_dst.push(CutTri {
+                    verts: [ab, lc, ac],
+                    cut_edge: [false, e_ca, true],
+                    fc: tri.fc,
+                });
+            }
+        }
+        (inside_out, outside_out)
+    };
+
+    let kept_tris: Vec<CutTri> = if !spec.invert {
+        for &con in &constraints {
+            let (ins, _) = clip_one(
+                &cur_tris, con, &mut work_pos, &mut work_col, &mut work_uv, &mut work_sj, &mut work_sw,
+            );
+            cur_tris = ins;
+            if cur_tris.is_empty() { break; }
+        }
+        cur_tris
+    } else {
+        // Exact disjoint union of the complement: sequentially peel off outside pieces!
+        let mut outside_acc = Vec::new();
+        let mut rem = cur_tris;
+        for &con in &constraints {
+            let (ins, outs) = clip_one(
+                &rem, con, &mut work_pos, &mut work_col, &mut work_uv, &mut work_sj, &mut work_sw,
+            );
+            outside_acc.extend(outs);
+            rem = ins;
+            if rem.is_empty() { break; }
+        }
+        outside_acc
+    };
+
+    if kept_tris.is_empty() {
+        return Err("cut_mesh removed all triangles (nothing remained on the kept side)".into());
+    }
+
+    // Compact referenced vertices cleanly into output Mesh (zero orphaned vertices!)
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    let mut out = Mesh::new();
+    out.flat_shading = m.flat_shading;
+    out.normal_target = m.normal_target.clone();
+    out.normal_blend = m.normal_blend;
+    let mut mapped_tris: Vec<([u32; 3], [bool; 3], [f32; 3])> = Vec::with_capacity(kept_tris.len());
+    {
+        let mut map_v = |old: u32| -> u32 {
+            if let Some(&ni) = remap.get(&old) {
+                return ni;
+            }
+            let ni = out.positions.len() as u32;
+            out.positions.push(work_pos[old as usize]);
+            out.colors.push(work_col[old as usize]);
+            if has_uv { out.uvs.push(work_uv[old as usize]); }
+            if has_skin {
+                out.skin_joints.push(work_sj[old as usize]);
+                out.skin_weights.push(work_sw[old as usize]);
+            }
+            remap.insert(old, ni);
+            ni
+        };
+        for ct in &kept_tris {
+            mapped_tris.push(([map_v(ct.verts[0]), map_v(ct.verts[1]), map_v(ct.verts[2])], ct.cut_edge, ct.fc));
+        }
+    }
+    for (tri, _, fc) in &mapped_tris {
+        out.add_tri(tri[0], tri[1], tri[2]);
+        if has_fc { out.face_colors.push(*fc); }
+    }
+    out.compute_normals();
+
+    // Extract TRUE open cut boundary edges (both exact clipped edges AND exact ring-snapped boundary edges!)
+    let qkey = |v: u32| -> (i64, i64, i64) {
+        let p = out.positions[v as usize];
+        ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64, (p.z * 1e4).round() as i64)
+    };
+    let mut pos_id: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    let mut rep_vert: Vec<ChainVert> = Vec::new();
+    let mut q_of = |v: u32| -> u32 {
+        let k = qkey(v);
+        if let Some(&id) = pos_id.get(&k) {
+            id
+        } else {
+            let id = rep_vert.len() as u32;
+            let skin = if has_skin { Some((out.skin_joints[v as usize], out.skin_weights[v as usize])) } else { None };
+            rep_vert.push(ChainVert { pos: out.positions[v as usize], skin });
+            pos_id.insert(k, id);
+            id
+        }
+    };
+    // Count undirected quantized edges across the final mesh so only TRUE open boundary edges are hemmed!
+    let mut undir_cnt: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut cand_cut_edges: Vec<(u32, u32)> = Vec::new();
+    for (tri, cflags, _) in &mapped_tris {
+        let pairs = [(tri[0], tri[1], cflags[0]), (tri[1], tri[2], cflags[1]), (tri[2], tri[0], cflags[2])];
+        for (u, v, marked) in pairs {
+            let qu = q_of(u);
+            let qv = q_of(v);
+            if qu == qv { continue; }
+            let uk = if qu < qv { (qu, qv) } else { (qv, qu) };
+            *undir_cnt.entry(uk).or_insert(0) += 1;
+            let on_cut_surf = marked || constraints.iter().any(|con| {
+                con.eval(out.positions[u as usize]).abs() <= 2.5e-4
+                    && con.eval(out.positions[v as usize]).abs() <= 2.5e-4
+            });
+            if on_cut_surf {
+                cand_cut_edges.push((qu, qv));
+            }
+        }
+    }
+
+    let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut in_deg: HashMap<u32, usize> = HashMap::new();
+    let mut used_edge: HashMap<(u32, u32), usize> = HashMap::new();
+    for (qu, qv) in cand_cut_edges {
+        let uk = if qu < qv { (qu, qv) } else { (qv, qu) };
+        if undir_cnt.get(&uk).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        adj.entry(qu).or_default().push(qv);
+        *in_deg.entry(qv).or_insert(0) += 1;
+        in_deg.entry(qu).or_insert(0);
+        *used_edge.entry((qu, qv)).or_insert(0) += 1;
+    }
+
+    let mut chains: Vec<(Vec<ChainVert>, bool)> = Vec::new();
+    let mut loop_count = 0usize;
+    let mut open_chain_count = 0usize;
+    let mut trace_from = |start_u: u32| -> bool {
+        let first_opt = adj.get(&start_u).and_then(|nbrs| {
+            nbrs.iter().copied().find(|&nx| used_edge.get(&(start_u, nx)).copied().unwrap_or(0) > 0)
+        });
+        let Some(first_nx) = first_opt else { return false; };
+        *used_edge.get_mut(&(start_u, first_nx)).unwrap() -= 1;
+        let mut verts_chain = vec![start_u, first_nx];
+        let mut cur = first_nx;
+        let mut closed = false;
+        loop {
+            let next_opt = adj.get(&cur).and_then(|nbrs| {
+                nbrs.iter().copied().find(|&nx| used_edge.get(&(cur, nx)).copied().unwrap_or(0) > 0)
+            });
+            let Some(nx) = next_opt else { break; };
+            *used_edge.get_mut(&(cur, nx)).unwrap() -= 1;
+            if nx == start_u && verts_chain.len() >= 3 {
+                closed = true;
+                break;
+            }
+            if verts_chain.len() > 20_000 { break; }
+            verts_chain.push(nx);
+            cur = nx;
+        }
+        if verts_chain.len() >= 2 {
+            let pts: Vec<ChainVert> = verts_chain.iter().map(|&vi| rep_vert[vi as usize]).collect();
+            if closed { loop_count += 1; } else { open_chain_count += 1; }
+            chains.push((pts, closed));
+        }
+        true
+    };
+
+    let mut open_starts: Vec<u32> = adj.keys().copied().filter(|u| in_deg.get(u).copied().unwrap_or(0) == 0).collect();
+    open_starts.sort_unstable();
+    for s in open_starts {
+        while trace_from(s) {}
+    }
+    let mut all_starts: Vec<u32> = adj.keys().copied().collect();
+    all_starts.sort_unstable();
+    for s in all_starts {
+        while trace_from(s) {}
+    }
+
+    // Optional solid thickness shell on the tailored cut piece (preserves UVs, skin weights & normal_target!)
+    let final_mesh = if spec.thickness.abs() > 1e-5 {
+        shell_mesh(&out, spec.thickness, 0.0)?
+    } else {
+        out
+    };
+
+    // Optional holonomy-corrected tubular hem/piping rim inheriting skin weights along every cut boundary!
+    let hem_mesh = if spec.hem_radius > 1e-5 && !chains.is_empty() {
+        let def_col = spec.hem_color.unwrap_or_else(|| {
+            if final_mesh.colors.is_empty() {
+                [0.8, 0.8, 0.8]
+            } else {
+                let mut acc = [0.0f32; 3];
+                for &c in &final_mesh.colors {
+                    acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2];
+                }
+                let inv = 1.0 / final_mesh.colors.len() as f32;
+                [acc[0] * inv, acc[1] * inv, acc[2] * inv]
+            }
+        });
+        let hm = build_hem_tube(&chains, spec.hem_radius, spec.hem_sides, def_col, has_skin);
+        if hm.is_empty() { None } else { Some(hm) }
+    } else {
+        None
+    };
+
+    Ok(CutMeshResult { mesh: final_mesh, hem_mesh, loop_count, open_chain_count })
 }

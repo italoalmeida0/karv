@@ -434,6 +434,15 @@ fn main() {
                 let nums: Vec<f64> = tg.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
                 if nums.len() == 3 { v["target"] = json!(nums); }
             }
+            if let Some(ov) = get_flag(&args, "--overlay") { v["overlay"] = json!(ov); }
+            if let Some(rm) = get_flag(&args, "--ref-marks") {
+                let nums: Vec<f64> = rm.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
+                if nums.len() == 4 { v["ref_marks"] = json!(nums); }
+            }
+            if let Some(qm) = get_flag(&args, "--render-marks") {
+                let nums: Vec<f64> = qm.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
+                if nums.len() == 4 { v["render_marks"] = json!(nums); }
+            }
             if let Some(zb) = get_flag(&args, "--zoom-box") {
                 let nums: Vec<f64> = zb.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
                 if nums.len() == 6 { v["zoom_box"] = json!(nums); }
@@ -866,4 +875,217 @@ USAGE:
   karv export <path.glb|obj|stl>              Export game-ready 3D asset (PBR + rig + anim + morphs)
   karv bench                                  Benchmark core operations"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Vec3;
+    use crate::render::{RenderMode, RenderOptions, render_scene};
+    use crate::scene::{CachedImage, ProjectState};
+    use serde_json::json;
+
+    fn test_state(name: &str) -> ProjectState {
+        let dir = std::env::temp_dir().join(format!("karv_test_{name}"));
+        let _ = std::fs::create_dir_all(&dir);
+        ProjectState::new(name, dir)
+    }
+
+    #[test]
+    fn test_bvh_axis_aligned_face_ray() {
+        let mut st = test_state("bvh_axis");
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "left", "shape": "box", "size": [0.5, 1.0, 0.5], "pos": [-0.25, 0.5, 0.0] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "right", "shape": "box", "size": [0.5, 1.0, 0.5], "pos": [0.25, 0.5, 0.0] })).unwrap();
+        let bvh = raytrace::SceneBvh::build(&st.scene, None, None);
+        // Exact axis-aligned ray right on x=0 seam (dir.x == 0.0, dir.y == 0.0)
+        let hit = bvh.trace_pt(Vec3::new(0.0, 0.5, 3.0), Vec3::new(0.0, 0.0, -1.0), 100.0);
+        assert!(hit.is_some(), "axis-aligned ray on x=0 AABB face must hit");
+        assert!(bvh.occluded(Vec3::new(0.0, 0.5, 3.0), Vec3::new(0.0, 0.0, -1.0), 100.0));
+    }
+
+    #[test]
+    fn test_glass_preset_not_opaque_shadow() {
+        let mut st = test_state("glass_shadow");
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "dome", "shape": "sphere", "size": [1.0, 1.0, 1.0], "pos": [0.0, 0.5, 0.0] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "set_material", "part": "dome", "preset": "glass" })).unwrap();
+        let bvh = raytrace::SceneBvh::build(&st.scene, None, None);
+        assert!(!bvh.occluded(Vec3::new(0.0, 0.5, 0.0), Vec3::Y, 10.0), "built-in glass preset should not cast pitch-black opaque shadow");
+    }
+
+    #[test]
+    fn test_cut_mesh_with_hem_and_offset() {
+        let mut st = test_state("cut_mesh");
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "torso", "shape": "cylinder", "r_bot": 0.2, "r_top": 0.22, "height": 1.0, "sides": 24, "rings": 10 })).unwrap();
+        let res = engine::execute(&mut st, &json!({
+            "cmd": "cut_mesh",
+            "part": "torso",
+            "to": "shirt",
+            "offset": 0.004,
+            "y_min": -0.25,
+            "y_max": 0.25,
+            "hem_radius": 0.005,
+            "hem_part": "shirt_hem",
+            "hem_color": "#ffffff"
+        })).unwrap();
+        assert_eq!(res.json["ok"], json!(true));
+        assert!(res.json["cut_loops"].as_u64().unwrap_or(0) >= 2);
+        assert!(res.json["hem_tris"].as_u64().unwrap_or(0) > 0);
+        let shirt = st.scene.parts.get("shirt").expect("shirt created");
+        let bb = shirt.mesh.bbox();
+        assert!((bb.min.y - (-0.25)).abs() < 0.01 && (bb.max.y - 0.25).abs() < 0.01, "exact cut bounds: {:?}", bb);
+        assert!(st.scene.parts.contains_key("shirt_hem"), "separate hem_part created");
+    }
+
+    #[test]
+    fn test_shade_ellipsoid_normal_transfer() {
+        let mut st = test_state("shade_ellip");
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "head", "shape": "box", "size": [0.4, 0.5, 0.4], "segs": 3 })).unwrap();
+        let res = engine::execute(&mut st, &json!({
+            "cmd": "shade", "part": "head", "flat": false, "normal_target": "ellipsoid", "normal_blend": 1.0
+        })).unwrap();
+        assert_eq!(res.json["normal_target"], json!("ellipsoid"));
+        let p = st.scene.parts.get("head").unwrap();
+        assert!(!p.mesh.flat_shading);
+        // Top-front-right corner normal should point smoothly diagonally outward instead of purely axis-aligned!
+        let has_diag = p.mesh.normals.iter().any(|n| n.x.abs() > 0.3 && n.y.abs() > 0.3 && n.z.abs() > 0.3);
+        assert!(has_diag, "ellipsoid normal blend should produce smooth outward normals");
+    }
+
+    #[test]
+    fn test_toon_render_mode() {
+        let mut st = test_state("toon_mode");
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "ball", "shape": "sphere", "size": [0.8, 0.8, 0.8], "pos": [0.0, 0.4, 0.0], "color": "#f2cfc0" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "set_material", "part": "ball", "preset": "skin" })).unwrap();
+        let mut opts = RenderOptions::default();
+        opts.mode = RenderMode::Toon;
+        opts.sheet = false;
+        opts.width = 160;
+        opts.height = 160;
+        let (fb, _) = render_scene(&st.scene, &opts, None, None);
+        assert_eq!(fb.rgba.len(), 160 * 160 * 4);
+        assert!(fb.sil_mask.iter().any(|&v| v), "toon mode must render visible foreground");
+    }
+
+    #[test]
+    fn test_ref_compare_anaglyph_and_landmarks() {
+        let mut st = test_state("ref_cmp");
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "box1", "shape": "box", "size": [0.6, 1.0, 0.4], "pos": [0.0, 0.5, 0.0], "color": "#336699" })).unwrap();
+        // Synthesize a clean reference image from a front render of the same scene
+        let mut ro = RenderOptions::default();
+        ro.sheet = false;
+        ro.view = "front".into();
+        ro.show_grid = false;
+        ro.show_rulers = false;
+        ro.show_labels = false;
+        ro.width = 240;
+        ro.height = 240;
+        let (ref_fb, _) = render_scene(&st.scene, &ro, None, None);
+        st.ref_image = Some(CachedImage::new("synth.png".into(), ref_fb.w, ref_fb.h, ref_fb.rgba));
+        let res = engine::execute(&mut st, &json!({
+            "cmd": "ref_compare",
+            "view": "front",
+            "width": 240,
+            "height": 240,
+            "overlay": "anaglyph",
+            "ref_marks": [0.5, 0.2, 0.5, 0.8],
+            "render_marks": [0.5, 0.2, 0.5, 0.8]
+        })).unwrap();
+        let meta = &res.json["render_meta"];
+        assert_eq!(meta["align_used"], json!("landmarks"));
+        assert_eq!(meta["overlay"], json!("anaglyph"));
+        assert!(meta["silhouette_iou"].as_f64().unwrap_or(0.0) > 0.90);
+        assert!(meta["internal_edge_agree"].as_f64().unwrap_or(0.0) > 0.50);
+    }
+
+    #[test]
+    fn test_light_delete_atomic_undo_and_morph_single_deform() {
+        let mut st = test_state("undo_morph");
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "cube", "shape": "box", "size": [1.0, 1.0, 1.0] })).unwrap();
+        let rev0 = st.scene.revision;
+        let u0 = st.undo_stack.len();
+        assert!(engine::execute(&mut st, &json!({ "cmd": "light_delete", "name": "missing" })).is_err());
+        assert_eq!(st.scene.revision, rev0);
+        assert_eq!(st.undo_stack.len(), u0);
+
+        engine::execute(&mut st, &json!({ "cmd": "snapshot", "name": "rest" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "transform", "part": "cube", "scale": [2.0, 1.0, 1.0] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "morph_save", "part": "cube", "name": "wide", "base_snapshot": "rest", "restore_base": true })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "morph_set", "part": "cube", "name": "wide", "weight": 1.0 })).unwrap();
+        let baked = rig::evaluate_scene_deforms(&st.scene).expect("morph baked");
+        assert!(baked.parts["cube"].mesh.morph_weights.is_empty(), "morph_weights cleared after bake to prevent 2x deformation");
+        assert!(rig::evaluate_scene_deforms(&baked).is_none(), "second evaluate_scene_deforms must be a no-op");
+    }
+
+    #[test]
+    fn test_mp4_rejects_odd_dims_and_encodes_bt601() {
+        let mut st = test_state("mp4_bt601");
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "s", "shape": "sphere", "size": [0.8, 0.8, 0.8] })).unwrap();
+        let odd_fb = render::Framebuffer::new(15, 16, [40, 80, 120]);
+        let bad_p = st.projects_dir.join("odd.mp4");
+        assert!(video::write_mp4_h264(&bad_p, &[odd_fb], 24, 22).is_err());
+        let ok_fb1 = render::Framebuffer::new(64, 64, [40, 80, 120]);
+        let ok_fb2 = render::Framebuffer::new(64, 64, [40, 80, 120]);
+        let ok_p = st.projects_dir.join("ok.mp4");
+        let nbytes = video::write_mp4_h264(&ok_p, &[ok_fb1, ok_fb2], 24, 22).unwrap();
+        assert!(nbytes > 200);
+        let raw = std::fs::read(&ok_p).unwrap();
+        assert!(raw.windows(4).any(|w| w == b"avcC"));
+        let _ = std::fs::remove_file(&ok_p);
+    }
+
+    #[test]
+    fn test_cut_mesh_coarse_slab_corner_invert_and_skinned_hem() {
+        let mut st = test_state("cut_p0");
+        // Coarse 1-segment box spanning [-0.5, 0.5]: triangles cross BOTH y_min and y_max (previously failed!)
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "box_c", "shape": "box", "size": [1.0, 1.0, 1.0], "segs": 1 })).unwrap();
+        let slab = engine::execute(&mut st, &json!({
+            "cmd": "cut_mesh", "part": "box_c", "to": "slab", "y_min": -0.15, "y_max": 0.15, "hem_radius": 0.01
+        })).unwrap();
+        assert_eq!(slab.json["ok"], json!(true));
+        let sbb = st.scene.parts["slab"].mesh.bbox();
+        assert!((sbb.min.y - (-0.15)).abs() < 0.02 && (sbb.max.y - 0.15).abs() < 0.02);
+        // Inverted complement cut (peels outside pieces cleanly!)
+        let inv = engine::execute(&mut st, &json!({
+            "cmd": "cut_mesh", "part": "box_c", "to": "not_corner", "x_min": 0.0, "y_min": 0.0, "invert": true
+        })).unwrap();
+        assert_eq!(inv.json["ok"], json!(true));
+        assert!(inv.json["tris"].as_u64().unwrap_or(0) >= 6);
+        // Plane null must NOT activate bogus y>=0 plane, and hem_part == to must error cleanly
+        assert!(engine::execute(&mut st, &json!({ "cmd": "cut_mesh", "part": "box_c", "plane_point": null })).is_err());
+        assert!(engine::execute(&mut st, &json!({ "cmd": "cut_mesh", "part": "box_c", "to": "x", "y_min": 0.0, "hem_radius": 0.01, "hem_part": "x" })).is_err());
+
+        // Skinned cylinder cut with thickness + merged hem: bone 1 weights MUST survive on shell AND merged hem!
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "arm", "shape": "cylinder", "r_bot": 0.15, "r_top": 0.15, "height": 1.0, "sides": 16, "rings": 8 })).unwrap();
+        {
+            let m = &mut st.scene.parts.get_mut("arm").unwrap().mesh;
+            let nv = m.positions.len();
+            m.skin_joints = vec![[1, 0, 0, 0]; nv];
+            m.skin_weights = vec![[1.0, 0.0, 0.0, 0.0]; nv];
+            m.uvs = vec![[0.5, 0.5]; nv];
+        }
+        let sk = engine::execute(&mut st, &json!({
+            "cmd": "cut_mesh", "part": "arm", "to": "sleeve", "y_min": -0.25, "y_max": 0.25, "thickness": 0.005, "hem_radius": 0.006, "hem_merge": true
+        })).unwrap();
+        assert_eq!(sk.json["ok"], json!(true));
+        let sl = &st.scene.parts["sleeve"].mesh;
+        assert_eq!(sl.skin_joints.len(), sl.positions.len());
+        assert!(sl.skin_joints.iter().all(|j| j[0] == 1), "both shell and merged hem must inherit bone 1 (not bone 0!)");
+    }
+
+    #[test]
+    fn test_shade_and_ref_compare_validation_edge_cases() {
+        let mut st = test_state("val_edges");
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "p1", "shape": "sphere", "size": [0.5, 0.5, 0.5] })).unwrap();
+        // part="all" with normal_target="ellipsoid" must report 0.75 (not 0.0!), and normal_blend-only must stay smooth!
+        let r_all = engine::execute(&mut st, &json!({ "cmd": "shade", "part": "all", "normal_target": "ellipsoid", "mode": null })).unwrap();
+        assert_eq!(r_all.json["flat"], json!(false));
+        assert_eq!(r_all.json["normal_blend"], json!(0.75));
+        let r_nb = engine::execute(&mut st, &json!({ "cmd": "shade", "part": "p1", "normal_blend": 0.5 })).unwrap();
+        assert_eq!(r_nb.json["flat"], json!(false));
+        assert!(!st.scene.parts["p1"].mesh.flat_shading);
+        // XOR ref_marks without render_marks and invalid overlay must error cleanly
+        assert!(engine::execute(&mut st, &json!({ "cmd": "inspect", "ref_marks": [0.1, 0.1, 0.9, 0.9] })).is_err());
+        assert!(engine::execute(&mut st, &json!({ "cmd": "inspect", "overlay": "blnd" })).is_err());
+        assert!(engine::execute(&mut st, &json!({ "cmd": "inspect", "align": "landmarks" })).is_err());
+    }
 }

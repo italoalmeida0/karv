@@ -106,6 +106,14 @@ impl BoneWorldTransform {
         let scaled = Vec3::new(local.x * self.world_scale.x, local.y * self.world_scale.y, local.z * self.world_scale.z);
         self.world_head + self.delta_rot.rot_vec(scaled)
     }
+
+    pub fn transform_normal(&self, rest_n: Vec3) -> Vec3 {
+        let sx = if self.world_scale.x.abs() > 1e-4 { 1.0 / self.world_scale.x } else { 1.0 };
+        let sy = if self.world_scale.y.abs() > 1e-4 { 1.0 / self.world_scale.y } else { 1.0 };
+        let sz = if self.world_scale.z.abs() > 1e-4 { 1.0 / self.world_scale.z } else { 1.0 };
+        let inv_s = Vec3::new(rest_n.x * sx, rest_n.y * sy, rest_n.z * sz);
+        self.delta_rot.rot_vec(inv_s).norm_or(rest_n)
+    }
 }
 
 /// Split identifier into lowercase whole-word tokens (splits on `_`, `-`, spaces, digits, and camelCase).
@@ -2144,33 +2152,61 @@ pub fn evaluate_posed_scene(scene: &SceneData, pose: &BTreeMap<String, BonePose>
     for (name, part) in &mut posed.parts {
         let m = &mut part.mesh;
         let nv = m.positions.len();
+        let preserve_target_n = !m.flat_shading
+            && m.normal_blend > 1e-4
+            && matches!(m.normal_target.as_str(), "ellipsoid" | "sphere");
         if m.skin_joints.len() == nv && m.skin_weights.len() == nv {
+            if preserve_target_n { m.ensure_normals(); }
+            let rest_normals = if preserve_target_n { Some(m.normals.clone()) } else { None };
+            let mut posed_normals = if preserve_target_n { vec![Vec3::Y; nv] } else { Vec::new() };
             for i in 0..nv {
                 let p0 = m.positions[i];
                 let js = m.skin_joints[i];
                 let ws = m.skin_weights[i];
                 let mut acc = Vec3::ZERO;
+                let mut nacc = Vec3::ZERO;
                 let mut wsum = 0.0f32;
+                let n0 = rest_normals.as_ref().map(|rn| rn[i]).unwrap_or(Vec3::Y);
                 for k in 0..4 {
                     let wt = ws[k];
                     let bi = js[k] as usize;
                     if wt > 1e-5 && bi < xforms.len() {
                         acc += xforms[bi].transform_point(p0) * wt;
+                        if preserve_target_n {
+                            nacc += xforms[bi].transform_normal(n0) * wt;
+                        }
                         wsum += wt;
                     }
                 }
                 if wsum > 1e-5 {
                     m.positions[i] = acc * (1.0 / wsum);
+                    if preserve_target_n {
+                        posed_normals[i] = nacc.norm_or(n0);
+                    }
+                } else if preserve_target_n {
+                    posed_normals[i] = n0;
                 }
             }
             m.compute_normals();
+            if preserve_target_n {
+                m.normals = posed_normals;
+            }
         } else if let Some(bname) = rig.part_bindings.get(name) {
             if let Some(&bi) = idx_map.get(bname.as_str()) {
                 let xf = xforms[bi];
+                if preserve_target_n { m.ensure_normals(); }
+                let posed_normals = if preserve_target_n {
+                    Some(m.normals.iter().map(|&n0| xf.transform_normal(n0)).collect::<Vec<_>>())
+                } else {
+                    None
+                };
                 for p in &mut m.positions {
                     *p = xf.transform_point(*p);
                 }
                 m.compute_normals();
+                if let Some(pn) = posed_normals {
+                    m.normals = pn;
+                }
             }
         }
     }

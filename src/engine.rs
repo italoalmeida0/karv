@@ -209,7 +209,7 @@ fn is_valid_lighting(s: &str) -> bool {
 fn is_valid_render_mode(s: &str) -> bool {
     matches!(
         s.trim().to_ascii_lowercase().as_str(),
-        "" | "shaded" | "flat" | "wire" | "wireframe" | "clay" | "normal" | "normals"
+        "" | "shaded" | "toon" | "cel" | "anime" | "flat" | "wire" | "wireframe" | "clay" | "normal" | "normals"
         | "depth" | "z" | "zones" | "diff" | "studio" | "pbr" | "raytrace" | "cycles"
         | "pathtrace" | "pt" | "cycles_pt" | "cinema" | "cinematic" | "photoreal"
     )
@@ -235,7 +235,8 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "lighting", "shadows", "ssaa", "ao_rays", "grid", "rulers", "wire", "bbox",
         "handles", "lattice", "faces", "verts", "labels", "skeleton", "title",
         "only_part", "only", "zoom_part", "zoom_box", "slice", "ref_compare", "part_compare",
-        "ref_crop", "use_ref_camera", "align", "mask", "ref_mask", "shadow_reject",
+        "ref_crop", "use_ref_camera", "align", "overlay", "ref_marks", "render_marks",
+        "mask", "ref_mask", "shadow_reject",
         "parts", "exclude_groups", "exclude_parts", "verbose",
     ];
     let allowed: Option<&[&str]> = match action {
@@ -276,6 +277,13 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         ]),
         "bevel" => Some(&["part", "width", "amount", "segments", "segs", "angle_deg", "angle", "clamp_overlap"]),
         "shell" | "solidify" => Some(&["part", "thickness", "offset"]),
+        "cut_mesh" | "tailor_cut" => Some(&[
+            "part", "to", "group", "overwrite", "x_min", "x_max", "y_min", "y_max", "z_min", "z_max",
+            "plane", "plane_point", "plane_normal",
+            "sphere_center", "sphere_radius", "sphere_inside",
+            "cyl_center", "cyl_radius", "cyl_axis", "cyl_inside",
+            "invert", "offset", "thickness", "hem_radius", "hem_sides", "hem_color", "hem_part", "hem_merge",
+        ]),
         "inset_extrude" | "inset" | "extrude_faces" => Some(&[
             "part", "faces", "dir", "normal_dir", "angle_deg", "angle", "center", "pos", "radius",
             "inset", "extrude", "depth", "individual",
@@ -336,7 +344,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "conform_group" => Some(&["parts", "target", "dir", "offset", "surface_offset", "layer_step"]),
         "place_on" | "snap_to_surface" => Some(&["part", "target", "point", "pos", "ray_from", "ray_dir", "dir", "offset", "surface_offset", "sink", "align_normal", "up_axis", "spin", "spin_deg", "scale"]),
         "scatter_on" => Some(&["part", "template", "target", "prefix", "group", "count", "min_dist", "normal_min_y", "offset", "surface_offset", "sink", "align_normal", "up_axis", "scale_range", "yaw_jitter_deg", "seed"]),
-        "shade" => Some(&["part", "flat", "smooth", "mode"]),
+        "shade" => Some(&["part", "flat", "smooth", "mode", "normal_target", "normal_blend"]),
         "uv_unwrap" => Some(&["part", "mode", "scale"]),
         "paint_wear" | "cavity_wear" => Some(&["part", "cavity_color", "cavity_strength", "edge_color", "edge_strength"]),
         "bake_ao" => Some(&["part", "radius", "strength"]),
@@ -981,6 +989,39 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
     } else {
         None
     };
+    let align_mode = s1(r.get("align"), "auto").to_ascii_lowercase();
+    if !matches!(align_mode.as_str(), "" | "auto" | "camera" | "fixed" | "bbox" | "landmarks") {
+        return Err(format!("unknown align '{align_mode}'; valid: auto, camera, bbox, landmarks"));
+    }
+    let overlay_mode = s1(r.get("overlay"), "anaglyph").to_ascii_lowercase();
+    if !matches!(overlay_mode.as_str(), "" | "anaglyph" | "blend") {
+        return Err(format!("unknown overlay '{overlay_mode}'; valid: anaglyph, blend"));
+    }
+    let parse_marks = |key: &str| -> Result<Option<[f32; 4]>, String> {
+        let Some(v) = r.get(key).filter(|v| !v.is_null()) else { return Ok(None); };
+        let a = v.as_array().filter(|a| a.len() >= 4).ok_or_else(|| format!("{key} must be [x1, y1, x2, y2]"))?;
+        let m = [
+            a[0].as_f64().ok_or_else(|| format!("{key} must contain numbers"))? as f32,
+            a[1].as_f64().ok_or_else(|| format!("{key} must contain numbers"))? as f32,
+            a[2].as_f64().ok_or_else(|| format!("{key} must contain numbers"))? as f32,
+            a[3].as_f64().ok_or_else(|| format!("{key} must contain numbers"))? as f32,
+        ];
+        if !m.iter().all(|x| x.is_finite()) {
+            return Err(format!("{key} must contain finite numbers"));
+        }
+        if (m[2] - m[0]).hypot(m[3] - m[1]) < 1e-4 {
+            return Err(format!("{key} must specify two distinct points"));
+        }
+        Ok(Some(m))
+    };
+    let ref_marks = parse_marks("ref_marks")?;
+    let render_marks = parse_marks("render_marks")?;
+    if ref_marks.is_some() != render_marks.is_some() {
+        return Err("ref_marks and render_marks must be provided together as a pair".into());
+    }
+    if align_mode == "landmarks" && (ref_marks.is_none() || render_marks.is_none()) {
+        return Err("align='landmarks' requires both ref_marks=[x1,y1,x2,y2] and render_marks=[x1,y1,x2,y2]".into());
+    }
     Ok((RenderOptions {
         width,
         height,
@@ -1057,7 +1098,10 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         } else {
             None
         },
-        align_mode: s1(r.get("align"), "auto").to_ascii_lowercase(),
+        align_mode,
+        overlay_mode,
+        ref_marks,
+        render_marks,
         custom_mask,
         shadow_reject: b1(r.get("shadow_reject"), true),
         title: r.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -2875,31 +2919,87 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
         }
         "shade" => {
             let name = s1(cmd.get("part"), "");
+            let norm_target_opt = match cmd.get("normal_target") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let t = s.trim().to_ascii_lowercase();
+                    if !matches!(t.as_str(), "" | "auto" | "none" | "ellipsoid" | "sphere") {
+                        return Err(format!("unknown normal_target '{t}'; valid: auto, none, ellipsoid, sphere"));
+                    }
+                    Some(t)
+                }
+                Some(_) => return Err("shade 'normal_target' must be a string ('auto'|'none'|'ellipsoid'|'sphere')".into()),
+            };
+            let norm_blend_opt = if let Some(v) = cmd.get("normal_blend").filter(|v| !v.is_null()) {
+                let f = v.as_f64().ok_or("shade 'normal_blend' must be a number in [0, 1]")? as f32;
+                if !f.is_finite() { return Err("shade 'normal_blend' must be finite".into()); }
+                Some(f.clamp(0.0, 1.0))
+            } else {
+                None
+            };
+            let mode_str_opt = cmd.get("mode").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
             let flat = if let Some(b) = cmd.get("flat").and_then(|v| v.as_bool()) {
                 b
             } else if let Some(sm) = cmd.get("smooth").and_then(|v| v.as_bool()) {
                 !sm
+            } else if let Some(ms_s) = mode_str_opt {
+                !ms_s.eq_ignore_ascii_case("smooth")
+            } else if matches!(norm_target_opt.as_deref(), Some("ellipsoid" | "sphere")) || norm_blend_opt.is_some() {
+                false
             } else {
-                !s1(cmd.get("mode"), "flat").eq_ignore_ascii_case("smooth")
+                true
             };
             if name != "*" && name != "all" {
                 let chk = state.scene.parts.get(name).ok_or("part not found")?;
                 if chk.locked { return Err(format!("part '{name}' is locked")); }
             }
             state.push_undo(&format!("shade:{name}"));
+            let apply_shade = |p: &mut Part| {
+                p.mesh.flat_shading = flat;
+                if let Some(ref nt) = norm_target_opt {
+                    if nt.is_empty() || nt == "auto" || nt == "none" {
+                        p.mesh.normal_target.clear();
+                        p.mesh.normal_blend = 0.0;
+                    } else {
+                        p.mesh.normal_target = nt.clone();
+                        p.mesh.normal_blend = norm_blend_opt.unwrap_or(0.75);
+                    }
+                } else if let Some(nb) = norm_blend_opt {
+                    p.mesh.normal_blend = nb;
+                }
+                p.mesh.compute_normals();
+            };
             if name == "*" || name == "all" {
                 for p in state.scene.parts.values_mut() {
                     if !p.locked {
-                        p.mesh.flat_shading = flat;
-                        p.mesh.compute_normals();
+                        apply_shade(p);
                     }
                 }
             } else {
                 let p = state.scene.parts.get_mut(name).unwrap();
-                p.mesh.flat_shading = flat;
-                p.mesh.compute_normals();
+                apply_shade(p);
             }
-            let resp = json!({ "ok": true, "cmd": "shade", "part": name, "flat": flat, "mode": if flat { "flat" } else { "smooth" }, "op_ms": ms(t0) });
+            let (out_nt, out_nb) = if let Some(p) = state.scene.parts.get(name) {
+                (p.mesh.normal_target.clone(), p.mesh.normal_blend)
+            } else if let Some(ref nt) = norm_target_opt {
+                if nt.is_empty() || nt == "auto" || nt == "none" {
+                    (String::new(), 0.0)
+                } else {
+                    (nt.clone(), norm_blend_opt.unwrap_or(0.75))
+                }
+            } else {
+                (String::new(), norm_blend_opt.unwrap_or(0.0))
+            };
+            let resp = json!({
+                "ok": true,
+                "cmd": "shade",
+                "part": name,
+                "flat": flat,
+                "mode": if flat { "flat" } else { "smooth" },
+                "normal_target": if out_nt.is_empty() { "auto" } else { out_nt.as_str() },
+                "normal_blend": (out_nb * 1000.0).round() / 1000.0,
+                "op_ms": ms(t0),
+            });
             attach_optional_render(state, cmd, resp, false, true)
         }
         "recolor" => {
@@ -4766,6 +4866,172 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             info["warnings"] = json!(warnings);
             info["op_ms"] = json!(ms(t0));
             attach_optional_render(state, cmd, info, false, true)
+        }
+        "cut_mesh" | "tailor_cut" => {
+            let src_name = s1(cmd.get("part"), "");
+            let dst_opt = cmd.get("to").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+            let dst_name = dst_opt.unwrap_or(src_name).to_string();
+            let overwrite = b1(cmd.get("overwrite"), false);
+            let src_part = state.scene.parts.get(src_name).ok_or_else(|| format!("part '{src_name}' not found"))?.clone();
+            if dst_opt.is_none() && src_part.locked {
+                return Err(format!("part '{src_name}' is locked"));
+            }
+            if let Some(dn) = dst_opt {
+                if let Some(existing) = state.scene.parts.get(dn) {
+                    if !overwrite {
+                        return Err(format!("target part '{dn}' already exists (pass overwrite=true to replace)"));
+                    }
+                    if existing.locked {
+                        return Err(format!("target part '{dn}' is locked"));
+                    }
+                }
+            }
+            let opt_f = |k: &str| -> Result<Option<f32>, String> {
+                match cmd.get(k) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => {
+                        let f = v.as_f64().ok_or_else(|| format!("cut_mesh '{k}' must be a number"))? as f32;
+                        if !f.is_finite() { return Err(format!("cut_mesh '{k}' must be finite")); }
+                        Ok(Some(f))
+                    }
+                }
+            };
+            let plane = if let Some(pa) = cmd.get("plane").and_then(|v| v.as_array()) {
+                if pa.len() < 4 {
+                    return Err("cut_mesh 'plane' must be [nx, ny, nz, d]".into());
+                }
+                let nx = pa[0].as_f64().ok_or("plane must contain numbers")? as f32;
+                let ny = pa[1].as_f64().ok_or("plane must contain numbers")? as f32;
+                let nz = pa[2].as_f64().ok_or("plane must contain numbers")? as f32;
+                let d = pa[3].as_f64().ok_or("plane must contain numbers")? as f32;
+                let nv = Vec3::new(nx, ny, nz);
+                if !nv.is_finite() || !d.is_finite() || nv.len() < 1e-6 {
+                    return Err("cut_mesh 'plane' normal must be non-zero finite".into());
+                }
+                let un = nv.norm();
+                Some((un * d, un))
+            } else if cmd.get("plane_point").filter(|v| !v.is_null()).is_some()
+                || cmd.get("plane_normal").filter(|v| !v.is_null()).is_some()
+            {
+                let pt = Vec3::from_arr(f3(cmd.get("plane_point"), [0.0, 0.0, 0.0]));
+                let nv = Vec3::from_arr(f3(cmd.get("plane_normal"), [0.0, 1.0, 0.0]));
+                if !pt.is_finite() || !nv.is_finite() || nv.len() < 1e-6 {
+                    return Err("cut_mesh 'plane_point' and 'plane_normal' must be finite (non-zero normal)".into());
+                }
+                Some((pt, nv.norm()))
+            } else {
+                None
+            };
+            let sphere = if let Some(r) = opt_f("sphere_radius")? {
+                if r <= 1e-6 { return Err("cut_mesh 'sphere_radius' must be > 0".into()); }
+                let c = Vec3::from_arr(f3(cmd.get("sphere_center"), [0.0, 0.0, 0.0]));
+                if !c.is_finite() { return Err("cut_mesh 'sphere_center' must be finite".into()); }
+                Some((c, r, b1(cmd.get("sphere_inside"), false)))
+            } else {
+                None
+            };
+            let cylinder = if let Some(r) = opt_f("cyl_radius")? {
+                if r <= 1e-6 { return Err("cut_mesh 'cyl_radius' must be > 0".into()); }
+                let c = Vec3::from_arr(f3(cmd.get("cyl_center"), [0.0, 0.0, 0.0]));
+                if !c.is_finite() { return Err("cut_mesh 'cyl_center' must be finite".into()); }
+                let ax = s1(cmd.get("cyl_axis"), "y").chars().next().unwrap_or('y');
+                Some((c, r, ax, b1(cmd.get("cyl_inside"), true)))
+            } else {
+                None
+            };
+            let hem_color = if let Some(cv) = cmd.get("hem_color").filter(|v| !v.is_null()) {
+                Some(color_arg_strict(Some(cv), [0.8, 0.8, 0.8], "hem_color")?)
+            } else {
+                None
+            };
+            let spec = crate::modeling::CutSpec {
+                x_min: opt_f("x_min")?,
+                x_max: opt_f("x_max")?,
+                y_min: opt_f("y_min")?,
+                y_max: opt_f("y_max")?,
+                z_min: opt_f("z_min")?,
+                z_max: opt_f("z_max")?,
+                plane,
+                sphere,
+                cylinder,
+                invert: b1(cmd.get("invert"), false),
+                offset: opt_f("offset")?.unwrap_or(0.0),
+                thickness: opt_f("thickness")?.unwrap_or(0.0),
+                hem_radius: opt_f("hem_radius")?.unwrap_or(0.0).max(0.0),
+                hem_sides: u1(cmd.get("hem_sides"), 8).clamp(4, 16) as u32,
+                hem_color,
+            };
+            let hem_part_opt = cmd.get("hem_part").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if hem_part_opt.as_deref() == Some(dst_name.as_str()) {
+                return Err(format!("cut_mesh 'hem_part' cannot be the same as target part '{dst_name}' (omit hem_part or pass hem_merge=true instead)"));
+            }
+            if let Some(ref hp) = hem_part_opt {
+                if let Some(existing) = state.scene.parts.get(hp) {
+                    if !overwrite {
+                        return Err(format!("hem_part '{hp}' already exists (pass overwrite=true to replace)"));
+                    }
+                    if existing.locked {
+                        return Err(format!("hem_part '{hp}' is locked"));
+                    }
+                }
+            }
+            let hem_merge = b1(cmd.get("hem_merge"), hem_part_opt.is_none());
+            let mut cut_res = crate::modeling::cut_mesh_with_hem(&src_part.mesh, &spec)?;
+            let mut emitted_hem_tris = 0usize;
+            let mut emitted_hem_part: Option<String> = None;
+            let mut warnings: Vec<String> = Vec::new();
+
+            state.push_undo(&format!("cut_mesh:{dst_name}"));
+            let mut new_part = src_part.clone();
+            new_part.name = dst_name.clone();
+            new_part.locked = false;
+            new_part.lattice = None;
+            new_part.handles.clear();
+            if let Some(grp) = cmd.get("group").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                new_part.group = grp.to_string();
+            }
+            if let Some(hm) = cut_res.hem_mesh.take() {
+                let ht = hm.indices.len();
+                if let Some(ref hp_name) = hem_part_opt {
+                    let mut hp = Part::new(hp_name.clone(), hm, "hem");
+                    hp.group = new_part.group.clone();
+                    hp.material = new_part.material.clone();
+                    hp.material.clear_textures();
+                    state.scene.parts.insert(hp_name.clone(), hp);
+                    emitted_hem_tris = ht;
+                    emitted_hem_part = Some(hp_name.clone());
+                } else if hem_merge {
+                    if new_part.material.has_textures() {
+                        warnings.push("merged hem into a textured part (use hem_part='<name>' to keep hem untextured with its own color)".into());
+                    }
+                    cut_res.mesh.merge(&hm);
+                    cut_res.mesh.compute_normals();
+                    emitted_hem_tris = ht;
+                }
+            }
+            new_part.mesh = cut_res.mesh;
+            if new_part.mesh.uvs.is_empty() && new_part.material.has_textures() {
+                new_part.material.clear_textures();
+            }
+            let out_verts = new_part.mesh.positions.len();
+            let out_tris = new_part.mesh.indices.len();
+            state.scene.parts.insert(dst_name.clone(), new_part);
+            let mut resp = json!({
+                "ok": true,
+                "cmd": "cut_mesh",
+                "part": dst_name,
+                "verts": out_verts,
+                "tris": out_tris,
+                "cut_loops": cut_res.loop_count,
+                "open_chains": cut_res.open_chain_count,
+                "hem_tris": emitted_hem_tris,
+                "hem_part": emitted_hem_part,
+                "op_ms": ms(t0),
+            });
+            if !warnings.is_empty() {
+                resp["warnings"] = json!(warnings);
+            }
+            attach_optional_render(state, cmd, resp, false, true)
         }
         "shell" | "solidify" => {
             let name = s1(cmd.get("part"), "");

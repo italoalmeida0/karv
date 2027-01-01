@@ -187,7 +187,7 @@ fn allowed_actions_for_tool(tool: &str) -> Option<&'static [&'static str]> {
         "karv_clay" => Some(&["clay_init", "clay_add", "clay_remove", "clay_list", "clay_build"]),
         "karv_part" => Some(&[
             "add_part", "create", "loft", "extrude", "lathe", "hollow_frame", "gem", "tube", "ribbon", "spike",
-            "mirror_part", "set_material", "material", "mat", "boolean", "bevel", "shell", "solidify",
+            "mirror_part", "set_material", "material", "mat", "boolean", "bevel", "shell", "solidify", "cut_mesh", "tailor_cut",
             "inset_extrude", "inset", "array", "uv_unwrap", "paint_fill", "paint_faces", "paint_region",
             "paint_wear", "displace_detail", "place_on", "scatter_on", "duplicate", "dup", "merge", "join",
             "mirror", "symmetrize", "conform", "shrinkwrap", "wrap", "conform_group", "measure_gap",
@@ -347,7 +347,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["add_part", "import_mesh", "mesh_diagnose", "mesh_repair", "split_islands", "bake_textures", "loft", "extrude", "lathe", "hollow_frame", "gem", "tube", "ribbon", "spike", "mirror_part", "set_material", "boolean", "bevel", "shell", "inset_extrude", "array", "uv_unwrap", "paint_fill", "paint_wear", "displace_detail", "place_on", "scatter_on", "duplicate", "merge", "mirror", "symmetrize", "conform", "conform_group", "measure_gap", "contact", "wrap_band", "group_transform", "group_visible", "solo_group", "move_verts", "transform", "delete", "rename", "visible", "shade", "recolor", "subdivide", "decimate", "bake_ao"] },
+                    "action": { "type": "string", "enum": ["add_part", "import_mesh", "mesh_diagnose", "mesh_repair", "split_islands", "bake_textures", "loft", "extrude", "lathe", "hollow_frame", "gem", "tube", "ribbon", "spike", "mirror_part", "set_material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array", "uv_unwrap", "paint_fill", "paint_wear", "displace_detail", "place_on", "scatter_on", "duplicate", "merge", "mirror", "symmetrize", "conform", "conform_group", "measure_gap", "contact", "wrap_band", "group_transform", "group_visible", "solo_group", "move_verts", "transform", "delete", "rename", "visible", "shade", "recolor", "subdivide", "decimate", "bake_ao"] },
                     "part": { "type": "string" },
                     "name": { "type": "string" },
                     "path": { "type": "string" },
@@ -434,7 +434,7 @@ fn tool_schemas() -> Value {
                     "action": { "type": "string", "enum": ["anim_create", "anim_keyframe", "anim_preset", "anim_list", "anim_delete", "anim_diagnose", "anim_sheet", "anim_video", "turntable"] },
                     "clip": { "type": "string" },
                     "preset": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["shaded", "studio", "pathtrace"] },
+                    "mode": { "type": "string", "enum": ["shaded", "toon", "studio", "pathtrace"] },
                     "lighting": { "type": "string" },
                     "samples": { "type": "integer" },
                     "bounces": { "type": "integer" },
@@ -458,7 +458,7 @@ fn tool_schemas() -> Value {
                 "additionalProperties": true,
                 "properties": {
                     "action": { "type": "string", "enum": ["inspect", "diff", "ref_compare", "part_compare", "light_add", "light_list", "light_delete", "light_clear", "set_environment"] },
-                    "mode": { "type": "string", "enum": ["shaded", "studio", "pathtrace", "clay", "flat", "wire", "normal", "depth", "zones", "diff"] },
+                    "mode": { "type": "string", "enum": ["shaded", "toon", "studio", "pathtrace", "clay", "flat", "wire", "normal", "depth", "zones", "diff"] },
                     "lighting": { "type": "string", "enum": ["studio", "daylight", "miami", "sunset", "night_neon", "dramatic"] },
                     "samples": { "type": "integer" },
                     "bounces": { "type": "integer" },

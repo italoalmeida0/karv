@@ -26,6 +26,12 @@ pub struct Mesh {
     pub skin_joints: Vec<[u16; 4]>,
     #[serde(default)]
     pub skin_weights: Vec<[f32; 4]>,
+    /// Optional smooth-normal target mode ("ellipsoid" | "sphere" | "") blended during compute_normals()
+    #[serde(default)]
+    pub normal_target: String,
+    /// Blend weight (0.0..=1.0) toward `normal_target` when `!flat_shading`
+    #[serde(default)]
+    pub normal_blend: f32,
     /// Optional cached vertex normals (recomputed lazily/explicitly)
     #[serde(skip)]
     pub normals: Vec<Vec3>,
@@ -53,6 +59,8 @@ impl Mesh {
             morph_weights: BTreeMap::new(),
             skin_joints: Vec::new(),
             skin_weights: Vec::new(),
+            normal_target: String::new(),
+            normal_blend: 0.0,
             normals: Vec::new(),
             tri_normals: Vec::new(),
         }
@@ -185,6 +193,31 @@ impl Mesh {
         for n in &mut self.normals {
             *n = n.norm_or(Vec3::Y);
         }
+        // Optional smooth egg/sphere normal transfer (ideal for anime faces, foliage & stylized domes!)
+        if !self.flat_shading && self.normal_blend > 1e-4 && !self.positions.is_empty() {
+            let mode = self.normal_target.as_str();
+            if matches!(mode, "ellipsoid" | "sphere") {
+                let bb = self.bbox();
+                if bb.is_valid() {
+                    let c = bb.center();
+                    let h = (bb.max - bb.min) * 0.5;
+                    let inv_rx2 = 1.0 / (h.x.max(1e-4) * h.x.max(1e-4));
+                    let inv_ry2 = 1.0 / (h.y.max(1e-4) * h.y.max(1e-4));
+                    let inv_rz2 = 1.0 / (h.z.max(1e-4) * h.z.max(1e-4));
+                    let b = self.normal_blend.clamp(0.0, 1.0);
+                    let ib = 1.0 - b;
+                    for i in 0..nv {
+                        let d = self.positions[i] - c;
+                        let target_n = if mode == "ellipsoid" {
+                            Vec3::new(d.x * inv_rx2, d.y * inv_ry2, d.z * inv_rz2).norm_or(self.normals[i])
+                        } else {
+                            d.norm_or(self.normals[i])
+                        };
+                        self.normals[i] = (self.normals[i] * ib + target_n * b).norm_or(target_n);
+                    }
+                }
+            }
+        }
     }
 
     pub fn ensure_normals(&mut self) {
@@ -235,6 +268,15 @@ impl Mesh {
         }
         self.morph_targets.retain(|_, d| d.len() == nv && d.iter().all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite()));
         self.morph_weights.retain(|k, w| self.morph_targets.contains_key(k) && w.is_finite());
+        if !self.normal_blend.is_finite() {
+            self.normal_blend = 0.0;
+        } else {
+            self.normal_blend = self.normal_blend.clamp(0.0, 1.0);
+        }
+        if !matches!(self.normal_target.as_str(), "" | "ellipsoid" | "sphere") {
+            self.normal_target.clear();
+            self.normal_blend = 0.0;
+        }
         Ok(())
     }
 

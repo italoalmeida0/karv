@@ -33,7 +33,7 @@ const KARV_CMDS: &[&str] = &[
     "clay_init", "clay_add", "clay_remove", "clay_build",
     "add_part", "loft", "extrude", "lathe", "hollow_frame", "gem", "wrap_band",
     "tube", "ribbon", "spike", "mirror_part",
-    "set_material", "material", "boolean", "bevel", "shell", "inset_extrude", "array",
+    "set_material", "material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array",
     "uv_unwrap", "paint_wear", "displace_detail", "place_on", "scatter_on",
     "morph_save", "morph_set", "morph_list",
     "rig_template", "rig_add_bone", "rig_remove_bone", "rig_list", "rig_transform",
