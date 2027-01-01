@@ -250,9 +250,7 @@ impl SceneBvh {
                     (avg, avg, avg)
                 };
                 let (uva, uvb, uvc, tangent, tangent_sign, has_tangent) = if has_uv {
-                    let ua = m.uvs[ia as usize];
-                    let ub = m.uvs[ib as usize];
-                    let uc = m.uvs[ic as usize];
+                    let [ua, ub, uc] = m.tri_uvs(ia, ib, ic);
                     let du1 = ub[0] - ua[0];
                     let dv1 = ub[1] - ua[1];
                     let du2 = uc[0] - ua[0];
@@ -1069,6 +1067,7 @@ fn fresnel_schlick(cos_t: f32, f0: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_pbr_direct(
     n: Vec3,
     v: Vec3,
@@ -1079,6 +1078,7 @@ fn eval_pbr_direct(
     metallic: f32,
     rough: f32,
     f0: [f32; 3],
+    skip_back_trans: bool,
 ) -> [f32; 3] {
     let ndl_raw = n.dot(l);
     let ndl = ndl_raw.max(0.0);
@@ -1087,7 +1087,7 @@ fn eval_pbr_direct(
     // Diffuse with optional subsurface wrap lighting for skin/foliage/fur
     let diff_term = if mat.subsurface > 0.01 {
         let wrap = ((ndl_raw + mat.subsurface * 0.65) / (1.0 + mat.subsurface * 0.65)).max(0.0);
-        let back = (-ndl_raw).max(0.0) * mat.subsurface * 0.25;
+        let back = if skip_back_trans { 0.0 } else { (-ndl_raw).max(0.0) * mat.subsurface * 0.25 };
         wrap + back
     } else {
         ndl
@@ -1159,9 +1159,9 @@ fn shade_secondary_hit(
         die_f0 + (albedo[2] - die_f0) * hit.metallic,
     ];
     let key_c = [rig.key_col[0] * sh, rig.key_col[1] * sh, rig.key_col[2] * sh];
-    let direct = eval_pbr_direct(n, v, rig.key_dir, key_c, albedo, mat, hit.metallic, rough, f0);
-    let d_fill = eval_pbr_direct(n, v, rig.fill_dir, rig.fill_col, albedo, mat, hit.metallic, rough, f0);
-    let d_rim = eval_pbr_direct(n, v, rig.rim_dir, rig.rim_col, albedo, mat, hit.metallic, rough, f0);
+    let direct = eval_pbr_direct(n, v, rig.key_dir, key_c, albedo, mat, hit.metallic, rough, f0, false);
+    let d_fill = eval_pbr_direct(n, v, rig.fill_dir, rig.fill_col, albedo, mat, hit.metallic, rough, f0, false);
+    let d_rim = eval_pbr_direct(n, v, rig.rim_dir, rig.rim_col, albedo, mat, hit.metallic, rough, f0, false);
     let env_amb = sample_env(n, rig);
     let refl = (dir - n * (2.0 * dir.dot(n))).norm_or(n);
     let env_ref = sample_env(refl, rig);
@@ -1333,9 +1333,38 @@ pub fn render_studio_with_bvh(
                             die_f0 + (base_col[2] - die_f0) * hit.metallic,
                         ];
                         let key_l = [rig.key_col[0] * shadow, rig.key_col[1] * shadow, rig.key_col[2] * shadow];
-                        let d_key = eval_pbr_direct(hn, view_d, rig.key_dir, key_l, base_col, mat, hit.metallic, rough, f0);
-                        let d_fill = eval_pbr_direct(hn, view_d, rig.fill_dir, rig.fill_col, base_col, mat, hit.metallic, rough, f0);
-                        let d_rim = eval_pbr_direct(hn, view_d, rig.rim_dir, rig.rim_col, base_col, mat, hit.metallic, rough, f0);
+                        let use_thin_trans = mat.double_sided && mat.subsurface > 0.01 && hit.metallic < 0.99;
+                        let mut d_key = eval_pbr_direct(hn, view_d, rig.key_dir, key_l, base_col, mat, hit.metallic, rough, f0, use_thin_trans);
+                        // Thin-walled backlit foliage sun transmission (gated on geometric back-side so zero self-occlusion or wall light leak!)
+                        if use_thin_trans && gn.dot(rig.key_dir) < -1e-4 {
+                            let back_ndl = (-hn.dot(rig.key_dir)).max(0.0);
+                            if back_ndl > 1e-4 {
+                                let back_orig = hp - gn * ray_eps;
+                                let mut lit_back = 0.0f32;
+                                let b_samples = sh_samples.min(4);
+                                for s in 0..b_samples {
+                                    let su1 = hash_u32(seed_base.wrapping_add(s * 59 + 307)) - 0.5;
+                                    let su2 = hash_u32(seed_base.wrapping_add(s * 79 + 409)) - 0.5;
+                                    let ld = (rig.key_dir + lt1 * (su1 * rig.key_softness) + lt2 * (su2 * rig.key_softness)).norm();
+                                    if !bvh_ref.occluded(back_orig, ld, shadow_max) {
+                                        lit_back += 1.0;
+                                    }
+                                }
+                                let b_shad = lit_back / b_samples as f32;
+                                let kd_b = 1.0 - hit.metallic;
+                                let tr = [
+                                    (base_col[0] * 1.06 + base_col[1] * 0.10).clamp(0.0, 0.92),
+                                    (base_col[1] * 1.10).clamp(0.0, 0.92),
+                                    (base_col[2] * 0.58).clamp(0.0, 0.92),
+                                ];
+                                let gain = kd_b * kd_b * mat.subsurface * 0.58 * back_ndl * b_shad;
+                                d_key[0] += tr[0] * rig.key_col[0] * gain;
+                                d_key[1] += tr[1] * rig.key_col[1] * gain;
+                                d_key[2] += tr[2] * rig.key_col[2] * gain;
+                            }
+                        }
+                        let d_fill = eval_pbr_direct(hn, view_d, rig.fill_dir, rig.fill_col, base_col, mat, hit.metallic, rough, f0, false);
+                        let d_rim = eval_pbr_direct(hn, view_d, rig.rim_dir, rig.rim_col, base_col, mat, hit.metallic, rough, f0, false);
 
                         let ndv = hn.dot(view_d).max(0.0);
                         let fres = fresnel_schlick(ndv, f0);
@@ -1397,7 +1426,7 @@ pub fn render_studio_with_bvh(
                             let mut rem_trans = 1.0 - hit.opacity;
                             let mut hit_bg = true;
                             let mut total_d = hit_d;
-                            for _step in 0..4 {
+                            for _step in 0..16 {
                                 if rem_trans < 0.01 {
                                     hit_bg = false;
                                     break;
@@ -1452,12 +1481,29 @@ pub fn render_studio_with_bvh(
                             }
                             let mut refr_orig = hp + refr_dir * refr_eps;
                             let mut behind = [bg_r, bg_g, bg_b];
+                            let mut blend_acc = [0.0f32; 3];
+                            let mut blend_rem = 1.0f32;
                             let mut hit_opaque = false;
                             let mut total_refr_d = hit_d;
-                            for _step in 0..4 {
+                            for _step in 0..16 {
                                 if let Some(th) = bvh_ref.trace(refr_orig, refr_dir, max_t * 0.6) {
                                     total_refr_d += th.dist;
                                     let tmat = &bvh_ref.mats[th.mat_idx as usize];
+                                    if tmat.alpha_mode == 2 && th.opacity < 0.99 {
+                                        // Straight-alpha BLEND card behind glass: composite without bending ray!
+                                        let r_px = (2.0 * total_refr_d * half_h) / h.max(1) as f32;
+                                        let layer = shade_secondary_hit(bvh_ref, refr_dir, &th, tmat, &rig, shadow_max, r_px, ray_eps);
+                                        let a = th.opacity.clamp(0.0, 1.0);
+                                        for c in 0..3 { blend_acc[c] += layer[c] * a * blend_rem; }
+                                        blend_rem *= 1.0 - a;
+                                        if blend_rem < 0.01 {
+                                            behind = blend_acc;
+                                            hit_opaque = true;
+                                            break;
+                                        }
+                                        refr_orig = th.hp + refr_dir * refr_eps;
+                                        continue;
+                                    }
                                     if th.opacity < 0.95 {
                                         let next_ior = if th.front_face { tmat.ior } else { 1.0 };
                                         let eta2 = cur_ior / next_ior.max(1e-3);
@@ -1474,18 +1520,20 @@ pub fn render_studio_with_bvh(
                                         continue;
                                     }
                                     let r_px = (2.0 * total_refr_d * half_h) / h.max(1) as f32;
-                                    behind = shade_secondary_hit(bvh_ref, refr_dir, &th, tmat, &rig, shadow_max, r_px, ray_eps);
+                                    let b_col = shade_secondary_hit(bvh_ref, refr_dir, &th, tmat, &rig, shadow_max, r_px, ray_eps);
+                                    for c in 0..3 { behind[c] = blend_acc[c] + b_col[c] * blend_rem; }
                                     hit_opaque = true;
                                 } else {
                                     let env_dir = if _step == 0 && mat.double_sided && cur_ior > 1.01 { dir } else { refr_dir };
-                                    behind = sample_env(env_dir, &rig);
+                                    let e_col = sample_env(env_dir, &rig);
+                                    for c in 0..3 { behind[c] = blend_acc[c] + e_col[c] * blend_rem; }
                                     hit_opaque = true;
                                 }
                                 break;
                             }
                             if !hit_opaque {
                                 let env_in = sample_env(refr_dir, &rig);
-                                behind = [env_in[0] * 0.85, env_in[1] * 0.85, env_in[2] * 0.85];
+                                for c in 0..3 { behind[c] = blend_acc[c] + env_in[c] * 0.85 * blend_rem; }
                             }
                             // Pure specular GGX glint on glass surface (never leaks diffuse washout onto clear glass!)
                             let ga = (rough * rough).max(0.003);

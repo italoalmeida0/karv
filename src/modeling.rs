@@ -1551,7 +1551,19 @@ pub fn subdivide_creased(mesh: &mut Mesh, levels: u32, smooth: bool, crease_angl
             if has_uv {
                 let ua = mesh.uvs[u as usize];
                 let ub = mesh.uvs[v as usize];
-                new_uv.push([0.5 * (ua[0] + ub[0]), 0.5 * (ua[1] + ub[1])]);
+                let mut u0 = ua[0];
+                let mut u1 = ub[0];
+                if mesh.uv_periodic_u && (u1 - u0).abs() > 0.5 {
+                    if u0 < u1 { u0 += 1.0; } else { u1 += 1.0; }
+                }
+                let mut v0 = ua[1];
+                let mut v1 = ub[1];
+                if mesh.uv_periodic_v && (v1 - v0).abs() > 0.5 {
+                    if v0 < v1 { v0 += 1.0; } else { v1 += 1.0; }
+                }
+                let um = if mesh.uv_periodic_u { (0.5 * (u0 + u1)).rem_euclid(1.0) } else { 0.5 * (u0 + u1) };
+                let vm = if mesh.uv_periodic_v { (0.5 * (v0 + v1)).rem_euclid(1.0) } else { 0.5 * (v0 + v1) };
+                new_uv.push([um, vm]);
             }
             if had_skin {
                 let (bj, bw) = Mesh::blend_skin_pair(
@@ -1633,20 +1645,89 @@ pub fn subdivide_creased(mesh: &mut Mesh, levels: u32, smooth: bool, crease_angl
     mesh.compute_normals();
 }
 
-/// Rotate vector `from_axis` (`+Y` or `+Z`) onto `target_normal` with optional spin around `target_normal`.
-fn align_mesh_to_surface(mesh: &mut Mesh, hit_pos: Vec3, hit_normal: Vec3, up_axis: char, align_normal: bool, sink: f32, offset: f32, scale: f32, spin_deg: f32) {
+/// Rotate vector `from_axis` (`+Y`, `-Y`, `+Z`, `-Z`, `+X`, `-X`) onto `target_normal` with optional
+/// gravity-stabilized outward framing (`+Z`/`-Z`), SLERP `up_blend`, `spin` (yaw), `pitch`, and `roll`.
+#[allow(clippy::too_many_arguments)]
+fn align_mesh_to_surface_ex(
+    mesh: &mut Mesh,
+    hit_pos: Vec3,
+    hit_normal: Vec3,
+    up_axis: char,
+    up_sign: f32,
+    align_normal: bool,
+    up_blend: f32,
+    sink: f32,
+    offset: f32,
+    scale: f32,
+    spin_deg: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
+) {
     let bb = mesh.bbox();
     let cen = bb.center();
+    let sgn = if up_sign < 0.0 { -1.0f32 } else { 1.0f32 };
+    let origin_y = if bb.min.y <= 0.0 && bb.max.y >= 0.0 { 0.0 } else { cen.y };
+    let origin_x = if bb.min.x <= 0.0 && bb.max.x >= 0.0 { 0.0 } else { cen.x };
     let base_anchor = match up_axis {
-        'z' | 'Z' => Vec3::new(cen.x, cen.y, bb.min.z),
-        'x' | 'X' => Vec3::new(bb.min.x, cen.y, cen.z),
-        _ => Vec3::new(cen.x, bb.min.y, cen.z),
+        'z' | 'Z' => Vec3::new(origin_x, origin_y, if sgn >= 0.0 { bb.min.z } else { bb.max.z }),
+        'x' | 'X' => Vec3::new(if sgn >= 0.0 { bb.min.x } else { bb.max.x }, origin_y, cen.z),
+        _ => Vec3::new(cen.x, if sgn >= 0.0 { bb.min.y } else { bb.max.y }, cen.z),
     };
-    let n = hit_normal.norm_or(Vec3::Y);
+    let n_raw = hit_normal.norm_or(Vec3::Y);
+    let ub = up_blend.clamp(0.0, 1.0);
+    // Smooth geodesic rotation toward world +Y (avoids antiparallel zero-vector singularity at n=-Y, ub=0.5!)
+    let n = if ub > 1e-4 {
+        let dot = n_raw.dot(Vec3::Y).clamp(-1.0, 1.0);
+        if dot > 0.9999 {
+            Vec3::Y
+        } else {
+            let ang = dot.acos() * ub;
+            let axis = if dot < -0.9999 { Vec3::X } else { n_raw.cross(Vec3::Y).norm_or(Vec3::X) };
+            n_raw.rotate_axis_angle(axis, ang).norm_or(Vec3::Y)
+        }
+    } else {
+        n_raw
+    };
+    let final_pos = hit_pos + n_raw * (offset - sink);
+    let spin_rad = spin_deg.to_radians();
+    let pitch_rad = pitch_deg.to_radians();
+    let roll_rad = roll_deg.to_radians();
+
+    if matches!(up_axis, 'z' | 'Z') {
+        // Gravity-stabilized outward frame for horizontal/arching foliage cards (+Z outward, +Y skyward!)
+        let (tx, ty, tz) = if align_normal {
+            let tz = n * sgn;
+            let tx = if tz.y.abs() < 0.9995 {
+                Vec3::Y.cross(tz).norm_or(Vec3::X)
+            } else {
+                Vec3::X
+            };
+            let ty = tz.cross(tx).norm_or(Vec3::Y);
+            (tx, ty, tz)
+        } else {
+            (Vec3::X, Vec3::Y, Vec3::Z)
+        };
+        let xform_vec = |mut q: Vec3| -> Vec3 {
+            if roll_rad.abs() > 1e-5 { q = q.rotate_axis_angle(Vec3::Z, roll_rad); }
+            if pitch_rad.abs() > 1e-5 { q = q.rotate_axis_angle(Vec3::X, pitch_rad); }
+            if spin_rad.abs() > 1e-5 { q = q.rotate_axis_angle(Vec3::Y, spin_rad); }
+            tx * q.x + ty * q.y + tz * q.z
+        };
+        for p in &mut mesh.positions {
+            *p = final_pos + xform_vec((*p - base_anchor) * scale);
+        }
+        for deltas in mesh.morph_targets.values_mut() {
+            for d in deltas.iter_mut() {
+                *d = xform_vec(Vec3::from_arr(*d) * scale).to_arr();
+            }
+        }
+        mesh.compute_normals();
+        return;
+    }
+
     let src_up = match up_axis {
-        'z' | 'Z' => Vec3::Z,
-        'x' | 'X' => Vec3::X,
-        _ => Vec3::Y,
+        'x' | 'X' => Vec3::X * sgn,
+        _ => Vec3::Y * sgn,
     };
 
     // Build orthonormal target frame
@@ -1663,36 +1744,31 @@ fn align_mesh_to_surface(mesh: &mut Mesh, hit_pos: Vec3, hit_normal: Vec3, up_ax
     } else {
         (Vec3::Y, 0.0)
     };
-    let spin_rad = spin_deg.to_radians();
-    let final_pos = hit_pos + n * (offset - sink);
 
-    let spin_axis = if align_normal { n } else { src_up };
+    let xform_vec = |mut q: Vec3| -> Vec3 {
+        if roll_rad.abs() > 1e-5 { q = q.rotate_axis_angle(Vec3::Z, roll_rad); }
+        if pitch_rad.abs() > 1e-5 { q = q.rotate_axis_angle(Vec3::X, pitch_rad); }
+        if spin_rad.abs() > 1e-5 { q = q.rotate_axis_angle(src_up, spin_rad); }
+        if rot_ang.abs() > 1e-5 { q = q.rotate_axis_angle(rot_axis, rot_ang); }
+        q
+    };
     for p in &mut mesh.positions {
-        let mut q = (*p - base_anchor) * scale;
-        if rot_ang.abs() > 1e-5 {
-            q = q.rotate_axis_angle(rot_axis, rot_ang);
-        }
-        if spin_rad.abs() > 1e-5 {
-            q = q.rotate_axis_angle(spin_axis, spin_rad);
-        }
-        *p = final_pos + q;
+        *p = final_pos + xform_vec((*p - base_anchor) * scale);
     }
     for deltas in mesh.morph_targets.values_mut() {
         for d in deltas.iter_mut() {
-            let mut q = Vec3::from_arr(*d) * scale;
-            if rot_ang.abs() > 1e-5 {
-                q = q.rotate_axis_angle(rot_axis, rot_ang);
-            }
-            if spin_rad.abs() > 1e-5 {
-                q = q.rotate_axis_angle(spin_axis, spin_rad);
-            }
-            *d = q.to_arr();
+            *d = xform_vec(Vec3::from_arr(*d) * scale).to_arr();
         }
     }
     mesh.compute_normals();
 }
 
+fn align_mesh_to_surface(mesh: &mut Mesh, hit_pos: Vec3, hit_normal: Vec3, up_axis: char, up_sign: f32, align_normal: bool, sink: f32, offset: f32, scale: f32, spin_deg: f32) {
+    align_mesh_to_surface_ex(mesh, hit_pos, hit_normal, up_axis, up_sign, align_normal, 0.0, sink, offset, scale, spin_deg, 0.0, 0.0);
+}
+
 /// Snap/place a part directly onto the exact surface of `target_mesh` via BVH raycast or closest surface point!
+#[allow(clippy::too_many_arguments)]
 pub fn place_part_on_target(
     part_mesh: &mut Mesh,
     target_mesh: &Mesh,
@@ -1701,6 +1777,7 @@ pub fn place_part_on_target(
     ray_dir: Option<Vec3>,
     align_normal: bool,
     up_axis: char,
+    up_sign: f32,
     sink: f32,
     offset: f32,
     scale: f32,
@@ -1738,7 +1815,7 @@ pub fn place_part_on_target(
         (hp, hn)
     };
 
-    align_mesh_to_surface(part_mesh, hit_pos, hit_n, up_axis, align_normal, sink, offset, scale.max(0.01), spin_deg);
+    align_mesh_to_surface(part_mesh, hit_pos, hit_n, up_axis, up_sign, align_normal, sink, offset, scale.max(0.01), spin_deg);
     Ok((hit_pos, hit_n))
 }
 
@@ -1751,81 +1828,233 @@ impl Lcg {
     }
 }
 
+pub struct ScatterOptions<'a> {
+    pub prefix: &'a str,
+    pub count: usize,
+    pub seed: u64,
+    pub min_dist: f32,
+    pub scale_range: [f32; 2],
+    pub yaw_jitter_deg: f32,
+    pub pitch_range: [f32; 2],
+    pub roll_range: [f32; 2],
+    pub align_normal: bool,
+    pub up_axis: char,
+    pub up_sign: f32,
+    pub up_blend: f32,
+    pub normal_min_y: f32,
+    pub normal_max_y: f32,
+    pub y_range: Option<[f32; 2]>,
+    pub sink: f32,
+    pub offset: f32,
+    pub group: &'a str,
+    pub merge: bool,
+    pub tint_colors: &'a [[f32; 3]],
+    pub color_jitter: f32,
+}
+
 /// Scatter `count` copies of `template_part` directly across the surface of `target_mesh`
-/// using area-weighted triangle sampling + Poisson-disk minimum spacing (`min_dist`)!
+/// using area-weighted triangle sampling + O(1) spatial-hash Poisson-disk minimum spacing!
+/// When `opts.merge == true`, collapses all instances into ONE single Part (up to 2,000 instances)
+/// preserving UVs, material, and per-instance vertex-color tints!
 pub fn scatter_on_target(
     template: &Part,
     target_mesh: &Mesh,
-    prefix: &str,
-    count: usize,
-    seed: u64,
-    min_dist: f32,
-    scale_range: [f32; 2],
-    yaw_jitter_deg: f32,
-    align_normal: bool,
-    up_axis: char,
-    normal_min_y: f32,
-    sink: f32,
-    offset: f32,
-    group: &str,
-) -> Result<Vec<Part>, String> {
+    opts: &ScatterOptions<'_>,
+) -> Result<(Vec<Part>, usize), String> {
     if template.mesh.is_empty() || target_mesh.is_empty() {
         return Err("scatter_on requires non-empty template and target meshes".into());
     }
+    let y_bounds = opts.y_range.map(|[a, b]| if a <= b { [a, b] } else { [b, a] });
     let mut eligible: Vec<(f32, Vec3, Vec3, Vec3, Vec3)> = Vec::new();
     let mut total_area = 0.0f32;
     for &[ia, ib, ic] in &target_mesh.indices {
         let a = target_mesh.positions[ia as usize];
         let b = target_mesh.positions[ib as usize];
         let c = target_mesh.positions[ic as usize];
+        if let Some([ylo, yhi]) = y_bounds {
+            let tmin = a.y.min(b.y).min(c.y);
+            let tmax = a.y.max(b.y).max(c.y);
+            if tmax < ylo || tmin > yhi {
+                continue;
+            }
+        }
         let cr = (b - a).cross(c - a);
         let area = cr.len() * 0.5;
         if area < 1e-8 { continue; }
         let n = cr * (0.5 / area);
-        if n.y >= normal_min_y {
+        if n.y >= opts.normal_min_y && n.y <= opts.normal_max_y {
             total_area += area;
             eligible.push((total_area, a, b, c, n));
         }
     }
     if eligible.is_empty() {
-        return Err("scatter_on: no target faces matched normal_min_y filter".into());
+        return Err("scatter_on: no target faces matched normal/y_range filters".into());
     }
 
-    let mut rng = Lcg(seed ^ 0xA5A5_1337_DEAD_BEEF);
-    let mut placed_pts: Vec<Vec3> = Vec::new();
+    let mut clean_template = template.clone();
+    clean_template.mesh.resolve_periodic_uvs();
+    clean_template.locked = false;
+    clean_template.lattice = None;
+    clean_template.handles.clear();
+
+    let mut rng = Lcg(opts.seed ^ 0xA5A5_1337_DEAD_BEEF);
+    let min_d = opts.min_dist.max(0.0);
+    let min_d2 = min_d * min_d;
+    let inv_cell = if min_d > 1e-5 { 1.0 / min_d } else { 0.0 };
+    let mut grid: HashMap<(i32, i32, i32), Vec<Vec3>> = HashMap::new();
+
+    let max_cap = if opts.merge { 2000 } else { 500 };
+    let target_n = opts.count.clamp(1, max_cap);
+    let max_attempts = target_n * 32;
+
+    let (s0, s1) = if opts.scale_range[0] <= opts.scale_range[1] {
+        (opts.scale_range[0], opts.scale_range[1])
+    } else {
+        (opts.scale_range[1], opts.scale_range[0])
+    };
+    let (p0, p1) = if opts.pitch_range[0] <= opts.pitch_range[1] {
+        (opts.pitch_range[0], opts.pitch_range[1])
+    } else {
+        (opts.pitch_range[1], opts.pitch_range[0])
+    };
+    let (r0, r1) = if opts.roll_range[0] <= opts.roll_range[1] {
+        (opts.roll_range[0], opts.roll_range[1])
+    } else {
+        (opts.roll_range[1], opts.roll_range[0])
+    };
+
+    let mut placed_count = 0usize;
     let mut out_parts: Vec<Part> = Vec::new();
-    let min_d2 = min_dist.max(0.0).powi(2);
-    let target_n = count.clamp(1, 500);
-    let max_attempts = target_n * 24;
+    let mut merged_mesh = if opts.merge {
+        let mut mm = Mesh::new();
+        mm.flat_shading = clean_template.mesh.flat_shading;
+        mm.normal_target = clean_template.mesh.normal_target.clone();
+        mm.normal_blend = clean_template.mesh.normal_blend;
+        Some(mm)
+    } else {
+        None
+    };
 
     for _ in 0..max_attempts {
-        if out_parts.len() >= target_n { break; }
+        if placed_count >= target_n { break; }
         let pick = rng.next_f32() * total_area;
         let idx = eligible.partition_point(|e| e.0 < pick).min(eligible.len() - 1);
         let (_, a, b, c, n) = eligible[idx];
-        let mut r1 = rng.next_f32().sqrt();
-        let r2 = rng.next_f32();
-        if r1 > 1.0 { r1 = 1.0; }
-        let p = a * (1.0 - r1) + b * (r1 * (1.0 - r2)) + c * (r1 * r2);
-        if min_d2 > 0.0 && placed_pts.iter().any(|q| q.dist_sq(p) < min_d2) {
-            continue;
+        let mut r1u = rng.next_f32().sqrt();
+        let r2u = rng.next_f32();
+        if r1u > 1.0 { r1u = 1.0; }
+        let p = a * (1.0 - r1u) + b * (r1u * (1.0 - r2u)) + c * (r1u * r2u);
+        if let Some([ylo, yhi]) = y_bounds {
+            if p.y < ylo || p.y > yhi {
+                continue;
+            }
         }
-        placed_pts.push(p);
-        let sc = scale_range[0] + (scale_range[1] - scale_range[0]) * rng.next_f32();
-        let spin = (rng.next_f32() * 2.0 - 1.0) * yaw_jitter_deg;
-        let mut copy = template.clone();
-        let idx_num = out_parts.len();
-        copy.name = format!("{prefix}_{idx_num:03}");
-        if !group.is_empty() {
-            copy.group = group.to_string();
+        if min_d2 > 0.0 {
+            let gx = (p.x * inv_cell).floor() as i32;
+            let gy = (p.y * inv_cell).floor() as i32;
+            let gz = (p.z * inv_cell).floor() as i32;
+            let mut too_close = false;
+            'cell_chk: for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                            if bucket.iter().any(|q| q.dist_sq(p) < min_d2) {
+                                too_close = true;
+                                break 'cell_chk;
+                            }
+                        }
+                    }
+                }
+            }
+            if too_close { continue; }
+            grid.entry((gx, gy, gz)).or_default().push(p);
         }
-        copy.locked = false;
-        copy.lattice = None;
-        copy.handles.clear();
-        align_mesh_to_surface(&mut copy.mesh, p, n, up_axis, align_normal, sink, offset, sc.max(0.01), spin);
-        out_parts.push(copy);
+
+        let sc = (s0 + (s1 - s0) * rng.next_f32()).max(0.01);
+        let spin = (rng.next_f32() * 2.0 - 1.0) * opts.yaw_jitter_deg;
+        let pitch = p0 + (p1 - p0) * rng.next_f32();
+        let roll = r0 + (r1 - r0) * rng.next_f32();
+
+        let mut inst_mesh = clean_template.mesh.clone();
+        align_mesh_to_surface_ex(
+            &mut inst_mesh,
+            p,
+            n,
+            opts.up_axis,
+            opts.up_sign,
+            opts.align_normal,
+            opts.up_blend,
+            opts.sink,
+            opts.offset,
+            sc,
+            spin,
+            pitch,
+            roll,
+        );
+
+        // Optional per-instance vertex-color tinting & brightness variation
+        let has_tint = !opts.tint_colors.is_empty();
+        let has_jit = opts.color_jitter.abs() > 1e-4;
+        if has_tint || has_jit {
+            let base_t = if has_tint {
+                let ti = (rng.next_f32() * opts.tint_colors.len() as f32) as usize % opts.tint_colors.len();
+                opts.tint_colors[ti]
+            } else {
+                [1.0, 1.0, 1.0]
+            };
+            let jit_val = if has_jit {
+                (rng.next_f32() * 2.0 - 1.0) * opts.color_jitter
+            } else {
+                0.0
+            };
+            let jr = if has_jit { (rng.next_f32() * 2.0 - 1.0) * opts.color_jitter * 0.45 } else { 0.0 };
+            let jg = if has_jit { (rng.next_f32() * 2.0 - 1.0) * opts.color_jitter * 0.45 } else { 0.0 };
+            let jb = if has_jit { (rng.next_f32() * 2.0 - 1.0) * opts.color_jitter * 0.45 } else { 0.0 };
+            let mul = [
+                (base_t[0] * (1.0 + jit_val + jr)).clamp(0.0, 1.5),
+                (base_t[1] * (1.0 + jit_val + jg)).clamp(0.0, 1.5),
+                (base_t[2] * (1.0 + jit_val + jb)).clamp(0.0, 1.5),
+            ];
+            for c in &mut inst_mesh.colors {
+                c[0] = (c[0] * mul[0]).clamp(0.0, 1.0);
+                c[1] = (c[1] * mul[1]).clamp(0.0, 1.0);
+                c[2] = (c[2] * mul[2]).clamp(0.0, 1.0);
+            }
+            for fc in &mut inst_mesh.face_colors {
+                fc[0] = (fc[0] * mul[0]).clamp(0.0, 1.0);
+                fc[1] = (fc[1] * mul[1]).clamp(0.0, 1.0);
+                fc[2] = (fc[2] * mul[2]).clamp(0.0, 1.0);
+            }
+        }
+
+        if let Some(ref mut mm) = merged_mesh {
+            mm.merge(&inst_mesh);
+        } else {
+            let mut copy = clean_template.clone();
+            copy.name = format!("{}_{placed_count:03}", opts.prefix);
+            if !opts.group.is_empty() {
+                copy.group = opts.group.to_string();
+            }
+            copy.mesh = inst_mesh;
+            out_parts.push(copy);
+        }
+        placed_count += 1;
     }
-    Ok(out_parts)
+
+    if placed_count == 0 {
+        return Err("scatter_on: 0 instances could be placed (check y_range, normal filters, or min_dist)".into());
+    }
+    if let Some(mut mm) = merged_mesh {
+        mm.compute_normals();
+        let mut merged_part = clean_template;
+        merged_part.name = opts.prefix.to_string();
+        if !opts.group.is_empty() {
+            merged_part.group = opts.group.to_string();
+        }
+        merged_part.mesh = mm;
+        out_parts.push(merged_part);
+    }
+    Ok((out_parts, placed_count))
 }
 
 // ---------------------------------------------------------------------------
@@ -2764,26 +2993,38 @@ pub fn uv_unwrap_mesh_ex(mesh: &mut Mesh, opts: &UvOptions) {
     let tile_sz = opts.tile_size.max(1e-3);
     let mode = opts.mode.trim().to_ascii_lowercase();
 
+    mesh.uv_periodic_u = false;
+    mesh.uv_periodic_v = false;
     match mode.as_str() {
         "cylindrical" | "cylinder" => {
             let mut uvs = Vec::with_capacity(nv);
             for &p in &mesh.positions {
                 let d = p - cen;
-                let u = d.z.atan2(d.x) / std::f32::consts::TAU + 0.5;
+                let u = (d.z.atan2(d.x) / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
                 let v = (bb.max.y - p.y) / sz.y.max(1e-4);
-                uvs.push(xform_uv(u, v, opts));
+                uvs.push([u, v]);
             }
             mesh.uvs = uvs;
+            mesh.uv_periodic_u = true;
+            mesh.resolve_periodic_uvs();
+            for uv in &mut mesh.uvs {
+                *uv = xform_uv(uv[0], uv[1], opts);
+            }
         }
         "spherical" | "sphere" => {
             let mut uvs = Vec::with_capacity(nv);
             for &p in &mesh.positions {
                 let d = (p - cen).norm_or(Vec3::Y);
-                let u = d.z.atan2(d.x) / std::f32::consts::TAU + 0.5;
+                let u = (d.z.atan2(d.x) / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
                 let v = d.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
-                uvs.push(xform_uv(u, v, opts));
+                uvs.push([u, v]);
             }
             mesh.uvs = uvs;
+            mesh.uv_periodic_u = true;
+            mesh.resolve_periodic_uvs();
+            for uv in &mut mesh.uvs {
+                *uv = xform_uv(uv[0], uv[1], opts);
+            }
         }
         "planar" | "front" | "planar_z" => {
             let mut uvs = Vec::with_capacity(nv);
@@ -2905,6 +3146,7 @@ pub fn uv_transform_mesh(
     if mesh.uvs.len() != mesh.positions.len() || mesh.uvs.is_empty() {
         return Err("part has no UVs (run uv_unwrap first)".into());
     }
+    mesh.resolve_periodic_uvs();
     let opts = UvOptions {
         mode: String::new(),
         scale_u,
@@ -3318,6 +3560,7 @@ pub fn cut_mesh_with_hem(src: &Mesh, spec: &CutSpec) -> Result<CutMeshResult, St
     }
 
     let mut m = src.clone();
+    m.resolve_periodic_uvs();
     m.ensure_normals();
     let nv = m.positions.len();
     // Seam-safe position-averaged normal offset (never rips UV seams on imported .glb/.obj!)

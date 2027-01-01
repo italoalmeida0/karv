@@ -1534,6 +1534,7 @@ pub struct TexCanvas {
     pub last_ao_radius: u32,
     pub last_ao_to_albedo: f32,
     pub last_micro_grain: f32,
+    pub last_alpha_bleed: u32,
     pub baked_albedo: Vec<u8>,
     pub baked_normal: Vec<u8>,
     pub baked_normal_xyz: Vec<[f32; 3]>,
@@ -2080,6 +2081,7 @@ impl TexCanvas {
             last_ao_radius: 5,
             last_ao_to_albedo: 0.0,
             last_micro_grain: 0.0,
+            last_alpha_bleed: 8,
             baked_albedo: vec![0; n * 4],
             baked_normal: vec![128; n * 4],
             baked_normal_xyz: vec![[0.0, 0.0, 1.0]; n],
@@ -2955,95 +2957,171 @@ impl TexCanvas {
         let is_temp = !self.layer_stack.is_empty();
         let dst = self.active_layer_mut();
         let wave_freq = freq.round().max(1.0);
+        let alpha_c = alpha.clamp(0.0, 1.0);
+        let k_str = k.as_str();
 
-        for py in 0..hu {
+        let eval_noise = |px: usize, py: usize| -> f32 {
+            let u0 = (px as f32 + 0.5) / wf;
             let v0 = (py as f32 + 0.5) / hf;
-            let row = py * wu;
-            for px in 0..wu {
-                let i = row + px;
-                let mut cov = alpha.clamp(0.0, 1.0);
-                if let Some(cd) = clip_data {
-                    cov *= cd[i] as f32 / 255.0;
-                    if cov <= 1e-4 {
-                        continue;
-                    }
+            let (u, v) = if warp_amp.abs() > 1e-5 {
+                let wx = (fbm_tile(u0, v0, warp_freq.max(1.0), 3, seed.wrapping_add(97)) - 0.5) * warp_amp;
+                let wy = (fbm_tile(u0, v0, warp_freq.max(1.0), 3, seed.wrapping_add(193)) - 0.5) * warp_amp;
+                ((u0 + wx).rem_euclid(1.0), (v0 + wy).rem_euclid(1.0))
+            } else {
+                (u0, v0)
+            };
+            match k_str {
+                "fbm" | "perlin" | "value" => fbm_tile(u, v, freq, octaves, seed),
+                "ridged" | "ridge" => ridged_tile(u, v, freq, octaves, seed),
+                "voronoi_dist" | "voronoi" | "worley" => (voronoi_tile(u, v, freq, 0.9, seed).0 / 0.85).clamp(0.0, 1.0),
+                "voronoi_edge" | "cellular" | "cracks" => (voronoi_tile(u, v, freq, 0.9, seed).1 * 1.4).clamp(0.0, 1.0),
+                "voronoi_cell" | "cells" => voronoi_tile(u, v, freq, 0.9, seed).2,
+                "wood" => wood_tile(u, v, freq, extra_rows.max(6.0), warp_amp, seed),
+                "weave" | "fabric" => weave_tile(u, v, freq),
+                "waves" => ((u * wave_freq * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.7 + ((v * wave_freq * std::f32::consts::TAU).cos() * 0.5 + 0.5) * 0.3,
+                "checker" => {
+                    let gx = (u * freq.round().max(2.0)).floor() as i32;
+                    let gy = (v * freq.round().max(2.0)).floor() as i32;
+                    if (gx + gy) & 1 == 0 { 1.0 } else { 0.0 }
                 }
-                let u0 = (px as f32 + 0.5) / wf;
-                let (u, v) = if warp_amp.abs() > 1e-5 {
-                    let wx = (fbm_tile(u0, v0, warp_freq.max(1.0), 3, seed.wrapping_add(97)) - 0.5) * warp_amp;
-                    let wy = (fbm_tile(u0, v0, warp_freq.max(1.0), 3, seed.wrapping_add(193)) - 0.5) * warp_amp;
-                    ((u0 + wx).rem_euclid(1.0), (v0 + wy).rem_euclid(1.0))
-                } else {
-                    (u0, v0)
+                _ => bricks_tile(u, v, extra_cols.max(4.0), extra_rows.max(8.0), mortar, 0.5),
+            }
+        };
+
+        let threads = tex_threads(wu, hu);
+        let rows_per = (hu + threads - 1) / threads;
+
+        match ch.as_str() {
+            "albedo" | "color" => {
+                let data = dst.albedo.data_mut();
+                std::thread::scope(|sc| {
+                    for (band_i, band) in data.chunks_mut(rows_per * wu * 4).enumerate() {
+                        let y0 = band_i * rows_per;
+                        let band_h = band.len() / (wu * 4);
+                        sc.spawn(move || {
+                            for ly in 0..band_h {
+                                let py = y0 + ly;
+                                let g_row = py * wu;
+                                let l_row = ly * wu;
+                                for px in 0..wu {
+                                    let mut cov = alpha_c;
+                                    if let Some(cd) = clip_data {
+                                        cov *= cd[g_row + px] as f32 / 255.0;
+                                        if cov <= 1e-4 { continue; }
+                                    }
+                                    let n = eval_noise(px, py);
+                                    let val = (min_val + (max_val - min_val) * n).clamp(0.0, 1.0);
+                                    let c = if !ramp.is_empty() { eval_color_stops(ramp, n) } else { [val, val, val, 1.0] };
+                                    composite_straight_rgba(band, (l_row + px) * 4, c, cov, blend);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            "alpha" => {
+                let data = dst.albedo.data_mut();
+                std::thread::scope(|sc| {
+                    for (band_i, band) in data.chunks_mut(rows_per * wu * 4).enumerate() {
+                        let y0 = band_i * rows_per;
+                        let band_h = band.len() / (wu * 4);
+                        sc.spawn(move || {
+                            for ly in 0..band_h {
+                                let py = y0 + ly;
+                                let g_row = py * wu;
+                                let l_row = ly * wu;
+                                for px in 0..wu {
+                                    let mut cov = alpha_c;
+                                    if let Some(cd) = clip_data {
+                                        cov *= cd[g_row + px] as f32 / 255.0;
+                                        if cov <= 1e-4 { continue; }
+                                    }
+                                    let n = eval_noise(px, py);
+                                    let val = (min_val + (max_val - min_val) * n).clamp(0.0, 1.0);
+                                    let o = (l_row + px) * 4;
+                                    let da = band[o + 3] as f32 / 255.0;
+                                    let (dr, dg, db) = if da > 1e-4 {
+                                        (band[o] as f32 / 255.0 / da, band[o + 1] as f32 / 255.0 / da, band[o + 2] as f32 / 255.0 / da)
+                                    } else { (1.0, 1.0, 1.0) };
+                                    let na = blend.apply(da, val, cov).clamp(0.0, 1.0);
+                                    let pm = to_premul_u8(dr, dg, db, na);
+                                    band[o] = pm.red(); band[o + 1] = pm.green(); band[o + 2] = pm.blue(); band[o + 3] = pm.alpha();
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            "emissive" => {
+                let (em_slice, mask_slice) = (&mut dst.emissive[..], &mut dst.e_mask[..]);
+                std::thread::scope(|sc| {
+                    for (band_i, (em_b, mk_b)) in em_slice.chunks_mut(rows_per * wu).zip(mask_slice.chunks_mut(rows_per * wu)).enumerate() {
+                        let y0 = band_i * rows_per;
+                        let band_h = em_b.len() / wu;
+                        sc.spawn(move || {
+                            for ly in 0..band_h {
+                                let py = y0 + ly;
+                                let g_row = py * wu;
+                                let l_row = ly * wu;
+                                for px in 0..wu {
+                                    let mut cov = alpha_c;
+                                    if let Some(cd) = clip_data {
+                                        cov *= cd[g_row + px] as f32 / 255.0;
+                                        if cov <= 1e-4 { continue; }
+                                    }
+                                    let n = eval_noise(px, py);
+                                    let val = (min_val + (max_val - min_val) * n).clamp(0.0, 1.0);
+                                    let c = if !ramp.is_empty() { eval_color_stops(ramp, n) } else { [val, val, val, 1.0] };
+                                    let li = l_row + px;
+                                    em_b[li][0] = blend.apply(em_b[li][0], c[0], cov);
+                                    em_b[li][1] = blend.apply(em_b[li][1], c[1], cov);
+                                    em_b[li][2] = blend.apply(em_b[li][2], c[2], cov);
+                                    if is_temp { mk_b[li] = mk_b[li].max(cov); }
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            _ => {
+                let (val_slice, mask_slice): (&mut [f32], &mut [f32]) = match ch.as_str() {
+                    "height" => (&mut dst.height[..], &mut dst.h_mask[..]),
+                    "rough" | "roughness" => (&mut dst.rough[..], &mut dst.r_mask[..]),
+                    "metallic" | "metal" => (&mut dst.metallic[..], &mut dst.m_mask[..]),
+                    _ => (&mut dst.ao[..], &mut dst.ao_mask[..]),
                 };
-                let n = match k.as_str() {
-                    "fbm" | "perlin" | "value" => fbm_tile(u, v, freq, octaves, seed),
-                    "ridged" | "ridge" => ridged_tile(u, v, freq, octaves, seed),
-                    "voronoi_dist" | "voronoi" | "worley" => (voronoi_tile(u, v, freq, 0.9, seed).0 / 0.85).clamp(0.0, 1.0),
-                    "voronoi_edge" | "cellular" | "cracks" => (voronoi_tile(u, v, freq, 0.9, seed).1 * 1.4).clamp(0.0, 1.0),
-                    "voronoi_cell" | "cells" => voronoi_tile(u, v, freq, 0.9, seed).2,
-                    "wood" => wood_tile(u, v, freq, extra_rows.max(6.0), warp_amp, seed),
-                    "weave" | "fabric" => weave_tile(u, v, freq),
-                    "waves" => ((u * wave_freq * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.7 + ((v * wave_freq * std::f32::consts::TAU).cos() * 0.5 + 0.5) * 0.3,
-                    "checker" => {
-                        let gx = (u * freq.round().max(2.0)).floor() as i32;
-                        let gy = (v * freq.round().max(2.0)).floor() as i32;
-                        if (gx + gy) & 1 == 0 { 1.0 } else { 0.0 }
+                std::thread::scope(|sc| {
+                    for (band_i, (vb, mb)) in val_slice.chunks_mut(rows_per * wu).zip(mask_slice.chunks_mut(rows_per * wu)).enumerate() {
+                        let y0 = band_i * rows_per;
+                        let band_h = vb.len() / wu;
+                        sc.spawn(move || {
+                            for ly in 0..band_h {
+                                let py = y0 + ly;
+                                let g_row = py * wu;
+                                let l_row = ly * wu;
+                                for px in 0..wu {
+                                    let mut cov = alpha_c;
+                                    if let Some(cd) = clip_data {
+                                        cov *= cd[g_row + px] as f32 / 255.0;
+                                        if cov <= 1e-4 { continue; }
+                                    }
+                                    let n = eval_noise(px, py);
+                                    let val = (min_val + (max_val - min_val) * n).clamp(0.0, 1.0);
+                                    let li = l_row + px;
+                                    vb[li] = blend.apply(vb[li], val, cov);
+                                    if is_temp { mb[li] = mb[li].max(cov); }
+                                }
+                            }
+                        });
                     }
-                    _ => bricks_tile(u, v, extra_cols.max(4.0), extra_rows.max(8.0), mortar, 0.5),
-                };
-                let val = (min_val + (max_val - min_val) * n).clamp(0.0, 1.0);
-                match ch.as_str() {
-                    "albedo" | "color" => {
-                        let c = if !ramp.is_empty() {
-                            eval_color_stops(ramp, n)
-                        } else {
-                            [val, val, val, 1.0]
-                        };
-                        composite_straight_rgba(dst.albedo.data_mut(), i * 4, c, cov, blend);
-                    }
-                    "height" => {
-                        dst.height[i] = blend.apply(dst.height[i], val, cov);
-                        if is_temp { dst.h_mask[i] = dst.h_mask[i].max(cov); }
-                    }
-                    "rough" | "roughness" => {
-                        dst.rough[i] = blend.apply(dst.rough[i], val, cov);
-                        if is_temp { dst.r_mask[i] = dst.r_mask[i].max(cov); }
-                    }
-                    "metallic" | "metal" => {
-                        dst.metallic[i] = blend.apply(dst.metallic[i], val, cov);
-                        if is_temp { dst.m_mask[i] = dst.m_mask[i].max(cov); }
-                    }
-                    "ao" => {
-                        dst.ao[i] = blend.apply(dst.ao[i], val, cov);
-                        if is_temp { dst.ao_mask[i] = dst.ao_mask[i].max(cov); }
-                    }
-                    "emissive" => {
-                        let c = if !ramp.is_empty() { eval_color_stops(ramp, n) } else { [val, val, val, 1.0] };
-                        dst.emissive[i][0] = blend.apply(dst.emissive[i][0], c[0], cov);
-                        dst.emissive[i][1] = blend.apply(dst.emissive[i][1], c[1], cov);
-                        dst.emissive[i][2] = blend.apply(dst.emissive[i][2], c[2], cov);
-                        if is_temp { dst.e_mask[i] = dst.e_mask[i].max(cov); }
-                    }
-                    _ => {
-                        let o = i * 4;
-                        let d = dst.albedo.data_mut();
-                        let da = d[o + 3] as f32 / 255.0;
-                        let (dr, dg, db) = if da > 1e-4 {
-                            (d[o] as f32 / 255.0 / da, d[o + 1] as f32 / 255.0 / da, d[o + 2] as f32 / 255.0 / da)
-                        } else { (1.0, 1.0, 1.0) };
-                        let na = blend.apply(da, val, cov).clamp(0.0, 1.0);
-                        let pm = to_premul_u8(dr, dg, db, na);
-                        d[o] = pm.red(); d[o + 1] = pm.green(); d[o + 2] = pm.blue(); d[o + 3] = pm.alpha();
-                    }
-                }
+                });
             }
         }
         self.dirty = true;
         Ok(())
     }
 
-    /// Evaluate a fast compiled per-pixel formula shader (`tex_expr`) across all pixels!
+    /// Evaluate a fast compiled per-pixel formula shader (`tex_expr`) across all pixels (multi-threaded at >=256px)!
     pub fn apply_expr(&mut self, channel: &str, expr_str: &str, blend: ScalarBlend, alpha: f32) -> Result<(), String> {
         let ast = compile_expr(expr_str)?;
         let ch = channel.trim().to_ascii_lowercase();
@@ -3060,82 +3138,124 @@ impl TexCanvas {
         let clip_clone = self.clip_stack.last().cloned();
         let clip_data = clip_clone.as_ref().map(|m| m.data());
         let is_temp = !self.layer_stack.is_empty();
+        let alpha_c = alpha.clamp(0.0, 1.0);
         let dst = self.active_layer_mut();
+        let threads = tex_threads(wu, hu);
+        let rows_per = (hu + threads - 1) / threads;
+        let ast_ref = &ast;
+        let ch_str = ch.as_str();
 
-        for py in 0..hu {
-            let v = (py as f32 + 0.5) / hf;
-            let row = py * wu;
-            for px in 0..wu {
-                let i = row + px;
-                let mut cov = alpha.clamp(0.0, 1.0);
-                if let Some(cd) = clip_data {
-                    cov *= cd[i] as f32 / 255.0;
-                    if cov <= 1e-4 {
-                        continue;
-                    }
-                }
-                let o = i * 4;
-                let ad = dst.albedo.data();
-                let da = ad[o + 3] as f32 / 255.0;
-                let (dr, dg, db) = if da > 1e-4 {
-                    (ad[o] as f32 / 255.0 / da, ad[o + 1] as f32 / 255.0 / da, ad[o + 2] as f32 / 255.0 / da)
-                } else { (0.0, 0.0, 0.0) };
+        // Split ALL channel slices into disjoint horizontal row bands so every thread reads & writes
+        // its own pixels with zero cloning, zero locks, and bit-for-bit identical output!
+        let ad_all = dst.albedo.data_mut();
+        let h_all = &mut dst.height[..];
+        let r_all = &mut dst.rough[..];
+        let m_all = &mut dst.metallic[..];
+        let ao_all = &mut dst.ao[..];
+        let em_all = &mut dst.emissive[..];
+        let hm_all = &mut dst.h_mask[..];
+        let rm_all = &mut dst.r_mask[..];
+        let mm_all = &mut dst.m_mask[..];
+        let aom_all = &mut dst.ao_mask[..];
+        let emm_all = &mut dst.e_mask[..];
 
-                let env = PixelEnv {
-                    u: (px as f32 + 0.5) / wf,
-                    v,
-                    x: px as f32 + 0.5,
-                    y: py as f32 + 0.5,
-                    w: wf,
-                    h: hf,
-                    r: dr, g: dg, b: db, a: da,
-                    height: dst.height[i],
-                    rough: dst.rough[i],
-                    metallic: dst.metallic[i],
-                    ao: dst.ao[i],
-                };
-                let res = eval_expr(&ast, &env);
-                match ch.as_str() {
-                    "albedo" | "color" => {
-                        let mut c = res.as_vec4();
-                        c[0] = c[0].clamp(0.0, 1.0);
-                        c[1] = c[1].clamp(0.0, 1.0);
-                        c[2] = c[2].clamp(0.0, 1.0);
-                        c[3] = c[3].clamp(0.0, 1.0);
-                        composite_straight_rgba(dst.albedo.data_mut(), o, c, cov, blend);
+        let mut ad_it = ad_all.chunks_mut(rows_per * wu * 4);
+        let mut h_it = h_all.chunks_mut(rows_per * wu);
+        let mut r_it = r_all.chunks_mut(rows_per * wu);
+        let mut m_it = m_all.chunks_mut(rows_per * wu);
+        let mut ao_it = ao_all.chunks_mut(rows_per * wu);
+        let mut em_it = em_all.chunks_mut(rows_per * wu);
+        let mut hm_it = hm_all.chunks_mut(rows_per * wu);
+        let mut rm_it = rm_all.chunks_mut(rows_per * wu);
+        let mut mm_it = mm_all.chunks_mut(rows_per * wu);
+        let mut aom_it = aom_all.chunks_mut(rows_per * wu);
+        let mut emm_it = emm_all.chunks_mut(rows_per * wu);
+
+        std::thread::scope(|sc| {
+            let mut band_i = 0usize;
+            while let (Some(ad_b), Some(h_b), Some(r_b), Some(m_b), Some(ao_b), Some(em_b), Some(hm_b), Some(rm_b), Some(mm_b), Some(aom_b), Some(emm_b)) = (
+                ad_it.next(), h_it.next(), r_it.next(), m_it.next(), ao_it.next(), em_it.next(),
+                hm_it.next(), rm_it.next(), mm_it.next(), aom_it.next(), emm_it.next(),
+            ) {
+                let y0 = band_i * rows_per;
+                let band_h = h_b.len() / wu;
+                band_i += 1;
+                sc.spawn(move || {
+                    for ly in 0..band_h {
+                        let py = y0 + ly;
+                        let v = (py as f32 + 0.5) / hf;
+                        let g_row = py * wu;
+                        let l_row = ly * wu;
+                        for px in 0..wu {
+                            let li = l_row + px;
+                            let mut cov = alpha_c;
+                            if let Some(cd) = clip_data {
+                                cov *= cd[g_row + px] as f32 / 255.0;
+                                if cov <= 1e-4 { continue; }
+                            }
+                            let o = li * 4;
+                            let da = ad_b[o + 3] as f32 / 255.0;
+                            let (dr, dg, db) = if da > 1e-4 {
+                                (ad_b[o] as f32 / 255.0 / da, ad_b[o + 1] as f32 / 255.0 / da, ad_b[o + 2] as f32 / 255.0 / da)
+                            } else { (0.0, 0.0, 0.0) };
+
+                            let env = PixelEnv {
+                                u: (px as f32 + 0.5) / wf,
+                                v,
+                                x: px as f32 + 0.5,
+                                y: py as f32 + 0.5,
+                                w: wf,
+                                h: hf,
+                                r: dr, g: dg, b: db, a: da,
+                                height: h_b[li],
+                                rough: r_b[li],
+                                metallic: m_b[li],
+                                ao: ao_b[li],
+                            };
+                            let res = eval_expr(ast_ref, &env);
+                            match ch_str {
+                                "albedo" | "color" => {
+                                    let mut c = res.as_vec4();
+                                    c[0] = c[0].clamp(0.0, 1.0);
+                                    c[1] = c[1].clamp(0.0, 1.0);
+                                    c[2] = c[2].clamp(0.0, 1.0);
+                                    c[3] = c[3].clamp(0.0, 1.0);
+                                    composite_straight_rgba(ad_b, o, c, cov, blend);
+                                }
+                                "height" => {
+                                    h_b[li] = blend.apply(h_b[li], res.as_f32().clamp(0.0, 1.0), cov);
+                                    if is_temp { hm_b[li] = hm_b[li].max(cov); }
+                                }
+                                "rough" | "roughness" => {
+                                    r_b[li] = blend.apply(r_b[li], res.as_f32().clamp(0.0, 1.0), cov);
+                                    if is_temp { rm_b[li] = rm_b[li].max(cov); }
+                                }
+                                "metallic" | "metal" => {
+                                    m_b[li] = blend.apply(m_b[li], res.as_f32().clamp(0.0, 1.0), cov);
+                                    if is_temp { mm_b[li] = mm_b[li].max(cov); }
+                                }
+                                "ao" => {
+                                    ao_b[li] = blend.apply(ao_b[li], res.as_f32().clamp(0.0, 1.0), cov);
+                                    if is_temp { aom_b[li] = aom_b[li].max(cov); }
+                                }
+                                "emissive" => {
+                                    let c = res.as_vec4();
+                                    em_b[li][0] = blend.apply(em_b[li][0], c[0].max(0.0), cov);
+                                    em_b[li][1] = blend.apply(em_b[li][1], c[1].max(0.0), cov);
+                                    em_b[li][2] = blend.apply(em_b[li][2], c[2].max(0.0), cov);
+                                    if is_temp { emm_b[li] = emm_b[li].max(cov); }
+                                }
+                                _ => {
+                                    let na = blend.apply(da, res.as_f32().clamp(0.0, 1.0), cov).clamp(0.0, 1.0);
+                                    let pm = to_premul_u8(dr, dg, db, na);
+                                    ad_b[o] = pm.red(); ad_b[o + 1] = pm.green(); ad_b[o + 2] = pm.blue(); ad_b[o + 3] = pm.alpha();
+                                }
+                            }
+                        }
                     }
-                    "height" => {
-                        dst.height[i] = blend.apply(dst.height[i], res.as_f32().clamp(0.0, 1.0), cov);
-                        if is_temp { dst.h_mask[i] = dst.h_mask[i].max(cov); }
-                    }
-                    "rough" | "roughness" => {
-                        dst.rough[i] = blend.apply(dst.rough[i], res.as_f32().clamp(0.0, 1.0), cov);
-                        if is_temp { dst.r_mask[i] = dst.r_mask[i].max(cov); }
-                    }
-                    "metallic" | "metal" => {
-                        dst.metallic[i] = blend.apply(dst.metallic[i], res.as_f32().clamp(0.0, 1.0), cov);
-                        if is_temp { dst.m_mask[i] = dst.m_mask[i].max(cov); }
-                    }
-                    "ao" => {
-                        dst.ao[i] = blend.apply(dst.ao[i], res.as_f32().clamp(0.0, 1.0), cov);
-                        if is_temp { dst.ao_mask[i] = dst.ao_mask[i].max(cov); }
-                    }
-                    "emissive" => {
-                        let c = res.as_vec4();
-                        dst.emissive[i][0] = blend.apply(dst.emissive[i][0], c[0].max(0.0), cov);
-                        dst.emissive[i][1] = blend.apply(dst.emissive[i][1], c[1].max(0.0), cov);
-                        dst.emissive[i][2] = blend.apply(dst.emissive[i][2], c[2].max(0.0), cov);
-                        if is_temp { dst.e_mask[i] = dst.e_mask[i].max(cov); }
-                    }
-                    _ => {
-                        let na = blend.apply(da, res.as_f32().clamp(0.0, 1.0), cov).clamp(0.0, 1.0);
-                        let pm = to_premul_u8(dr, dg, db, na);
-                        let d = dst.albedo.data_mut();
-                        d[o] = pm.red(); d[o + 1] = pm.green(); d[o + 2] = pm.blue(); d[o + 3] = pm.alpha();
-                    }
-                }
+                });
             }
-        }
+        });
         self.dirty = true;
         Ok(())
     }
@@ -3550,7 +3670,9 @@ impl TexCanvas {
         Ok(drawn)
     }
 
-    /// Bake synchronized PBR maps: Normal (periodic 3x3 Scharr, OpenGL/DirectX), AO, ORM, Emissive!
+    /// Bake synchronized PBR maps: Normal (periodic 3x3 Scharr, OpenGL/DirectX), AO, ORM, Emissive,
+    /// with AAA cutout alpha-bleed edge padding (eliminates bilinear/mipmap dark halos & cliff normals!)
+    /// and multi-threaded row-band execution for fast 1K/2K textures.
     #[allow(clippy::too_many_arguments)]
     pub fn bake(
         &mut self,
@@ -3561,19 +3683,21 @@ impl TexCanvas {
         ao_radius: u32,
         ao_to_albedo: f32,
         micro_grain: f32,
+        alpha_bleed: u32,
     ) {
         let w = self.width as usize;
         let h = self.height as usize;
         let n = w * h;
         let tile = self.tile;
         let prev_format = self.normal_format;
-        self.normal_strength = normal_strength.clamp(0.0, 12.0);
+        self.normal_strength = if normal_strength.is_finite() { normal_strength.clamp(0.0, 12.0) } else { 2.5 };
         self.normal_format = normal_format;
         self.last_smooth_height = smooth_height_passes;
-        self.last_ao_strength = ao_strength;
+        self.last_ao_strength = if ao_strength.is_finite() { ao_strength } else { 0.55 };
         self.last_ao_radius = ao_radius;
-        self.last_ao_to_albedo = ao_to_albedo;
-        self.last_micro_grain = micro_grain;
+        self.last_ao_to_albedo = if ao_to_albedo.is_finite() { ao_to_albedo } else { 0.0 };
+        self.last_micro_grain = if micro_grain.is_finite() { micro_grain } else { 0.0 };
+        self.last_alpha_bleed = alpha_bleed.min(32);
 
         // Flatten any unclosed temporary layers cleanly onto a working composite so nothing is silently lost!
         let flat_layer: TexLayer = if self.layer_stack.is_empty() {
@@ -3602,43 +3726,77 @@ impl TexCanvas {
             acc
         };
 
-        // 1) Prepare height buffer (optional micro-grain + periodic 1-2-1 binomial smoothing!)
+        let src_a = flat_layer.albedo.data();
+        let has_alpha_pre = src_a.chunks_exact(4).any(|px| px[3] < 250);
+        let threads = tex_threads(w, h);
+        let rows_per = (h + threads - 1) / threads;
+
+        // 1) Prepare height buffer (optional BFS alpha-edge height dilation -> micro-grain -> binomial smoothing!)
         let mut h_buf = flat_layer.height.clone();
-        if micro_grain > 1e-4 {
-            for py in 0..h {
-                let vv = (py as f32 + 0.5) / h as f32;
-                for px in 0..w {
-                    let uu = (px as f32 + 0.5) / w as f32;
-                    let g = (fbm_tile(uu, vv, 24.0, 3, 9137) - 0.5) * micro_grain;
-                    h_buf[py * w + px] = (h_buf[py * w + px] + g).clamp(0.0, 1.0);
-                }
-            }
+        if has_alpha_pre && self.last_alpha_bleed > 0 {
+            let h_passes = self.last_alpha_bleed.max(ao_radius.min(24)).min(32);
+            dilate_height_into_alpha(&mut h_buf, src_a, w, h, tile, h_passes);
         }
-        let mut h_tmp = vec![0.0f32; n];
-        for _ in 0..smooth_height_passes.min(8) {
-            for py in 0..h {
-                let ym = sample_idx(py as isize - 1, h, tile);
-                let yp = sample_idx(py as isize + 1, h, tile);
-                for px in 0..w {
-                    let xm = sample_idx(px as isize - 1, w, tile);
-                    let xp = sample_idx(px as isize + 1, w, tile);
-                    h_tmp[py * w + px] = (h_buf[ym * w + xm]
-                        + 2.0 * h_buf[ym * w + px]
-                        + h_buf[ym * w + xp]
-                        + 2.0 * h_buf[py * w + xm]
-                        + 4.0 * h_buf[py * w + px]
-                        + 2.0 * h_buf[py * w + xp]
-                        + h_buf[yp * w + xm]
-                        + 2.0 * h_buf[yp * w + px]
-                        + h_buf[yp * w + xp])
-                        / 16.0;
+        if self.last_micro_grain > 1e-4 {
+            let mg = self.last_micro_grain;
+            std::thread::scope(|sc| {
+                for (band_i, band) in h_buf.chunks_mut(rows_per * w).enumerate() {
+                    let y0 = band_i * rows_per;
+                    let band_h = band.len() / w;
+                    sc.spawn(move || {
+                        for ly in 0..band_h {
+                            let py = y0 + ly;
+                            let vv = (py as f32 + 0.5) / h as f32;
+                            let l_row = ly * w;
+                            for px in 0..w {
+                                let uu = (px as f32 + 0.5) / w as f32;
+                                let g = (fbm_tile(uu, vv, 24.0, 3, 9137) - 0.5) * mg;
+                                band[l_row + px] = (band[l_row + px] + g).clamp(0.0, 1.0);
+                            }
+                        }
+                    });
                 }
+            });
+        }
+        let sp = smooth_height_passes.min(8);
+        if sp > 0 {
+            let mut h_tmp = vec![0.0f32; n];
+            for _ in 0..sp {
+                let hb_ref: &[f32] = &h_buf;
+                std::thread::scope(|sc| {
+                    for (band_i, band) in h_tmp.chunks_mut(rows_per * w).enumerate() {
+                        let y0 = band_i * rows_per;
+                        let band_h = band.len() / w;
+                        sc.spawn(move || {
+                            for ly in 0..band_h {
+                                let py = y0 + ly;
+                                let ym = sample_idx(py as isize - 1, h, tile);
+                                let yp = sample_idx(py as isize + 1, h, tile);
+                                let l_row = ly * w;
+                                for px in 0..w {
+                                    let xm = sample_idx(px as isize - 1, w, tile);
+                                    let xp = sample_idx(px as isize + 1, w, tile);
+                                    band[l_row + px] = (hb_ref[ym * w + xm]
+                                        + 2.0 * hb_ref[ym * w + px]
+                                        + hb_ref[ym * w + xp]
+                                        + 2.0 * hb_ref[py * w + xm]
+                                        + 4.0 * hb_ref[py * w + px]
+                                        + 2.0 * hb_ref[py * w + xp]
+                                        + hb_ref[yp * w + xm]
+                                        + 2.0 * hb_ref[yp * w + px]
+                                        + hb_ref[yp * w + xp])
+                                        / 16.0;
+                                }
+                            }
+                        });
+                    }
+                });
+                std::mem::swap(&mut h_buf, &mut h_tmp);
             }
-            std::mem::swap(&mut h_buf, &mut h_tmp);
         }
         self.baked_height = h_buf;
 
-        // 2) Multi-radius 8-direction Height-to-AO (crevice occlusion!)
+        // 2) Multi-radius 8-direction Height-to-AO (multi-threaded!)
         let mut ao_buf = flat_layer.ao.clone();
         if ao_strength > 1e-4 && ao_radius > 0 {
             let dirs: [(f32, f32); 8] = [
@@ -3648,29 +3806,41 @@ impl TexCanvas {
             let r_max = ao_radius.clamp(1, 24) as f32;
             let radii = [r_max * 0.35, r_max * 0.7, r_max];
             let ao_s = ao_strength.clamp(0.0, 2.0);
-            for py in 0..h {
-                for px in 0..w {
-                    let idx = py * w + px;
-                    let hc = self.baked_height[idx];
-                    let mut occ = 0.0f32;
-                    for &rad in &radii {
-                        for &(dx, dy) in &dirs {
-                            let sx = sample_idx((px as f32 + dx * rad).round() as isize, w, tile);
-                            let sy = sample_idx((py as f32 + dy * rad).round() as isize, h, tile);
-                            let dh = self.baked_height[sy * w + sx] - hc;
-                            if dh > 0.0 {
-                                occ += (dh * 2.2).min(1.0);
+            let hb_ref: &[f32] = &self.baked_height;
+            std::thread::scope(|sc| {
+                for (band_i, band) in ao_buf.chunks_mut(rows_per * w).enumerate() {
+                    let y0 = band_i * rows_per;
+                    let band_h = band.len() / w;
+                    sc.spawn(move || {
+                        for ly in 0..band_h {
+                            let py = y0 + ly;
+                            let g_row = py * w;
+                            let l_row = ly * w;
+                            for px in 0..w {
+                                let hc = hb_ref[g_row + px];
+                                let mut occ = 0.0f32;
+                                for &rad in &radii {
+                                    for &(dx, dy) in &dirs {
+                                        let sx = sample_idx((px as f32 + dx * rad).round() as isize, w, tile);
+                                        let sy = sample_idx((py as f32 + dy * rad).round() as isize, h, tile);
+                                        let dh = hb_ref[sy * w + sx] - hc;
+                                        if dh > 0.0 {
+                                            occ += (dh * 2.2).min(1.0);
+                                        }
+                                    }
+                                }
+                                let derived = (1.0 - (occ / 24.0) * ao_s).clamp(0.18, 1.0);
+                                let li = l_row + px;
+                                band[li] = (band[li] * derived).clamp(0.1, 1.0);
                             }
                         }
-                    }
-                    let derived = (1.0 - (occ / 24.0) * ao_s).clamp(0.18, 1.0);
-                    ao_buf[idx] = (ao_buf[idx] * derived).clamp(0.1, 1.0);
+                    });
                 }
-            }
+            });
         }
         self.baked_ao = ao_buf;
 
-        // 3) Periodic 3x3 Scharr Normal Map (preserve externally loaded normal map unless recomputed!)
+        // 3) Periodic 3x3 Scharr Normal Map (multi-threaded!)
         if self.has_external_normal {
             if prev_format != self.normal_format && self.baked_normal.len() == n * 4 {
                 self.baked_normal = flip_normal_y(&self.baked_normal);
@@ -3683,79 +3853,119 @@ impl TexCanvas {
             };
             let mut n_rgba = vec![0u8; n * 4];
             let mut n_xyz = vec![[0.0f32, 0.0, 1.0]; n];
-            for py in 0..h {
-                let ym = sample_idx(py as isize - 1, h, tile);
-                let yp = sample_idx(py as isize + 1, h, tile);
-                for px in 0..w {
-                    let xm = sample_idx(px as isize - 1, w, tile);
-                    let xp = sample_idx(px as isize + 1, w, tile);
-                    let hb = &self.baked_height;
-                    let gx = (-3.0 * hb[ym * w + xm] + 3.0 * hb[ym * w + xp]
-                        - 10.0 * hb[py * w + xm] + 10.0 * hb[py * w + xp]
-                        - 3.0 * hb[yp * w + xm] + 3.0 * hb[yp * w + xp])
-                        / 32.0;
-                    let gy = (-3.0 * hb[ym * w + xm] - 10.0 * hb[ym * w + px] - 3.0 * hb[ym * w + xp]
-                        + 3.0 * hb[yp * w + xm] + 10.0 * hb[yp * w + px] + 3.0 * hb[yp * w + xp])
-                        / 32.0;
-                    let nx = -gx * scale;
-                    let ny_gl = gy * scale;
-                    let nz = 1.0f32;
-                    let inv = 1.0 / (nx * nx + ny_gl * ny_gl + nz * nz).sqrt();
-                    let idx = py * w + px;
-                    n_xyz[idx] = [nx * inv, -gy * scale * inv, nz * inv];
-                    let o = idx * 4;
-                    n_rgba[o] = ((nx * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    n_rgba[o + 1] = ((ny_gl * flip_y * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    n_rgba[o + 2] = ((nz * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    n_rgba[o + 3] = 255;
+            let hb_ref: &[f32] = &self.baked_height;
+            std::thread::scope(|sc| {
+                for (band_i, (nr_b, nx_b)) in n_rgba.chunks_mut(rows_per * w * 4).zip(n_xyz.chunks_mut(rows_per * w)).enumerate() {
+                    let y0 = band_i * rows_per;
+                    let band_h = nx_b.len() / w;
+                    sc.spawn(move || {
+                        for ly in 0..band_h {
+                            let py = y0 + ly;
+                            let ym = sample_idx(py as isize - 1, h, tile);
+                            let yp = sample_idx(py as isize + 1, h, tile);
+                            let l_row = ly * w;
+                            for px in 0..w {
+                                let xm = sample_idx(px as isize - 1, w, tile);
+                                let xp = sample_idx(px as isize + 1, w, tile);
+                                let gx = (-3.0 * hb_ref[ym * w + xm] + 3.0 * hb_ref[ym * w + xp]
+                                    - 10.0 * hb_ref[py * w + xm] + 10.0 * hb_ref[py * w + xp]
+                                    - 3.0 * hb_ref[yp * w + xm] + 3.0 * hb_ref[yp * w + xp])
+                                    / 32.0;
+                                let gy = (-3.0 * hb_ref[ym * w + xm] - 10.0 * hb_ref[ym * w + px] - 3.0 * hb_ref[ym * w + xp]
+                                    + 3.0 * hb_ref[yp * w + xm] + 10.0 * hb_ref[yp * w + px] + 3.0 * hb_ref[yp * w + xp])
+                                    / 32.0;
+                                let nx = -gx * scale;
+                                let ny_gl = gy * scale;
+                                let nz = 1.0f32;
+                                let inv = 1.0 / (nx * nx + ny_gl * ny_gl + nz * nz).sqrt();
+                                let li = l_row + px;
+                                nx_b[li] = [nx * inv, -gy * scale * inv, nz * inv];
+                                let o = li * 4;
+                                nr_b[o] = ((nx * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                nr_b[o + 1] = ((ny_gl * flip_y * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                nr_b[o + 2] = ((nz * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                nr_b[o + 3] = 255;
+                            }
+                        }
+                    });
                 }
-            }
+            });
             self.baked_normal = n_rgba;
             self.baked_normal_xyz = n_xyz;
         }
 
-        // 4) Unpremultiply Albedo (optionally multiplying subtle AO into Albedo) + ORM + Emissive
-        let src_a = flat_layer.albedo.data();
+        // 4) Unpremultiply Albedo (optionally multiplying subtle AO into Albedo) + ORM + Emissive (multi-threaded!)
         let mut out_a = vec![0u8; n * 4];
         let mut out_orm = vec![255u8; n * 4];
         let mut out_em = vec![0u8; n * 4];
-        let mut has_em = false;
-        let mut has_alpha = false;
+        let has_em_atom = std::sync::atomic::AtomicBool::new(false);
+        let has_alpha_atom = std::sync::atomic::AtomicBool::new(false);
         let ao_mix = ao_to_albedo.clamp(0.0, 1.0);
+        let ao_ref: &[f32] = &self.baked_ao;
+        let rough_ref: &[f32] = &flat_layer.rough;
+        let metal_ref: &[f32] = &flat_layer.metallic;
+        let em_ref: &[[f32; 3]] = &flat_layer.emissive;
 
-        for i in 0..n {
-            let o = i * 4;
-            let a = src_a[o + 3];
-            if a < 250 { has_alpha = true; }
-            let ao = self.baked_ao[i];
-            let ao_mul = 1.0 - ao_mix + ao_mix * ao;
-            if a > 0 {
-                let inv_a = 255.0 / a as f32;
-                out_a[o] = ((src_a[o] as f32 * inv_a) * ao_mul).round().clamp(0.0, 255.0) as u8;
-                out_a[o + 1] = ((src_a[o + 1] as f32 * inv_a) * ao_mul).round().clamp(0.0, 255.0) as u8;
-                out_a[o + 2] = ((src_a[o + 2] as f32 * inv_a) * ao_mul).round().clamp(0.0, 255.0) as u8;
-                out_a[o + 3] = a;
-            }
-            let r_u8 = (flat_layer.rough[i].clamp(0.04, 1.0) * 255.0 + 0.5) as u8;
-            let m_u8 = (flat_layer.metallic[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out_orm[o] = (ao * 255.0 + 0.5) as u8;
-            out_orm[o + 1] = r_u8;
-            out_orm[o + 2] = m_u8;
-            out_orm[o + 3] = 255;
+        std::thread::scope(|sc| {
+            let mut oa_it = out_a.chunks_mut(rows_per * w * 4);
+            let mut orm_it = out_orm.chunks_mut(rows_per * w * 4);
+            let mut oem_it = out_em.chunks_mut(rows_per * w * 4);
+            let mut band_i = 0usize;
+            while let (Some(oa_b), Some(orm_b), Some(oem_b)) = (oa_it.next(), orm_it.next(), oem_it.next()) {
+                let y0 = band_i * rows_per;
+                let band_px = oa_b.len() / 4;
+                let g0 = y0 * w;
+                band_i += 1;
+                let has_em_r = &has_em_atom;
+                let has_al_r = &has_alpha_atom;
+                sc.spawn(move || {
+                    let mut loc_em = false;
+                    let mut loc_al = false;
+                    for li in 0..band_px {
+                        let gi = g0 + li;
+                        let go = gi * 4;
+                        let lo = li * 4;
+                        let a = src_a[go + 3];
+                        if a < 250 { loc_al = true; }
+                        let ao = ao_ref[gi];
+                        let ao_mul = 1.0 - ao_mix + ao_mix * ao;
+                        if a > 0 {
+                            let inv_a = 255.0 / a as f32;
+                            oa_b[lo] = ((src_a[go] as f32 * inv_a) * ao_mul).round().clamp(0.0, 255.0) as u8;
+                            oa_b[lo + 1] = ((src_a[go + 1] as f32 * inv_a) * ao_mul).round().clamp(0.0, 255.0) as u8;
+                            oa_b[lo + 2] = ((src_a[go + 2] as f32 * inv_a) * ao_mul).round().clamp(0.0, 255.0) as u8;
+                            oa_b[lo + 3] = a;
+                        }
+                        let r_u8 = (rough_ref[gi].clamp(0.04, 1.0) * 255.0 + 0.5) as u8;
+                        let m_u8 = (metal_ref[gi].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        orm_b[lo] = (ao * 255.0 + 0.5) as u8;
+                        orm_b[lo + 1] = r_u8;
+                        orm_b[lo + 2] = m_u8;
+                        orm_b[lo + 3] = 255;
 
-            let em = flat_layer.emissive[i];
-            if em[0] > 0.005 || em[1] > 0.005 || em[2] > 0.005 {
-                has_em = true;
+                        let em = em_ref[gi];
+                        if em[0] > 0.005 || em[1] > 0.005 || em[2] > 0.005 {
+                            loc_em = true;
+                        }
+                        oem_b[lo] = (em[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        oem_b[lo + 1] = (em[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        oem_b[lo + 2] = (em[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        oem_b[lo + 3] = 255;
+                    }
+                    if loc_em { has_em_r.store(true, std::sync::atomic::Ordering::Relaxed); }
+                    if loc_al { has_al_r.store(true, std::sync::atomic::Ordering::Relaxed); }
+                });
             }
-            out_em[o] = (em[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out_em[o + 1] = (em[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out_em[o + 2] = (em[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out_em[o + 3] = 255;
+        });
+
+        let has_alpha = has_alpha_atom.load(std::sync::atomic::Ordering::Relaxed);
+        if has_alpha && self.last_alpha_bleed > 0 {
+            dilate_rgb_into_alpha(&mut out_a, w, h, tile, self.last_alpha_bleed);
         }
         self.baked_albedo = out_a;
         self.baked_orm = out_orm;
         self.baked_emissive = out_em;
-        self.has_emissive = has_em;
+        self.has_emissive = has_em_atom.load(std::sync::atomic::Ordering::Relaxed);
         self.has_alpha = has_alpha;
 
         // 5) Compute objective edge-to-edge seam continuity score (0 = mathematically seamless!)
@@ -3794,6 +4004,7 @@ impl TexCanvas {
             self.last_ao_radius,
             self.last_ao_to_albedo,
             self.last_micro_grain,
+            self.last_alpha_bleed,
         );
     }
 
@@ -3857,59 +4068,78 @@ impl TexCanvas {
         };
 
         let mut out = vec![255u8; w * h * 4];
-        for py in 0..h {
-            let dy = ly0 - py as f32;
-            let dy2 = dy * dy;
-            let sy = if tile_2x2 { (py * 2) % h } else { py };
-            for px in 0..w {
-                let sx = if tile_2x2 { (px * 2) % w } else { px };
-                let s_idx = sy * w + sx;
-                let o = s_idx * 4;
-                let d_o = (py * w + px) * 4;
-                let [nx, ny, nz] = self.baked_normal_xyz[s_idx];
-                let dx = lx0 - px as f32;
-                let dist2 = dx * dx + dy2 + lz * lz;
-                let inv_d = 1.0 / dist2.sqrt();
-                let lx = dx * inv_d;
-                let ly = dy * inv_d;
-                let lzn = lz * inv_d;
-                let ndotl = (nx * lx + ny * ly + nz * lzn).max(0.0);
-                let atten = 1.32 / (1.0 + dist2 * att_k * (512.0 / w.max(1) as f32).powi(2));
+        let threads = tex_threads(w, h);
+        let rows_per = (h + threads - 1) / threads;
+        let nrm_ref: &[[f32; 3]] = &self.baked_normal_xyz;
+        let alb_ref: &[u8] = &self.baked_albedo;
+        let ao_ref: &[f32] = &self.baked_ao;
+        let rough_ref: &[f32] = &self.base.rough;
+        let metal_ref: &[f32] = &self.base.metallic;
+        let em_ref: &[[f32; 3]] = &self.base.emissive;
+        let att_scale = att_k * (512.0 / w.max(1) as f32).powi(2);
 
-                let hx = lx;
-                let hy = ly;
-                let hz = lzn + 1.0;
-                let inv_h = 1.0 / (hx * hx + hy * hy + hz * hz).sqrt();
-                let ndoth = ((nx * hx + ny * hy + nz * hz) * inv_h).max(0.0);
-                let rough = self.base.rough[s_idx].clamp(0.05, 0.99);
-                let metal = self.base.metallic[s_idx].clamp(0.0, 1.0);
-                let spec_p = 10.0 + (1.0 - rough) * (1.0 - rough) * 72.0;
-                let spec = spec_mul * (1.02 - rough) * (1.0 + metal * 1.4) * ndoth.powf(spec_p) * atten;
+        std::thread::scope(|sc| {
+            for (band_i, band) in out.chunks_mut(rows_per * w * 4).enumerate() {
+                let y0 = band_i * rows_per;
+                let band_h = band.len() / (w * 4);
+                sc.spawn(move || {
+                    for ly in 0..band_h {
+                        let py = y0 + ly;
+                        let dy = ly0 - py as f32;
+                        let dy2 = dy * dy;
+                        let sy = if tile_2x2 { (py * 2) % h } else { py };
+                        let l_row = ly * w;
+                        for px in 0..w {
+                            let sx = if tile_2x2 { (px * 2) % w } else { px };
+                            let s_idx = sy * w + sx;
+                            let o = s_idx * 4;
+                            let d_o = (l_row + px) * 4;
+                            let [nx, ny, nz] = nrm_ref[s_idx];
+                            let dx = lx0 - px as f32;
+                            let dist2 = dx * dx + dy2 + lz * lz;
+                            let inv_d = 1.0 / dist2.sqrt();
+                            let lx = dx * inv_d;
+                            let ly_v = dy * inv_d;
+                            let lzn = lz * inv_d;
+                            let ndotl = (nx * lx + ny * ly_v + nz * lzn).max(0.0);
+                            let atten = 1.32 / (1.0 + dist2 * att_scale);
 
-                let ao = (0.30 + 0.70 * self.baked_ao[s_idx]).clamp(0.2, 1.0);
-                let fill = (nx * -0.5 + ny * 0.65 + nz * 0.55).max(0.0) * 0.25 * ao;
-                let diff = ndotl * atten * (0.38 + 0.62 * ao) * (1.0 - metal * 0.65);
+                            let hx = lx;
+                            let hy = ly_v;
+                            let hz = lzn + 1.0;
+                            let inv_h = 1.0 / (hx * hx + hy * hy + hz * hz).sqrt();
+                            let ndoth = ((nx * hx + ny * hy + nz * hz) * inv_h).max(0.0);
+                            let rough = rough_ref[s_idx].clamp(0.05, 0.99);
+                            let metal = metal_ref[s_idx].clamp(0.0, 1.0);
+                            let spec_p = 10.0 + (1.0 - rough) * (1.0 - rough) * 72.0;
+                            let spec = spec_mul * (1.02 - rough) * (1.0 + metal * 1.4) * ndoth.powf(spec_p) * atten;
 
-                let ar = self.baked_albedo[o] as f32;
-                let ag = self.baked_albedo[o + 1] as f32;
-                let ab = self.baked_albedo[o + 2] as f32;
-                let aa = self.baked_albedo[o + 3] as f32 / 255.0;
-                let sr = ar * metal + 255.0 * (1.0 - metal);
-                let sg = ag * metal + 255.0 * (1.0 - metal);
-                let sb = ab * metal + 255.0 * (1.0 - metal);
-                let em = self.base.emissive[s_idx];
+                            let ao = (0.30 + 0.70 * ao_ref[s_idx]).clamp(0.2, 1.0);
+                            let fill = (nx * -0.5 + ny * 0.65 + nz * 0.55).max(0.0) * 0.25 * ao;
+                            let diff = ndotl * atten * (0.38 + 0.62 * ao) * (1.0 - metal * 0.65);
 
-                let r = soft_clip(ar * (amb[0] * ao + l_col[0] * diff + fill_col[0] * fill) + sr * l_col[0] * spec + em[0] * 255.0);
-                let g = soft_clip(ag * (amb[1] * ao + l_col[1] * diff + fill_col[1] * fill) + sg * l_col[1] * spec + em[1] * 255.0);
-                let b = soft_clip(ab * (amb[2] * ao + l_col[2] * diff + fill_col[2] * fill) + sb * l_col[2] * spec + em[2] * 255.0);
-                // Checkerboard behind alpha for transparent decals/sprites
-                let chk = if ((px >> 4) + (py >> 4)) & 1 == 0 { 42.0f32 } else { 58.0f32 };
-                out[d_o] = (r * aa + chk * (1.0 - aa)).clamp(0.0, 255.0) as u8;
-                out[d_o + 1] = (g * aa + chk * (1.0 - aa)).clamp(0.0, 255.0) as u8;
-                out[d_o + 2] = (b * aa + chk * (1.0 - aa)).clamp(0.0, 255.0) as u8;
-                out[d_o + 3] = 255;
+                            let ar = alb_ref[o] as f32;
+                            let ag = alb_ref[o + 1] as f32;
+                            let ab = alb_ref[o + 2] as f32;
+                            let aa = alb_ref[o + 3] as f32 / 255.0;
+                            let sr = ar * metal + 255.0 * (1.0 - metal);
+                            let sg = ag * metal + 255.0 * (1.0 - metal);
+                            let sb = ab * metal + 255.0 * (1.0 - metal);
+                            let em = em_ref[s_idx];
+
+                            let r = soft_clip(ar * (amb[0] * ao + l_col[0] * diff + fill_col[0] * fill) + sr * l_col[0] * spec + em[0] * 255.0);
+                            let g = soft_clip(ag * (amb[1] * ao + l_col[1] * diff + fill_col[1] * fill) + sg * l_col[1] * spec + em[1] * 255.0);
+                            let b = soft_clip(ab * (amb[2] * ao + l_col[2] * diff + fill_col[2] * fill) + sb * l_col[2] * spec + em[2] * 255.0);
+                            let chk = if ((px >> 4) + (py >> 4)) & 1 == 0 { 42.0f32 } else { 58.0f32 };
+                            band[d_o] = (r * aa + chk * (1.0 - aa)).clamp(0.0, 255.0) as u8;
+                            band[d_o + 1] = (g * aa + chk * (1.0 - aa)).clamp(0.0, 255.0) as u8;
+                            band[d_o + 2] = (b * aa + chk * (1.0 - aa)).clamp(0.0, 255.0) as u8;
+                            band[d_o + 3] = 255;
+                        }
+                    }
+                });
             }
-        }
+        });
         out
     }
 
@@ -4098,8 +4328,200 @@ impl TexCanvas {
 }
 
 // ============================================================================
-// 8. GEOMETRY, RESIZING, MINI-LABEL & UV WIREFRAME GUIDE HELPERS
+// 8. GEOMETRY, ALPHA-BLEED DILATION, RESIZING, MINI-LABEL & UV GUIDE HELPERS
 // ============================================================================
+
+#[inline]
+fn tex_threads(w: usize, h: usize) -> usize {
+    if w * h < 65_536 || h < 16 {
+        1
+    } else {
+        crate::math::worker_threads().min(16).min(h)
+    }
+}
+
+/// Fast BFS-frontier height dilation from interior opaque pixels (`alpha >= 240`, falling back to `>= 16`
+/// for soft translucent decals) across antialiased border & transparent pixels. Eliminates false 90-degree
+/// Scharr normal rims and AO halos along foliage cutout boundaries in O(border * passes) time!
+fn dilate_height_into_alpha(h_buf: &mut [f32], src_rgba: &[u8], w: usize, h: usize, tile: bool, passes: u32) {
+    let n = w * h;
+    let mut state = vec![0u8; n]; // 0 = empty, 1 = queued in frontier, 2 = valid
+    let mut valid_cnt = 0usize;
+    let thresh = if src_rgba.chunks_exact(4).any(|px| px[3] >= 240) { 240u8 } else { 16u8 };
+    for i in 0..n {
+        if src_rgba[i * 4 + 3] >= thresh {
+            state[i] = 2;
+            valid_cnt += 1;
+        }
+    }
+    if valid_cnt == 0 || valid_cnt == n {
+        return;
+    }
+    const OFFSETS: [(isize, isize, f32); 8] = [
+        (-1, 0, 2.0), (1, 0, 2.0), (0, -1, 2.0), (0, 1, 2.0),
+        (-1, -1, 1.0), (1, -1, 1.0), (-1, 1, 1.0), (1, 1, 1.0),
+    ];
+    let mut frontier: Vec<usize> = Vec::with_capacity((w + h) * 4);
+    for py in 0..h {
+        let row = py * w;
+        for px in 0..w {
+            let i = row + px;
+            if state[i] != 2 { continue; }
+            for &(dx, dy, _) in &OFFSETS {
+                let nx = px as isize + dx;
+                let ny = py as isize + dy;
+                if !tile && (nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize) { continue; }
+                let ni = sample_idx(ny, h, tile) * w + sample_idx(nx, w, tile);
+                if state[ni] == 0 {
+                    state[ni] = 1;
+                    frontier.push(ni);
+                }
+            }
+        }
+    }
+    let mut updates: Vec<(usize, f32)> = Vec::new();
+    let mut next_frontier: Vec<usize> = Vec::new();
+    for _ in 0..passes.min(32) {
+        if frontier.is_empty() { break; }
+        updates.clear();
+        next_frontier.clear();
+        for &i in &frontier {
+            let px = i % w;
+            let py = i / w;
+            let mut sum = 0.0f32;
+            let mut wsum = 0.0f32;
+            for &(dx, dy, wt) in &OFFSETS {
+                let nx = px as isize + dx;
+                let ny = py as isize + dy;
+                if !tile && (nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize) { continue; }
+                let ni = sample_idx(ny, h, tile) * w + sample_idx(nx, w, tile);
+                if state[ni] == 2 {
+                    sum += h_buf[ni] * wt;
+                    wsum += wt;
+                }
+            }
+            if wsum > 0.0 {
+                updates.push((i, sum / wsum));
+            }
+        }
+        for &(i, v) in &updates {
+            h_buf[i] = v;
+            state[i] = 2;
+        }
+        for &(i, _) in &updates {
+            let px = i % w;
+            let py = i / w;
+            for &(dx, dy, _) in &OFFSETS {
+                let nx = px as isize + dx;
+                let ny = py as isize + dy;
+                if !tile && (nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize) { continue; }
+                let ni = sample_idx(ny, h, tile) * w + sample_idx(nx, w, tile);
+                if state[ni] == 0 {
+                    state[ni] = 1;
+                    next_frontier.push(ni);
+                }
+            }
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
+    }
+}
+
+/// Fast BFS-frontier RGB edge bleeding from interior opaque pixels (`alpha >= 200`, falling back to `>= 16`)
+/// into transparent & AA border pixels while preserving original alpha intact! Eliminates dark bilinear/mipmap halos.
+fn dilate_rgb_into_alpha(rgba: &mut [u8], w: usize, h: usize, tile: bool, passes: u32) {
+    let n = w * h;
+    let mut state = vec![0u8; n];
+    let mut valid_cnt = 0usize;
+    let thresh = if rgba.chunks_exact(4).any(|px| px[3] >= 200) { 200u8 } else { 16u8 };
+    for i in 0..n {
+        if rgba[i * 4 + 3] >= thresh {
+            state[i] = 2;
+            valid_cnt += 1;
+        }
+    }
+    if valid_cnt == 0 || valid_cnt == n {
+        return;
+    }
+    const OFFSETS: [(isize, isize, f32); 8] = [
+        (-1, 0, 2.0), (1, 0, 2.0), (0, -1, 2.0), (0, 1, 2.0),
+        (-1, -1, 1.0), (1, -1, 1.0), (-1, 1, 1.0), (1, 1, 1.0),
+    ];
+    let mut frontier: Vec<usize> = Vec::with_capacity((w + h) * 4);
+    for py in 0..h {
+        let row = py * w;
+        for px in 0..w {
+            let i = row + px;
+            if state[i] != 2 { continue; }
+            for &(dx, dy, _) in &OFFSETS {
+                let nx = px as isize + dx;
+                let ny = py as isize + dy;
+                if !tile && (nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize) { continue; }
+                let ni = sample_idx(ny, h, tile) * w + sample_idx(nx, w, tile);
+                if state[ni] == 0 {
+                    state[ni] = 1;
+                    frontier.push(ni);
+                }
+            }
+        }
+    }
+    let mut updates: Vec<(usize, [u8; 3])> = Vec::new();
+    let mut next_frontier: Vec<usize> = Vec::new();
+    for _ in 0..passes.min(32) {
+        if frontier.is_empty() { break; }
+        updates.clear();
+        next_frontier.clear();
+        for &i in &frontier {
+            let px = i % w;
+            let py = i / w;
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            let mut wsum = 0.0f32;
+            for &(dx, dy, wt) in &OFFSETS {
+                let nx = px as isize + dx;
+                let ny = py as isize + dy;
+                if !tile && (nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize) { continue; }
+                let ni = sample_idx(ny, h, tile) * w + sample_idx(nx, w, tile);
+                if state[ni] == 2 {
+                    let no = ni * 4;
+                    sr += rgba[no] as f32 * wt;
+                    sg += rgba[no + 1] as f32 * wt;
+                    sb += rgba[no + 2] as f32 * wt;
+                    wsum += wt;
+                }
+            }
+            if wsum > 0.0 {
+                updates.push((i, [
+                    (sr / wsum).round().clamp(0.0, 255.0) as u8,
+                    (sg / wsum).round().clamp(0.0, 255.0) as u8,
+                    (sb / wsum).round().clamp(0.0, 255.0) as u8,
+                ]));
+            }
+        }
+        for &(i, rgb) in &updates {
+            let o = i * 4;
+            rgba[o] = rgb[0];
+            rgba[o + 1] = rgb[1];
+            rgba[o + 2] = rgb[2];
+            state[i] = 2;
+        }
+        for &(i, _) in &updates {
+            let px = i % w;
+            let py = i / w;
+            for &(dx, dy, _) in &OFFSETS {
+                let nx = px as isize + dx;
+                let ny = py as isize + dy;
+                if !tile && (nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize) { continue; }
+                let ni = sample_idx(ny, h, tile) * w + sample_idx(nx, w, tile);
+                if state[ni] == 0 {
+                    state[ni] = 1;
+                    next_frontier.push(ni);
+                }
+            }
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
+    }
+}
 
 pub fn poly_to_path(pts: &[[f32; 2]]) -> Result<SkPath, String> {
     if pts.len() < 3 {
@@ -4281,9 +4703,7 @@ pub fn render_uv_guide(mesh: &Mesh, size: u32) -> Result<(u32, u32, Vec<u8>), St
     let est = Stroke { width: 1.1, ..Stroke::default() };
     let mut pb = PathBuilder::new();
     for &[ia, ib, ic] in &mesh.indices {
-        let a = mesh.uvs[ia as usize];
-        let b = mesh.uvs[ib as usize];
-        let c = mesh.uvs[ic as usize];
+        let [a, b, c] = mesh.tri_uvs(ia, ib, ic);
         // Coherent per-triangle tile shift (never wraps individual vertices across opposite borders!)
         let min_u = a[0].min(b[0]).min(c[0]).floor();
         let min_v = a[1].min(b[1]).min(c[1]).floor();

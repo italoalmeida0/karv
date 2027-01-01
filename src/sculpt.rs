@@ -1253,7 +1253,7 @@ pub fn symmetrize_mesh(mesh: &mut Mesh, axis: char) {
         let mut pts = [mesh.positions[ia as usize], mesh.positions[ib as usize], mesh.positions[ic as usize]];
         let cols = [mesh.colors[ia as usize], mesh.colors[ib as usize], mesh.colors[ic as usize]];
         let uvs = if has_uv {
-            [mesh.uvs[ia as usize], mesh.uvs[ib as usize], mesh.uvs[ic as usize]]
+            mesh.tri_uvs(ia, ib, ic)
         } else {
             [[0.0, 0.0]; 3]
         };

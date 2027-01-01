@@ -1289,4 +1289,275 @@ mod tests {
         })).unwrap();
         assert_eq!(py_ok.json["ok"], json!(true));
     }
+
+    #[test]
+    fn test_foliage_card_and_parametric_tube_loft_uvs() {
+        let mut st = test_state("foliage_card_uv");
+        // 1) Curved foliage card (axes: z, y, -y) -> smooth, double_sided, exact [0..1]^2 UVs
+        engine::execute(&mut st, &json!({
+            "cmd": "card", "name": "frond", "width": 0.4, "length": 0.8,
+            "segs_u": 4, "segs_v": 6, "bend_deg": 40.0, "arch": 0.12, "cup": 0.08, "axis": "z"
+        })).unwrap();
+        let frond = &st.scene.parts["frond"];
+        assert!(frond.material.double_sided, "card must default to double_sided=true");
+        assert!(!frond.mesh.flat_shading, "card must default to smooth shading");
+        assert_eq!(frond.mesh.positions.len(), 5 * 7);
+        assert_eq!(frond.mesh.uvs.len(), frond.mesh.positions.len());
+        assert!(!frond.mesh.uv_periodic_u && !frond.mesh.uv_periodic_v);
+        // Base center vertex near origin, tip drooped downward in Y and extended forward in +Z
+        let tip_y = frond.mesh.positions[6 * 5 + 2].y;
+        let base_y = frond.mesh.positions[2].y;
+        assert!(tip_y < base_y - 0.05, "bend_deg=40 must droop tip downward (base_y={base_y}, tip_y={tip_y})");
+        assert!((frond.mesh.uvs[0][1] - 1.0).abs() < 1e-4, "axis=z card base must have v=1.0");
+        assert!(frond.mesh.uvs[6 * 5][1].abs() < 1e-4, "axis=z card tip must have v=0.0");
+
+        engine::execute(&mut st, &json!({
+            "cmd": "card", "name": "moss", "width": 0.3, "length": 0.9, "axis": "-y", "bend_deg": 10.0
+        })).unwrap();
+        let moss = &st.scene.parts["moss"];
+        assert!(moss.mesh.bbox().min.y < -0.7, "axis=-y card must hang downward");
+        assert!(moss.mesh.uvs[0][1].abs() < 1e-4, "axis=-y top anchor must have v=0.0");
+
+        // 2) Tube & loft: watertight topology BEFORE tex_apply, zero-smear seam-split UVs AFTER tex_apply & GLB export!
+        engine::execute(&mut st, &json!({
+            "cmd": "tube", "name": "trunk",
+            "points": [[0.0, 0.0, 0.0, 0.25], [-0.2, 1.0, 0.0, 0.20], [-0.6, 2.2, 0.1, 0.14]],
+            "sides": 10, "samples": 12
+        })).unwrap();
+        let diag = engine::execute(&mut st, &json!({ "cmd": "mesh_diagnose", "part": "trunk" })).unwrap();
+        assert_eq!(diag.json["boundary_edges"], json!(0), "watertight tube must have 0 open boundary edges before UV seam split");
+        assert!(st.scene.parts["trunk"].mesh.uv_periodic_u);
+
+        // Subdivide watertight tube before tex_apply -> must preserve periodic UVs smoothly
+        engine::execute(&mut st, &json!({ "cmd": "subdivide", "part": "trunk", "levels": 1, "smooth": true })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "bark", "size": 64, "bg": "#5a4228" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_apply", "name": "bark", "part": "trunk" })).unwrap();
+        let tm = &st.scene.parts["trunk"].mesh;
+        assert!(!tm.uv_periodic_u, "tex_apply must resolve periodic UV seam");
+        for &[ia, ib, ic] in &tm.indices {
+            let u0 = tm.uvs[ia as usize][0];
+            let u1 = tm.uvs[ib as usize][0];
+            let u2 = tm.uvs[ic as usize][0];
+            let span = u0.max(u1).max(u2) - u0.min(u1).min(u2);
+            assert!(span <= 0.55, "seam-split tube triangle must never wrap backward across U (span={span})");
+        }
+
+        // Loft UV check
+        engine::execute(&mut st, &json!({
+            "cmd": "loft", "name": "vase",
+            "rings": [[0.0, 0.2, 0.2], [0.5, 0.3, 0.3], [1.0, 0.15, 0.15]], "sides": 12
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_apply", "name": "bark", "part": "vase", "uv_scale": [2.0, 1.0] })).unwrap();
+        let vm = &st.scene.parts["vase"].mesh;
+        assert_eq!(vm.uvs.len(), vm.positions.len());
+        let max_u = vm.uvs.iter().map(|uv| uv[0]).fold(0.0f32, f32::max);
+        assert!(max_u > 1.8, "tex_apply uv_scale=[2,1] must scale parametric UVs (max_u={max_u})");
+    }
+
+    #[test]
+    fn test_scatter_on_merge_tint_pitch_roll_y_range_and_outward_z() {
+        let mut st = test_state("scatter_foliage");
+        // Leaning trunk + leaf card template
+        engine::execute(&mut st, &json!({
+            "cmd": "tube", "name": "trunk",
+            "points": [[0.0, 0.0, 0.0, 0.35], [-0.3, 1.5, 0.0, 0.28], [-0.8, 3.0, 0.0, 0.20]],
+            "sides": 12, "samples": 16
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "card", "name": "leaf_tmpl", "width": 0.25, "length": 0.45,
+            "bend_deg": 30.0, "arch": 0.1, "cup": 0.06, "axis": "z"
+        })).unwrap();
+        // Scatter 620 instances (> 500 cap!) merged into ONE single Part, restricted to y_range [0.5, 2.2]
+        let sc = engine::execute(&mut st, &json!({
+            "cmd": "scatter_on", "part": "leaf_tmpl", "target": "trunk", "prefix": "trunk_leaves",
+            "count": 620, "merge": true, "min_dist": 0.02,
+            "up_axis": "z", "align_normal": true, "up_blend": 0.25,
+            "normal_min_y": -0.35, "normal_max_y": 0.85, "y_range": [0.5, 2.2],
+            "yaw_jitter_deg": 40.0, "pitch_range": [-12.0, 22.0], "roll_range": [-25.0, 25.0],
+            "tint_colors": ["#2e6b1e", "#5b8f29", "#94a82a"], "color_jitter": 0.08, "seed": 42
+        })).unwrap();
+        assert_eq!(sc.json["merged"], json!(true));
+        let created = sc.json["created"].as_u64().unwrap();
+        assert!(created > 500, "merge=true must allow > 500 scattered instances (got {created})");
+        assert_eq!(sc.json["parts"], json!(["trunk_leaves"]));
+
+        let merged = &st.scene.parts["trunk_leaves"];
+        assert!(merged.material.double_sided);
+        assert_eq!(merged.mesh.uvs.len(), merged.mesh.positions.len());
+        // Verify color variation across instances
+        let min_r = merged.mesh.colors.iter().map(|c| c[0]).fold(1.0f32, f32::min);
+        let max_r = merged.mesh.colors.iter().map(|c| c[0]).fold(0.0f32, f32::max);
+        assert!(max_r - min_r > 0.25, "tint_colors must create distinct per-instance vertex colors (min_r={min_r}, max_r={max_r})");
+        // Verify bounding box stays near y_range [0.5, 2.2] (accounting for leaf length 0.45)
+        let bb = merged.mesh.bbox();
+        assert!(bb.min.y > -0.15 && bb.max.y < 2.85, "y_range=[0.5,2.2] must constrain scattered leaves (bb.y={:.2}..{:.2})", bb.min.y, bb.max.y);
+    }
+
+    #[test]
+    fn test_pathtrace_and_studio_backlit_foliage_transmission() {
+        let mut st = test_state("backlit_foliage");
+        // Vertical upright leaf card facing camera (+Z), with strong sun strictly BEHIND it (-Z)!
+        engine::execute(&mut st, &json!({
+            "cmd": "card", "name": "leaf", "width": 1.2, "length": 1.2,
+            "segs_u": 2, "segs_v": 2, "bend_deg": 0.0, "arch": 0.0, "cup": 0.0,
+            "pivot": "center", "axis": "y", "color": "#3d8c22"
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "light_add", "name": "back_sun", "kind": "sun",
+            "pos": [0.0, 0.3, -5.0], "target": [0.0, 0.0, 0.0],
+            "color": "#fff4d6", "intensity": 18.0, "size": 1.5
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "set_environment", "env_top": "#080c12", "env_bot": "#06080c", "env_strength": 0.15, "floor_enabled": false
+        })).unwrap();
+
+        let center_green = |png_bytes: &[u8]| -> f32 {
+            let dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = dec.read_info().unwrap();
+            let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut buf).unwrap();
+            let (w, h) = (info.width as usize, info.height as usize);
+            let stride = match info.color_type { png::ColorType::Rgba => 4, _ => 3 };
+            let mut sum_g = 0.0f32;
+            let mut cnt = 0usize;
+            for y in (h * 3 / 8)..(h * 5 / 8) {
+                for x in (w * 3 / 8)..(w * 5 / 8) {
+                    let o = (y * w + x) * stride;
+                    sum_g += buf[o + 1] as f32;
+                    cnt += 1;
+                }
+            }
+            sum_g / cnt.max(1) as f32
+        };
+
+        // Opaque (subsurface=0)
+        engine::execute(&mut st, &json!({ "cmd": "set_material", "part": "leaf", "double_sided": true, "roughness": 0.55, "subsurface": 0.0 })).unwrap();
+        let pt_opaque = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "pathtrace", "sheet": false, "view": "front",
+            "samples": 8, "bounces": 2, "denoise": false, "width": 96, "height": 96
+        })).unwrap().png_bytes.unwrap();
+        let g_opaque = center_green(&pt_opaque);
+
+        // Backlit foliage (subsurface=0.65)
+        engine::execute(&mut st, &json!({ "cmd": "set_material", "part": "leaf", "double_sided": true, "roughness": 0.55, "subsurface": 0.65 })).unwrap();
+        let pt_trans = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "pathtrace", "sheet": false, "view": "front",
+            "samples": 8, "bounces": 2, "denoise": false, "width": 96, "height": 96
+        })).unwrap().png_bytes.unwrap();
+        let g_trans = center_green(&pt_trans);
+        assert!(g_trans > g_opaque + 25.0, "pathtrace backlit foliage must transmit strong sunlit green (opaque={g_opaque:.1}, trans={g_trans:.1})");
+
+        // Studio mode backlit check (key_dir is (+0.54, +0.78, +0.42), so view from back yaw=180 sees backlit leaf!)
+        let st_trans = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "studio", "lighting": "daylight", "sheet": false,
+            "yaw": 180.0, "pitch": 5.0, "ao_rays": 4, "width": 96, "height": 96
+        })).unwrap().png_bytes.unwrap();
+        let g_studio_trans = center_green(&st_trans);
+        engine::execute(&mut st, &json!({ "cmd": "set_material", "part": "leaf", "double_sided": true, "roughness": 0.55, "subsurface": 0.0 })).unwrap();
+        let st_opaque = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "studio", "lighting": "daylight", "sheet": false,
+            "yaw": 180.0, "pitch": 5.0, "ao_rays": 4, "width": 96, "height": 96
+        })).unwrap().png_bytes.unwrap();
+        let g_studio_opaque = center_green(&st_opaque);
+        assert!(g_studio_trans > g_studio_opaque + 10.0, "studio backlit foliage must brighten backlit leaf (opaque={g_studio_opaque:.1}, trans={g_studio_trans:.1})");
+    }
+
+    #[test]
+    fn test_tex2d_alpha_bleed_and_multithread_bake() {
+        let mut st = test_state("tex_bleed_mt");
+        // 1) Alpha-bleed cutout test at 256x256 (triggers multi-threading path too!)
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_new", "name": "leaf_cut", "size": 256, "tile": false,
+            "bg": "#000000", "alpha": 0.0, "bg_height": 0.0, "rough": 0.55
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_circle", "name": "leaf_cut", "cx": 128, "cy": 128, "r": 70,
+            "color": "#44aa22", "height": 0.72, "rough": 0.48
+        })).unwrap();
+
+        // Bake WITHOUT alpha_bleed -> cliff normal at border, black RGB outside
+        engine::execute(&mut st, &json!({ "cmd": "tex_bake", "name": "leaf_cut", "normal_strength": 3.0, "alpha_bleed": 0 })).unwrap();
+        let c0 = &st.tex_canvases["leaf_cut"];
+        // Pixel just outside right edge of circle (x=201, y=128) is transparent (alpha=0)
+        let out_o = (128 * 256 + 201) * 4;
+        assert_eq!(c0.baked_albedo[out_o + 3], 0);
+        assert_eq!(c0.baked_albedo[out_o + 1], 0, "without alpha_bleed, transparent border RGB is black");
+        // Edge pixel just inside circle (x=197, y=128) has steep cliff normal X gradient
+        let in_idx = 128 * 256 + 197;
+        let cliff_nx_no_bleed = c0.baked_normal_xyz[in_idx][0].abs();
+
+        // Bake WITH alpha_bleed=8 -> RGB dilated into alpha=0 pixels AND height cliff eliminated!
+        engine::execute(&mut st, &json!({ "cmd": "tex_bake", "name": "leaf_cut", "normal_strength": 3.0, "alpha_bleed": 8 })).unwrap();
+        let c1 = &st.tex_canvases["leaf_cut"];
+        assert_eq!(c1.baked_albedo[out_o + 3], 0, "alpha_bleed must preserve original alpha=0");
+        assert!(c1.baked_albedo[out_o + 1] > 140, "alpha_bleed must dilate green RGB into border alpha=0 pixels (got G={})", c1.baked_albedo[out_o + 1]);
+        let cliff_nx_bleed = c1.baked_normal_xyz[in_idx][0].abs();
+        assert!(cliff_nx_bleed < cliff_nx_no_bleed * 0.25, "alpha_bleed must eliminate false Scharr cliff normal on cutout edge (no_bleed={cliff_nx_no_bleed:.3}, bleed={cliff_nx_bleed:.3})");
+
+        // 2) Multi-threaded tex_noise + tex_expr + tex_inspect at 256x256
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "mt_bark", "size": 256, "tile": true })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_noise", "name": "mt_bark", "kind": "ridged", "channel": "height", "freq": 6.0, "octaves": 4
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_expr", "name": "mt_bark", "channel": "albedo",
+            "expr": "mix(#3a2818, #7d6144, clamp(height * 1.2, 0, 1))"
+        })).unwrap();
+        let insp = engine::execute(&mut st, &json!({ "cmd": "tex_inspect", "name": "mt_bark", "view": "sheet", "size": 256 })).unwrap();
+        assert!(insp.png_bytes.is_some());
+        assert!(insp.json["seam_error_albedo"].as_f64().unwrap() < 0.05);
+    }
+
+    #[test]
+    fn test_foliage_audit_p0_p1_regressions() {
+        let mut st = test_state("foliage_audit");
+        // P0 #1: export_obj must unwrap periodic tube UVs while keeping manifold `v` indices
+        engine::execute(&mut st, &json!({
+            "cmd": "tube", "name": "branch",
+            "points": [[0.0, 2.0, 0.0, 0.1], [-1.0, 2.0, 0.0, 0.08]], "sides": 8, "samples": 4
+        })).unwrap();
+        let obj_path = st.projects_dir.join("branch_uv.obj");
+        engine::execute(&mut st, &json!({ "cmd": "export", "path": obj_path.to_string_lossy() })).unwrap();
+        let obj_txt = std::fs::read_to_string(&obj_path).unwrap();
+        assert!(obj_txt.contains("vt 1.00000 "), "OBJ export must emit unwrapped seam vt u=1.0 for periodic tube");
+
+        // P1 #4: card(..., height=...) alias must pass validate_command_args
+        engine::execute(&mut st, &json!({
+            "cmd": "card", "name": "hang_vine", "width": 0.3, "height": 0.8, "axis": "-y"
+        })).unwrap();
+
+        // P0 #3 + up_axis='-y': scatter_on(merge=true) without prefix must NOT overwrite template, and '-y' hangs downward!
+        let sc = engine::execute(&mut st, &json!({
+            "cmd": "scatter_on", "part": "hang_vine", "target": "branch",
+            "count": 8, "merge": true, "up_axis": "-y", "align_normal": false, "normal_min_y": -1.0, "normal_max_y": 1.0
+        })).unwrap();
+        assert_eq!(sc.json["parts"], json!(["hang_vine_scattered"]));
+        assert!(st.scene.parts.contains_key("hang_vine"), "template must not be overwritten when prefix omitted on merge=true");
+        let hbb = st.scene.parts["hang_vine_scattered"].mesh.bbox();
+        assert!(hbb.min.y < 1.35 && hbb.max.y <= 2.15, "up_axis='-y' must hang downward below branch y=2.0 (got {:.2}..{:.2})", hbb.min.y, hbb.max.y);
+
+        // P1 #7: pure black leaf must NEVER emit phantom green backlit light in pathtrace
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "blk_test" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "card", "name": "black_leaf", "width": 1.2, "length": 1.2,
+            "bend_deg": 0.0, "arch": 0.0, "cup": 0.0, "pivot": "center", "axis": "y", "color": "#000000"
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "set_material", "part": "black_leaf", "double_sided": true, "subsurface": 0.8, "roughness": 0.9 })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "light_add", "name": "sun", "kind": "sun",
+            "pos": [0.0, 0.0, -5.0], "target": [0.0, 0.0, 0.0], "color": "#ffffff", "intensity": 20.0
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "set_environment", "env_top": "#000000", "env_bot": "#000000", "env_strength": 0.0, "floor_enabled": false })).unwrap();
+        let png = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "pathtrace", "sheet": false, "view": "front",
+            "samples": 8, "bounces": 2, "denoise": false, "width": 64, "height": 64
+        })).unwrap().png_bytes.unwrap();
+        let dec = png::Decoder::new(std::io::Cursor::new(&png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let stride = match info.color_type { png::ColorType::Rgba => 4, _ => 3 };
+        let center_o = (32 * info.width as usize + 32) * stride;
+        assert!(buf[center_o + 1] <= 3, "pure black foliage must not emit green light (got G={})", buf[center_o + 1]);
+    }
 }

@@ -1,6 +1,6 @@
 use crate::io::{base64_encode, encode_png_bytes, export_glb, export_obj, export_stl, load_image_rgba, load_project, save_project};
 use crate::math::{Vec3, parse_color, parse_color_strict};
-use crate::mesh::{StrandPoint, make_cylinder_caps, make_extrude, make_gem, make_hollow_frame, make_icosphere, make_lathe, make_loft_rings, make_param_loft, make_strand_ext, make_subdiv_box, make_torus};
+use crate::mesh::{StrandPoint, make_card, make_cylinder_caps, make_extrude, make_gem, make_hollow_frame, make_icosphere, make_lathe, make_loft_rings, make_param_loft, make_strand_ext, make_subdiv_box, make_torus};
 use crate::py_sandbox;
 use crate::ref_tools::{ref_contour, ref_grid_render, ref_measure, ref_palette, ref_pick};
 use crate::ref_vision::{
@@ -110,6 +110,43 @@ fn parse_axis_strict(v: Option<&Value>, def: char, field: &str) -> Result<char, 
         "z" => Ok('z'),
         other => Err(format!("invalid {field} '{other}': expected 'x', 'y', or 'z'")),
     }
+}
+
+fn parse_signed_axis_strict(v: Option<&Value>, def: (char, f32), field: &str) -> Result<(char, f32), String> {
+    let Some(val) = v else { return Ok(def); };
+    if val.is_null() { return Ok(def); }
+    let Some(s) = val.as_str() else {
+        return Err(format!("invalid {field}: expected 'x', '-x', 'y', '-y', 'z', or '-z'"));
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "x" | "+x" => Ok(('x', 1.0)),
+        "-x" => Ok(('x', -1.0)),
+        "y" | "+y" => Ok(('y', 1.0)),
+        "-y" => Ok(('y', -1.0)),
+        "z" | "+z" => Ok(('z', 1.0)),
+        "-z" => Ok(('z', -1.0)),
+        other => Err(format!("invalid {field} '{other}': expected 'x', '-x', 'y', '-y', 'z', or '-z'")),
+    }
+}
+
+fn finite_f1(v: Option<&Value>, def: f32, field: &str) -> Result<f32, String> {
+    let Some(val) = v else { return Ok(def); };
+    if val.is_null() { return Ok(def); }
+    let f = val.as_f64().ok_or_else(|| format!("invalid {field}: expected finite number, got {val}"))? as f32;
+    if !f.is_finite() {
+        return Err(format!("invalid {field}: must be finite"));
+    }
+    Ok(f)
+}
+
+fn nonneg_u32_arg(v: Option<&Value>, def: u32, field: &str) -> Result<u32, String> {
+    let Some(val) = v else { return Ok(def); };
+    if val.is_null() { return Ok(def); }
+    let f = val.as_f64().ok_or_else(|| format!("invalid {field}: expected non-negative integer, got {val}"))?;
+    if !f.is_finite() || f < 0.0 || f > 1_000_000.0 {
+        return Err(format!("invalid {field}: must be a non-negative integer (got {val})"));
+    }
+    Ok(f.round() as u32)
 }
 
 fn is_valid_boolean_op(s: &str) -> bool {
@@ -246,11 +283,13 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "parts", "exclude_groups", "exclude_parts", "verbose",
     ];
     let allowed: Option<&[&str]> = match action {
-        "add_part" | "create" | "loft" | "extrude" | "lathe" | "hollow_frame" | "gem" => Some(&[
+        "add_part" | "create" | "loft" | "extrude" | "lathe" | "hollow_frame" | "gem" | "card" | "leaf_card" | "foliage_card" => Some(&[
             "name", "part", "kind", "shape", "color", "pos", "center", "rot", "rotate_deg", "scale",
             "flat", "flat_front", "twist_deg", "tag", "group", "parent", "mirror_x", "radius", "subdiv", "half", "size", "segs",
             "bevel", "thickness", "depth", "sides", "rings", "dome_height", "r_bot", "r_top",
-            "major", "minor", "seg_u", "seg_v", "points", "samples", "profile", "cap_start", "cap_end",
+            "major", "minor", "seg_u", "seg_v", "segs_u", "segs_v", "width", "length", "height", "bend_deg", "bend",
+            "arch", "cup", "taper_base", "taper_tip", "pivot", "axis",
+            "points", "samples", "profile", "cap_start", "cap_end",
             "cap_bottom", "cap_top", "closed", "up_hint", "polygon", "init_handles", "handle_count",
         ]),
         "tube" | "ribbon" | "spike" => Some(&[
@@ -349,7 +388,11 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "conform" | "shrinkwrap" | "wrap" => Some(&["part", "target", "mode", "dir", "offset", "surface_offset", "strength"]),
         "conform_group" => Some(&["parts", "target", "dir", "offset", "surface_offset", "layer_step"]),
         "place_on" | "snap_to_surface" => Some(&["part", "target", "point", "pos", "ray_from", "ray_dir", "dir", "offset", "surface_offset", "sink", "align_normal", "up_axis", "spin", "spin_deg", "scale"]),
-        "scatter_on" => Some(&["part", "template", "target", "prefix", "group", "count", "min_dist", "normal_min_y", "offset", "surface_offset", "sink", "align_normal", "up_axis", "scale_range", "yaw_jitter_deg", "seed"]),
+        "scatter_on" => Some(&[
+            "part", "template", "target", "prefix", "group", "count", "min_dist", "normal_min_y", "normal_max_y",
+            "y_range", "offset", "surface_offset", "sink", "align_normal", "up_axis", "up_blend",
+            "scale_range", "yaw_jitter_deg", "pitch_range", "roll_range", "merge", "tint_colors", "colors", "color_jitter", "seed",
+        ]),
         "shade" => Some(&["part", "flat", "smooth", "mode", "normal_target", "normal_blend"]),
         "uv_unwrap" => Some(&[
             "part", "parts", "group", "mode", "scale", "uv_scale", "tile_size",
@@ -403,7 +446,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         ]),
         "tex_bake" => Some(&[
             "name", "tex", "normal_strength", "strength", "normal_format", "smooth_height",
-            "ao_strength", "ao_radius", "ao_to_albedo", "micro_grain", "recompute_normal",
+            "ao_strength", "ao_radius", "ao_to_albedo", "micro_grain", "alpha_bleed", "recompute_normal",
         ]),
         "tex_inspect" => Some(&[
             "name", "tex", "view", "tile_2x2", "light", "lighting", "light_pos", "spec",
@@ -1965,7 +2008,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
         }
 
         // ==================== PART CREATION & MANAGEMENT ====================
-        "add_part" | "create" | "loft" | "extrude" | "lathe" | "hollow_frame" | "gem" => {
+        "add_part" | "create" | "loft" | "extrude" | "lathe" | "hollow_frame" | "gem" | "card" | "leaf_card" | "foliage_card" => {
             let name = match cmd.get("name").or_else(|| cmd.get("part")) {
                 Some(v) => {
                     let s = v.as_str().ok_or("part 'name' must be a string")?;
@@ -1979,20 +2022,41 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let kind = if matches!(action, "loft" | "extrude" | "lathe" | "hollow_frame" | "gem") {
                 action.to_ascii_lowercase()
+            } else if matches!(action, "card" | "leaf_card" | "foliage_card") {
+                "card".to_string()
             } else {
                 s1(cmd.get("kind").or_else(|| cmd.get("shape")), "sphere").to_ascii_lowercase()
             };
-            let color = color_arg_strict(cmd.get("color"), [0.82, 0.76, 0.68], "color")?;
+            let is_card_kind = matches!(kind.as_str(), "card" | "leaf_card" | "foliage_card");
+            let color = color_arg_strict(cmd.get("color"), if is_card_kind { [1.0, 1.0, 1.0] } else { [0.82, 0.76, 0.68] }, "color")?;
             let pos = Vec3::from_arr(f3_strict(cmd.get("pos").or_else(|| cmd.get("center")), [0.0, 0.0, 0.0], "pos", false)?);
             let rot = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?);
             let scale = Vec3::from_arr(f3_strict(cmd.get("scale"), [1.0, 1.0, 1.0], "scale", true)?);
             check_nonzero_scale(scale)?;
-            let flat = b1(cmd.get("flat"), true);
+            let flat = b1(cmd.get("flat"), !is_card_kind);
             let tag = s1(cmd.get("tag"), &kind).to_string();
             let mirror_x = b1(cmd.get("mirror_x"), false);
             let mut warnings = Vec::new();
 
             let mut m = match kind.as_str() {
+                "card" | "leaf_card" | "foliage_card" => {
+                    let cw = finite_f1(cmd.get("width"), 0.35, "width")?;
+                    let cl = finite_f1(cmd.get("length").or_else(|| cmd.get("height")), 0.55, "length")?;
+                    if cw <= 0.0 || cl <= 0.0 {
+                        return Err(format!("invalid card dimensions (width={cw}, length={cl}): must be > 0"));
+                    }
+                    let su = nonneg_u32_arg(cmd.get("segs_u").or_else(|| cmd.get("seg_u")), 4, "segs_u")?.max(1) as usize;
+                    let sv = nonneg_u32_arg(cmd.get("segs_v").or_else(|| cmd.get("seg_v")), 6, "segs_v")?.max(1) as usize;
+                    let bend_deg = finite_f1(cmd.get("bend_deg").or_else(|| cmd.get("bend")), 24.0, "bend_deg")?;
+                    let arch = finite_f1(cmd.get("arch"), 0.08, "arch")?;
+                    let cup = finite_f1(cmd.get("cup"), 0.06, "cup")?;
+                    let twist_deg = finite_f1(cmd.get("twist_deg"), 0.0, "twist_deg")?;
+                    let taper_base = finite_f1(cmd.get("taper_base"), 1.0, "taper_base")?;
+                    let taper_tip = finite_f1(cmd.get("taper_tip"), 1.0, "taper_tip")?;
+                    let pivot = s1(cmd.get("pivot"), "base");
+                    let axis = s1(cmd.get("axis"), "z");
+                    make_card(cw, cl, su, sv, bend_deg, arch, cup, twist_deg, taper_base, taper_tip, pivot, axis, color)
+                }
                 "icosphere" | "sphere" | "ball" => {
                     let radius = f1(cmd.get("radius"), 0.25);
                     if !radius.is_finite() || radius <= 0.0 {
@@ -2244,6 +2308,9 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let mut p = Part::new(&name, m, tag);
             p.group = s1(cmd.get("group"), "").to_string();
             p.parent = s1(cmd.get("parent"), "").to_string();
+            if is_card_kind {
+                p.material.double_sided = true;
+            }
             if b1(cmd.get("init_handles"), false) {
                 p.refresh_handles(u1(cmd.get("handle_count"), 16) as usize);
             }
@@ -5359,15 +5426,15 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let ray_from = cmd.get("ray_from").map(|v| Vec3::from_arr(f3(Some(v), [0.0; 3])));
             let ray_dir = cmd.get("ray_dir").or_else(|| cmd.get("dir")).map(|v| Vec3::from_arr(f3(Some(v), [0.0, -1.0, 0.0])));
             let align_normal = b1(cmd.get("align_normal"), true);
-            let up_axis = s1(cmd.get("up_axis"), "y").chars().next().unwrap_or('y');
-            let sink = f1(cmd.get("sink"), 0.0);
-            let offset = f1(cmd.get("surface_offset").or_else(|| cmd.get("offset")), 0.0);
-            let scale = f1(cmd.get("scale"), 1.0);
-            let spin_deg = f1(cmd.get("spin_deg").or_else(|| cmd.get("spin")), 0.0);
+            let (up_axis, up_sign) = parse_signed_axis_strict(cmd.get("up_axis"), ('y', 1.0), "up_axis")?;
+            let sink = finite_f1(cmd.get("sink"), 0.0, "sink")?;
+            let offset = finite_f1(cmd.get("surface_offset").or_else(|| cmd.get("offset")), 0.0, "offset")?;
+            let scale = finite_f1(cmd.get("scale"), 1.0, "scale")?;
+            let spin_deg = finite_f1(cmd.get("spin_deg").or_else(|| cmd.get("spin")), 0.0, "spin_deg")?;
 
             let mut test_mesh = state.scene.parts.get(part_name).unwrap().mesh.clone();
             let (hit_pos, hit_n) = crate::modeling::place_part_on_target(
-                &mut test_mesh, &target_mesh, point, ray_from, ray_dir, align_normal, up_axis, sink, offset, scale, spin_deg
+                &mut test_mesh, &target_mesh, point, ray_from, ray_dir, align_normal, up_axis, up_sign, sink, offset, scale, spin_deg
             )?;
             state.push_undo(&format!("place_on:{part_name}->{target_name}"));
             let p = state.scene.parts.get_mut(part_name).unwrap();
@@ -5382,32 +5449,90 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
         "scatter_on" => {
             let tmpl_name = s1(cmd.get("part").or_else(|| cmd.get("template")), "");
             let target_name = s1(cmd.get("target"), "");
-            let prefix = s1(cmd.get("prefix"), tmpl_name);
+            let merge = b1(cmd.get("merge"), false);
+            let explicit_prefix = cmd.get("prefix").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let default_merged_prefix = format!("{tmpl_name}_scattered");
+            let prefix = explicit_prefix.unwrap_or(if merge { default_merged_prefix.as_str() } else { tmpl_name });
+            let max_cap = if merge { 2000 } else { 500 };
             let req_count = pos_usize_arg(cmd.get("count"), 12, "count")?;
-            let count = req_count.min(500);
+            let count = req_count.min(max_cap);
             let mut warnings: Vec<String> = Vec::new();
-            if req_count > 500 {
-                warnings.push(format!("scatter_on count clamped from {req_count} to {count} (limit 1..500)"));
+            if req_count > max_cap {
+                warnings.push(format!("scatter_on count clamped from {req_count} to {count} (limit 1..{max_cap})"));
             }
             let seed = u1(cmd.get("seed"), 1);
-            let min_dist = f1(cmd.get("min_dist"), 0.05);
-            let scale_range = cmd.get("scale_range").and_then(|v| v.as_array()).and_then(|a| {
-                if a.len() >= 2 { Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32]) } else { None }
-            }).unwrap_or([0.85, 1.15]);
-            let yaw_jitter = f1(cmd.get("yaw_jitter_deg"), 180.0);
+            let min_dist = finite_f1(cmd.get("min_dist"), 0.05, "min_dist")?;
+            let parse_range2 = |key: &str, def: [f32; 2]| -> Result<[f32; 2], String> {
+                match cmd.get(key) {
+                    None | Some(Value::Null) => Ok(def),
+                    Some(v) => {
+                        let a = v.as_array().ok_or_else(|| format!("invalid {key}: expected [min, max] array"))?;
+                        if a.is_empty() { return Err(format!("invalid {key}: array cannot be empty")); }
+                        let x0 = a[0].as_f64().ok_or_else(|| format!("invalid {key}[0]: expected number"))? as f32;
+                        let x1 = if a.len() >= 2 {
+                            a[1].as_f64().ok_or_else(|| format!("invalid {key}[1]: expected number"))? as f32
+                        } else { x0 };
+                        if !x0.is_finite() || !x1.is_finite() {
+                            return Err(format!("invalid {key}: values must be finite"));
+                        }
+                        Ok([x0, x1])
+                    }
+                }
+            };
+            let scale_range = parse_range2("scale_range", [0.85, 1.15])?;
+            let pitch_range = parse_range2("pitch_range", [0.0, 0.0])?;
+            let roll_range = parse_range2("roll_range", [0.0, 0.0])?;
+            let y_range = match cmd.get("y_range") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(parse_range2("y_range", [0.0, 0.0])?),
+            };
+            let yaw_jitter = finite_f1(cmd.get("yaw_jitter_deg"), 180.0, "yaw_jitter_deg")?;
             let align_normal = b1(cmd.get("align_normal"), true);
-            let up_axis = parse_axis_strict(cmd.get("up_axis"), 'y', "up_axis")?;
-            let normal_min_y = f1(cmd.get("normal_min_y"), 0.35);
-            let sink = f1(cmd.get("sink"), 0.0);
-            let offset = f1(cmd.get("surface_offset").or_else(|| cmd.get("offset")), 0.0);
+            let (up_axis, up_sign) = parse_signed_axis_strict(cmd.get("up_axis"), ('y', 1.0), "up_axis")?;
+            let up_blend = finite_f1(cmd.get("up_blend"), 0.0, "up_blend")?.clamp(0.0, 1.0);
+            let normal_min_y = finite_f1(cmd.get("normal_min_y"), 0.35, "normal_min_y")?;
+            let normal_max_y = finite_f1(cmd.get("normal_max_y"), 1.0, "normal_max_y")?;
+            let sink = finite_f1(cmd.get("sink"), 0.0, "sink")?;
+            let offset = finite_f1(cmd.get("surface_offset").or_else(|| cmd.get("offset")), 0.0, "offset")?;
             let group = s1(cmd.get("group"), "");
+            let color_jitter = finite_f1(cmd.get("color_jitter"), 0.0, "color_jitter")?.clamp(0.0, 0.6);
+            let mut tint_colors: Vec<[f32; 3]> = Vec::new();
+            if let Some(v) = cmd.get("tint_colors").or_else(|| cmd.get("colors")).filter(|v| !v.is_null()) {
+                let arr = v.as_array().ok_or("invalid tint_colors: expected array of colors")?;
+                for item in arr {
+                    tint_colors.push(color_arg_strict(Some(item), [1.0, 1.0, 1.0], "tint_colors")?);
+                }
+            }
 
             let tmpl = state.scene.parts.get(tmpl_name).ok_or_else(|| format!("template part '{tmpl_name}' not found"))?.clone();
             let target_mesh = state.scene.parts.get(target_name).ok_or_else(|| format!("target '{target_name}' not found"))?.mesh.clone();
-            let spawned = crate::modeling::scatter_on_target(
-                &tmpl, &target_mesh, prefix, count, seed, min_dist, scale_range, yaw_jitter,
-                align_normal, up_axis, normal_min_y, sink, offset, group
-            )?;
+            let opts = crate::modeling::ScatterOptions {
+                prefix,
+                count,
+                seed,
+                min_dist,
+                scale_range,
+                yaw_jitter_deg: yaw_jitter,
+                pitch_range,
+                roll_range,
+                align_normal,
+                up_axis,
+                up_sign,
+                up_blend,
+                normal_min_y,
+                normal_max_y,
+                y_range,
+                sink,
+                offset,
+                group,
+                merge,
+                tint_colors: &tint_colors,
+                color_jitter,
+            };
+            let (spawned, placed_count) = crate::modeling::scatter_on_target(&tmpl, &target_mesh, &opts)?;
+            if placed_count < count {
+                warnings.push(format!("scatter_on placed {placed_count}/{count} instances (constrained by min_dist/y_range/normal filters)"));
+            }
             let created_names: Vec<String> = spawned.iter().map(|p| p.name.clone()).collect();
             for cn in &created_names {
                 if state.scene.parts.get(cn).map(|p| p.locked).unwrap_or(false) {
@@ -5420,7 +5545,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let resp = json!({
                 "ok": true, "cmd": "scatter_on", "target": target_name,
-                "created": created_names.len(), "parts": created_names, "warnings": warnings, "op_ms": ms(t0)
+                "created": placed_count, "merged": merge, "parts": created_names, "warnings": warnings, "op_ms": ms(t0)
             });
             attach_optional_render(state, cmd, resp, false, true)
         }
@@ -6750,6 +6875,14 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                 let (ka, kn, ko, ke) = canvas.register_into_scene(&mut state.scene)?;
                 (ka, kn, ko, ke, canvas.has_alpha)
             };
+            let has_uv_xform = cmd.get("uv_scale").is_some()
+                || cmd.get("scale").is_some()
+                || cmd.get("uv_offset").is_some()
+                || cmd.get("offset").is_some()
+                || cmd.get("uv_rotate_deg").is_some()
+                || cmd.get("rotate_deg").is_some()
+                || cmd.get("flip_u").is_some()
+                || cmd.get("flip_v").is_some();
             let mut unwrapped = 0usize;
             for tn in &targets {
                 let p = state.scene.parts.get_mut(tn).unwrap();
@@ -6761,6 +6894,21 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                     let uv_opts = parse_uv_options(cmd, "world_box");
                     crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uv_opts);
                     unwrapped += 1;
+                } else {
+                    p.mesh.resolve_periodic_uvs();
+                    if has_uv_xform {
+                        let uv_opts = parse_uv_options(cmd, "");
+                        let _ = crate::modeling::uv_transform_mesh(
+                            &mut p.mesh,
+                            uv_opts.scale_u,
+                            uv_opts.scale_v,
+                            uv_opts.offset_u,
+                            uv_opts.offset_v,
+                            uv_opts.rotate_deg,
+                            uv_opts.flip_u,
+                            uv_opts.flip_v,
+                        );
+                    }
                 }
                 if !keep_vc {
                     let vc = tint.unwrap_or([1.0, 1.0, 1.0]);
@@ -7137,25 +7285,26 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                     Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_filter", "name": name, "op_ms": ms(t0) }), png_bytes: None })
                 }
                 "tex_bake" => {
-                    let n_str = f1(cmd.get("normal_strength").or_else(|| cmd.get("strength")), canvas.normal_strength);
+                    let n_str = finite_f1(cmd.get("normal_strength").or_else(|| cmd.get("strength")), canvas.normal_strength, "normal_strength")?;
                     let n_fmt = cmd.get("normal_format").and_then(|v| v.as_str()).map(NormalFormat::from_str).unwrap_or(canvas.normal_format);
-                    let smooth_h = u1(cmd.get("smooth_height"), 1) as u32;
-                    let ao_str = f1(cmd.get("ao_strength"), 0.55);
-                    let ao_rad = u1(cmd.get("ao_radius"), 5) as u32;
-                    let ao_alb = f1(cmd.get("ao_to_albedo"), 0.0);
-                    let grain = f1(cmd.get("micro_grain"), 0.0);
+                    let smooth_h = nonneg_u32_arg(cmd.get("smooth_height"), 1, "smooth_height")?;
+                    let ao_str = finite_f1(cmd.get("ao_strength"), 0.55, "ao_strength")?;
+                    let ao_rad = nonneg_u32_arg(cmd.get("ao_radius"), 5, "ao_radius")?;
+                    let ao_alb = finite_f1(cmd.get("ao_to_albedo"), 0.0, "ao_to_albedo")?;
+                    let grain = finite_f1(cmd.get("micro_grain"), 0.0, "micro_grain")?;
+                    let bleed = nonneg_u32_arg(cmd.get("alpha_bleed"), 8, "alpha_bleed")?;
                     if b1(cmd.get("recompute_normal"), false) {
                         canvas.has_external_normal = false;
                     }
-                    canvas.bake(n_str, n_fmt, smooth_h, ao_str, ao_rad, ao_alb, grain);
+                    canvas.bake(n_str, n_fmt, smooth_h, ao_str, ao_rad, ao_alb, grain, bleed);
                     let (sa, sh) = (round4(canvas.seam_error_albedo), round4(canvas.seam_error_height));
-                    let (he, ha, nf) = (canvas.has_emissive, canvas.has_alpha, canvas.normal_format.as_str().to_string());
+                    let (he, ha, nf, ab) = (canvas.has_emissive, canvas.has_alpha, canvas.normal_format.as_str().to_string(), canvas.last_alpha_bleed);
                     state.tex_canvases.get_mut(&name).unwrap().register_into_scene(&mut state.scene)?;
                     Ok(ExecResult {
                         json: json!({
                             "ok": true, "cmd": "tex_bake", "name": name,
                             "normal_strength": n_str, "normal_format": nf,
-                            "has_emissive": he, "has_alpha": ha,
+                            "has_emissive": he, "has_alpha": ha, "alpha_bleed": ab,
                             "seam_error_albedo": sa, "seam_error_height": sh, "op_ms": ms(t0)
                         }),
                         png_bytes: None,

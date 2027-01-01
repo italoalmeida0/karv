@@ -32,7 +32,7 @@ const KARV_CMDS: &[&str] = &[
     "docs", "guide", "schema", "set_prelude", "get_prelude", "new", "exec", "batch",
     "clay_init", "clay_add", "clay_remove", "clay_build",
     "add_part", "loft", "extrude", "lathe", "hollow_frame", "gem", "wrap_band",
-    "tube", "ribbon", "spike", "mirror_part",
+    "tube", "ribbon", "spike", "card", "leaf_card", "foliage_card", "mirror_part",
     "set_material", "material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array",
     "uv_unwrap", "uv_transform", "paint_wear", "displace_detail", "place_on", "scatter_on",
     "tex_new", "tex_load", "tex_list", "tex_delete",
@@ -236,6 +236,12 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             if let Some(b) = pos.get(1) { obj.entry("base").or_insert_with(|| b.clone()); }
             if let Some(t) = pos.get(2) { obj.entry("tip").or_insert_with(|| t.clone()); }
             if let Some(r) = pos.get(3) { obj.entry("r_base").or_insert_with(|| r.clone()); }
+        }
+        "card" | "leaf_card" | "foliage_card" => {
+            obj.insert("cmd".into(), json!("card"));
+            if let Some(n) = pos.first() { obj.insert("name".into(), n.clone()); }
+            if let Some(w) = pos.get(1) { obj.entry("width").or_insert_with(|| w.clone()); }
+            if let Some(l) = pos.get(2) { obj.entry("length").or_insert_with(|| l.clone()); }
         }
         "mirror_part" => {
             obj.insert("cmd".into(), json!("mirror_part"));

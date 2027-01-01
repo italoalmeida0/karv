@@ -386,6 +386,7 @@ struct BsdfSurface {
     clearcoat: f32,
     clearcoat_roughness: f32,
     sheen: f32,
+    subsurface: f32,
     opacity: f32,
     alpha_mode: u8,
     double_sided: bool,
@@ -402,6 +403,9 @@ struct LobeCache {
     p_diff: f32,
     p_spec: f32,
     p_coat: f32,
+    p_trans: f32,
+    refl_scale: f32,
+    trans_col: [f32; 3],
     f0: [f32; 3],
     lam_v: f32,
     g1_v: f32,
@@ -433,15 +437,39 @@ impl BsdfSurface {
         let has_coat = self.clearcoat > 0.01;
         let coat_l = if has_coat { self.clearcoat * (0.04 + 0.96 * (1.0 - ndv).powi(5)) } else { 0.0 };
 
+        // Thin-walled backlit subsurface transmission for double-sided foliage / thin organic surfaces
+        // Strictly energy-conserving (zero emission on black albedo, smooth dielectric fade with metallic!)
+        let p_trans = if self.double_sided && self.subsurface > 0.01 && kd > 0.05 {
+            (self.subsurface * kd * kd * 0.42).clamp(0.0, 0.42)
+        } else {
+            0.0
+        };
+        let refl_scale = 1.0 - p_trans;
+        let trans_col = if p_trans > 0.0 {
+            let max_alb = self.albedo[0].max(self.albedo[1]).max(self.albedo[2]).clamp(0.0, 0.92);
+            let cap = (max_alb * 1.12).min(0.92);
+            [
+                (self.albedo[0] * 1.06 + self.albedo[1] * 0.10).clamp(0.0, cap),
+                (self.albedo[1] * 1.10).clamp(0.0, cap),
+                (self.albedo[2] * 0.58).clamp(0.0, cap),
+            ]
+        } else {
+            [0.0; 3]
+        };
+
         let sum = (spec_l + diff_l + coat_l).max(1e-5);
-        let p_coat = if has_coat { (coat_l / sum).clamp(0.05, 0.45) } else { 0.0 };
-        let rem = 1.0 - p_coat;
-        let (p_spec, p_diff) = if self.metallic >= 0.999 {
-            (rem, 0.0)
+        let p_coat0 = if has_coat { (coat_l / sum).clamp(0.05, 0.45) } else { 0.0 };
+        let rem0 = 1.0 - p_coat0;
+        let (p_spec0, p_diff0) = if self.metallic >= 0.999 {
+            (rem0, 0.0)
         } else {
             let s_ratio = (spec_l / (spec_l + diff_l).max(1e-5)).clamp(0.10, 0.90);
-            (rem * s_ratio, rem * (1.0 - s_ratio))
+            (rem0 * s_ratio, rem0 * (1.0 - s_ratio))
         };
+        let p_coat = p_coat0 * refl_scale;
+        let p_spec = p_spec0 * refl_scale;
+        let p_diff = p_diff0 * refl_scale;
+
         let lam_v = ggx_lambda(ndv, a2);
         let g1_v = 1.0 / (1.0 + lam_v);
         let (lam_vc, g1_vc) = if has_coat {
@@ -451,7 +479,7 @@ impl BsdfSurface {
             (0.0, 1.0)
         };
         LobeCache {
-            alpha, a2, alpha_c, ac2, p_diff, p_spec, p_coat, f0,
+            alpha, a2, alpha_c, ac2, p_diff, p_spec, p_coat, p_trans, refl_scale, trans_col, f0,
             lam_v, g1_v, lam_vc, g1_vc,
             inv_4ndv: 1.0 / (4.0 * ndv).max(1e-7),
             kd,
@@ -498,7 +526,7 @@ impl BsdfSurface {
         for c in 0..3 {
             let diff_c = lc.kd * (1.0 - f_base[c]) * self.albedo[c] * FRAC_1_PI + sheen_add;
             let spec_c = f_base[c] * spec_scalar;
-            f[c] = coat_atten * (diff_c + spec_c) + coat_spec;
+            f[c] = (coat_atten * (diff_c + spec_c) + coat_spec) * lc.refl_scale;
         }
 
         let pdf_diff = ndl * FRAC_1_PI;
@@ -507,13 +535,27 @@ impl BsdfSurface {
         (f, pdf)
     }
 
-    /// Sample opaque BSDF direction `l` in local frame (+Z = normal) using cached view terms.
+    /// Sample opaque + optional thin-walled transmissive BSDF direction `l` in local frame (+Z = normal, -Z = back transmission).
     #[inline(always)]
     fn sample_cached(&self, lc: &LobeCache, v: Vec3, u_lobe: f32, u1: f32, u2: f32) -> Option<(Vec3, [f32; 3], f32)> {
-        let l = if lc.has_coat && u_lobe < lc.p_coat {
+        if lc.p_trans > 1e-4 && u_lobe < lc.p_trans {
+            let b = sample_cosine_local(u1, u2);
+            if b.z <= 1e-5 {
+                return None;
+            }
+            let l = Vec3::new(b.x, b.y, -b.z);
+            let f = scale3(lc.trans_col, lc.p_trans * FRAC_1_PI);
+            let pdf = lc.p_trans * b.z * FRAC_1_PI;
+            if pdf <= 1e-8 {
+                return None;
+            }
+            return Some((l, f, pdf));
+        }
+        let ur = u_lobe - lc.p_trans;
+        let l = if lc.has_coat && ur < lc.p_coat {
             let h = sample_ggx_vndf_local(v, lc.alpha_c, u1, u2);
             h * (2.0 * v.dot(h)) - v
-        } else if u_lobe < lc.p_coat + lc.p_spec {
+        } else if ur < lc.p_coat + lc.p_spec {
             let h = sample_ggx_vndf_local(v, lc.alpha, u1, u2);
             h * (2.0 * v.dot(h)) - v
         } else {
@@ -960,7 +1002,35 @@ fn eval_one_light_nee(
         }
     };
 
-    if l_dir.dot(gn) <= 1e-5 {
+    let l_dot_gn = l_dir.dot(gn);
+    if l_dot_gn < -1e-5 && lc.p_trans > 1e-4 {
+        // Thin-walled backlit foliage subsurface transmission (light on opposite side of leaf!)
+        let ndl_back = (-l_dir).dot(sn);
+        if ndl_back <= 1e-5 || light_pdf <= 1e-10 {
+            return [0.0; 3];
+        }
+        let shadow_orig = hp - gn * ray_eps;
+        let max_shadow = (dist - ray_eps * 2.0).max(ray_eps);
+        if floor.enabled && shadow_orig.y > floor.y + ray_eps && l_dir.y < -1e-6 {
+            let tf = (floor.y - shadow_orig.y) / l_dir.y;
+            if tf > ray_eps && tf < max_shadow {
+                return [0.0; 3];
+            }
+        }
+        if bvh.occluded(shadow_orig, l_dir, max_shadow) {
+            return [0.0; 3];
+        }
+        let f = scale3(lc.trans_col, lc.p_trans * FRAC_1_PI);
+        let bsdf_pdf = lc.p_trans * ndl_back * FRAC_1_PI;
+        let mis = if chosen.visible || matches!(chosen.kind, LightKind::Sun) {
+            power_heuristic(light_pdf, bsdf_pdf)
+        } else {
+            1.0
+        };
+        let w = (ndl_back * mis) / light_pdf;
+        return [f[0] * li[0] * w, f[1] * li[1] * w, f[2] * li[2] * w];
+    }
+    if l_dot_gn <= 1e-5 {
         return [0.0; 3];
     }
     let ndl = l_dir.dot(sn);
@@ -1562,6 +1632,7 @@ pub fn render_pathtraced_into<'a>(
                                                     clearcoat: mat.clearcoat,
                                                     clearcoat_roughness: mat.clearcoat_roughness,
                                                     sheen: mat.sheen,
+                                                    subsurface: mat.subsurface,
                                                     opacity: mh.opacity,
                                                     alpha_mode: mat.alpha_mode,
                                                     double_sided: mat.double_sided,
@@ -1578,6 +1649,7 @@ pub fn render_pathtraced_into<'a>(
                                                     clearcoat: 0.0,
                                                     clearcoat_roughness: 0.1,
                                                     sheen: 0.0,
+                                                    subsurface: 0.0,
                                                     opacity: 1.0,
                                                     alpha_mode: 0,
                                                     double_sided: false,
@@ -1591,8 +1663,8 @@ pub fn render_pathtraced_into<'a>(
                                         let hp_mag = hp.x.abs().max(hp.y.abs()).max(hp.z.abs());
                                         let ray_eps = base_ray_eps.max(hp_mag * 2e-5);
 
-                                        // glTF BLEND textured cards: straight-alpha stochastic pass-through (up to 16 layers)
-                                        if surf.alpha_mode == 2 && surf.opacity < 0.99 && alpha_hops < 16 && rng.f32() > surf.opacity {
+                                        // glTF BLEND textured cards: straight-alpha stochastic pass-through (up to 48 layers for dense foliage!)
+                                        if surf.alpha_mode == 2 && surf.opacity < 0.99 && alpha_hops < 48 && rng.f32() > surf.opacity {
                                             ro = hp - gn * ray_eps;
                                             cum_t += geom_t;
                                             alpha_hops += 1;
@@ -1726,15 +1798,20 @@ pub fn render_pathtraced_into<'a>(
                                     }
                                     rad = add3(rad, d_contrib);
 
-                                    // 2) BSDF Importance Sampling (GGX VNDF + Cosine Diffuse + Clearcoat)
+                                    // 2) BSDF Importance Sampling (GGX VNDF + Cosine Diffuse + Clearcoat + Thin-Walled Foliage Transmission)
                                     let Some((l_local, f_val, bsdf_pdf)) = surf.sample_cached(&lc, v_local, rng.f32(), rng.f32(), rng.f32()) else {
                                         break;
                                     };
+                                    let is_trans = l_local.z < 0.0;
                                     let next_dir = (t1 * l_local.x + t2 * l_local.y + sn * l_local.z).norm();
-                                    if next_dir.dot(gn) <= 1e-5 {
-                                        break;
-                                    }
-                                    let factor = l_local.z / bsdf_pdf;
+                                    let cos_l = if is_trans {
+                                        if next_dir.dot(gn) >= -1e-5 { break; }
+                                        -l_local.z
+                                    } else {
+                                        if next_dir.dot(gn) <= 1e-5 { break; }
+                                        l_local.z
+                                    };
+                                    let factor = cos_l / bsdf_pdf;
                                     throughput = [
                                         throughput[0] * f_val[0] * factor,
                                         throughput[1] * f_val[1] * factor,
@@ -1753,7 +1830,7 @@ pub fn render_pathtraced_into<'a>(
                                         throughput = scale3(throughput, 1.0 / surv);
                                     }
 
-                                    ro = hp + gn * ray_eps;
+                                    ro = if is_trans { hp - gn * ray_eps } else { hp + gn * ray_eps };
                                     rd = next_dir;
                                     prev_bsdf_pdf = bsdf_pdf;
                                     prev_delta = false;

@@ -41,12 +41,12 @@ Call docs(query='...') or schema(filter='cmd') for exact command parameters.";
 const TOPIC_DOCS: &[(&str, &str)] = &[
     ("workflow", GUIDE_TEXT),
     ("modeling", "Organic & Procedural Mesh Modeling:
-- Primitives: add_part(name, kind='icosphere'|'box'|'cylinder'|'cone'|'torus'|'strand'|'lathe'|'extrude'|'hollow_frame'|'gem'|'loft').
+- Primitives: add_part(name, kind='icosphere'|'box'|'cylinder'|'cone'|'torus'|'strand'|'lathe'|'extrude'|'hollow_frame'|'gem'|'loft'|'card').
   box: size=full extents [w,h,d], half=half-extents. icosphere: radius, subdiv(0=20f, 1=80f, 2=320f, 3=1280f).
-- Loft: loft(name, rings=[[y,rx,rz,cx?,cz?,flat_front?,twist_deg?,sq?],...] OR rings=[[[x,y,z],...],...], sides=16, flat=bool).
-- Shortcuts: tube(name, points, radius), ribbon(name, points, width, thickness), spike(name, base, tip, r_base, r_tip, bend?), mirror_part(part, to?, axis='x').
+- Curved Foliage Cards: card(name, width=0.35, length=0.55, segs_u=4, segs_v=6, bend_deg=24, arch=0.08, cup=0.06, twist_deg=0, taper_base=1, taper_tip=1, pivot='base'|'center', axis='z'|'y'|'-y') creates double-sided smooth curved sheets with native [0..1]^2 UVs (ideal for alpha-cutout leaves, palm fronds, ferns, hanging moss, feathers).
+- Loft & Tubes: loft(name, rings=..., sides=16) and shortcuts tube(name, points, radius), ribbon(name, points, width, thickness), spike(name, base, tip, r_base, r_tip, bend?), mirror_part(part, to?, axis='x') all generate automatic aspect-correct curve-following parametric UVs with seamless wrap splitting!
 - SDF Clay: clay_init -> clay_add(op='smooth_union'|'subtract'|..., shape='sphere'|'ellipsoid'|'capsule'|'rbox'|'tube'|'plane', blend, mirror_x) -> clay_build(res=32..160, flat=bool).
-- Surface Placement & Dioramas: place_on(part, target, point|ray_from+ray_dir, align_normal=true, sink=0.0) snaps onto exact BVH normal; scatter_on(part, target, prefix, count<=500, min_dist, scale_range) scatters props/foliage/rocks.
+- Surface Placement & AAA Foliage Scattering: place_on(part, target, point|ray_from+ray_dir, align_normal=true, up_axis='y'|'-y'|'z', sink=0.0) snaps onto exact BVH normal; scatter_on(part, target, prefix?, count<=2000 when merge=true else <=500, merge=false, min_dist, scale_range, yaw_jitter_deg, pitch_range, roll_range, normal_min_y, normal_max_y, y_range, up_axis='y'|'-y'|'z', up_blend, tint_colors[], color_jitter) scatters dense foliage/debris into 1 merged draw call with per-instance color variation, top-anchored hanging vines ('-y'), and gravity-stabilized outward trunk growth ('z').
 - Check seating: measure_gap(part, target) -> min_gap_m, penetrating_ratio, status ('flush'|'floating_gap'|'deep_clip').
 - Shading: shade(part|'all', flat=false, normal_target='auto'|'ellipsoid'|'sphere', normal_blend=0.75) enables smooth vertex normals and optional egg/sphere normal transfer (great for anime faces & stylized foliage) across all renderers and .glb export."),
 
@@ -101,7 +101,7 @@ Workflow:
      tex_clip / tex_unclip, tex_transform / tex_pop_transform / tex_reset_transform, tex_layer_begin / tex_layer_end(opacity, blend, blur),
      tex_filter(filter='blur'|'sharpen'|'invert'|'levels'|'hsv'|'grain'|'edge_wear'|'cavity_tint', channel, radius, strength, color).
 3. Bake & visually inspect in 1 sheet:
-   karv.tex_bake('roof', normal_strength=2.9, normal_format='opengl'|'directx', smooth_height=1, ao_strength=0.55, ao_to_albedo=0.15)
+   karv.tex_bake('roof', normal_strength=2.9, normal_format='opengl'|'directx', smooth_height=1, ao_strength=0.55, ao_to_albedo=0.15, alpha_bleed=8) -> auto-pads cutout alpha edges (RGB + height) to eliminate bilinear/mipmap halos and cliff normals!
    karv.tex_inspect('roof', view='sheet'|'lit'|'albedo'|'normal'|'height'|'rough', tile_2x2=True, light='sun'|'torch'|'moon'|'magic', out='roof_sheet.png') -> 4-panel sheet + seam_error!
 4. Export standalone PNGs OR apply directly to 3D parts (renders normal maps live in shaded, toon, studio, pathtrace & embeds into .glb!):
    karv.tex_export('roof', dir='out_tex', prefix='roof', maps=['albedo','normal','roughness','height','ao','orm'], size=1024, normal_format='directx')
@@ -295,7 +295,8 @@ pub fn schema_json() -> Value {
         ("clay_add", "part, id, shape(sphere|ellipsoid|capsule|rbox|cylinder|torus|tube|plane), op(smooth_union|union|smooth_subtract|subtract|smooth_intersect|intersect|keep_above|keep_below), center/pos/point, radii, half(half-extents), size(full-extents), radius, major, minor/thickness, bevel, rot/rotate_deg, a, b, r_a, r_b, normal, points[[x,y,z,r]], blend, mirror_x, color, noise_amp, noise_freq, build?, res?"),
         ("clay_remove", "part, id"),
         ("clay_build", "part, res(12..192), project_iters(2), smooth_iters(0), decimate_tris?, flat(true)"),
-        ("add_part", "name, kind(icosphere|box|cylinder|cone|torus|strand|lathe|extrude|hollow_frame|gem|loft), pos, rot, scale, size, half, radius, major/radius & minor/thickness (torus), r_bot, r_top, height, width, depth, bevel, thickness, sides, segs, subdiv, rings, points, profile, polygon, cap_bottom, cap_top, samples, closed, flat_front, twist_deg, up_hint, group, flat, color, mirror_x"),
+        ("add_part", "name, kind(icosphere|box|cylinder|cone|torus|strand|lathe|extrude|hollow_frame|gem|loft|card), pos, rot, scale, size, half, radius, major/radius & minor/thickness (torus), r_bot, r_top, height, width, length, depth, bevel, thickness, sides, segs, segs_u, segs_v, subdiv, bend_deg, arch, cup, taper_base, taper_tip, pivot, axis, rings, points, profile, polygon, cap_bottom, cap_top, samples, closed, flat_front, twist_deg, up_hint, group, flat, color, mirror_x"),
+        ("card", "name, width(0.35), length(0.55), segs_u(4), segs_v(6), bend_deg(24), arch(0.08), cup(0.06), twist_deg(0), taper_base(1.0), taper_tip(1.0), pivot('base'|'center'), axis('z'|'y'|'-y'), pos, rot, scale, color, group, flat(false), mirror_x(false) -> double-sided curved foliage/decal card with exact [0..1]^2 parametric UVs"),
         ("loft", "name, rings[[y,rx,rz,cx?,cz?,flat_front?,twist_deg?,sq?]] OR rings[[[x,y,z],...]], sides(16), cap_bottom(true), cap_top(true), color, group, flat(true)"),
         ("extrude", "name, polygon|points[[x,y],...], depth(0.06), bevel(0.01), pos, rot, color, group, flat(true)"),
         ("lathe", "name, profile[[r,y],...], sides(16), cap_bottom(true), cap_top(true), pos, rot, color, group, flat(true)"),
@@ -340,7 +341,7 @@ pub fn schema_json() -> Value {
         ("tex_noise", "name, kind('fbm'|'ridged'|'voronoi_dist'|'voronoi_edge'|'voronoi_cell'|'wood'|'weave'|'waves'|'checker'|'bricks'), channel('albedo'|'height'|'rough'|'metallic'|'ao'|'emissive'|'alpha'), freq(6), octaves(4), seed(1), warp_amp(0), warp_freq(4), min(0), max(1), ramp[], blend('replace'|'add'|'sub'|'mul'|'max'|'min'), alpha(1.0), cols(4), rows(8), mortar(0.05)"),
         ("tex_expr", "name, channel('albedo'|'height'|'rough'|'metallic'|'ao'|'emissive'|'alpha'), expr('...'), blend('replace'), alpha(1.0) -> fast compiled Rust per-pixel math/noise/SDF shader"),
         ("tex_filter", "name, filter('blur'|'sharpen'|'invert'|'levels'|'hsv'|'grain'|'edge_wear'|'cavity_tint'), channel('albedo'|'height'|'rough'|'metallic'|'ao'), radius, strength, min, max, gamma, hue, sat, light, color, freq, seed"),
-        ("tex_bake", "name, normal_strength(2.5), normal_format('opengl'|'directx'), smooth_height(1), ao_strength(0.55), ao_radius(5), ao_to_albedo(0.0), micro_grain(0.0) -> bakes Scharr Normal Map, Height AO, ORM & registers into scene"),
+        ("tex_bake", "name, normal_strength(2.5), normal_format('opengl'|'directx'), smooth_height(1), ao_strength(0.55), ao_radius(5), ao_to_albedo(0.0), micro_grain(0.0), alpha_bleed(8) -> bakes Scharr Normal Map, Height AO, ORM, cutout alpha-bleed edge padding & registers into scene"),
         ("tex_inspect", "name, view('sheet'|'lit'|'albedo'|'normal'|'height'|'rough'|'metallic'|'ao'|'emissive'), tile_2x2(true), light('sun'|'torch'|'moon'|'magic'), light_pos[0.35,0.28,0.28], spec(0.38), normal_strength?, size(384), out? -> 4-panel diagnostic PNG + seam_error"),
         ("tex_apply", "name, part|parts[]|group, normal_scale(1.0), roughness(1.0), metallic(1.0), emissive_strength(1.2), alpha_mode?, tint?, keep_vertex_color(false), uv_mode?, tile_size(1.0), uv_scale?, uv_offset?, uv_rotate_deg?, flip_u?, flip_v?, render? -> binds PBR texture set to 3D mesh(es)"),
         ("tex_export", "name, dir?+prefix?+maps[]? | path+map?, size?, normal_format('opengl'|'directx')? -> exports standalone PNGs (albedo, normal, roughness, height, metallic, ao, orm, emissive)"),
@@ -349,8 +350,8 @@ pub fn schema_json() -> Value {
         ("tex_voronoi", "u, v, freq(6), jitter(0.9), seed(1) -> {dist, edge, cell}"),
         ("paint_wear", "part|'all', cavity_color('#100d0d'), cavity_strength(0.38), edge_color('#d1d6db'), edge_strength(0.28) -> curvature edge-wear & crevice grime"),
         ("displace_detail", "part, detail_type(skin_pores|fabric_weave|leather_grain|wood_grain|brushed_metal|concrete|rock|carbon_fiber|asphalt|brick|water_ripples|scales), scale(12.0), strength(0.012), seed(1)"),
-        ("place_on", "part, target, point[x,y,z]? | (ray_from[x,y,z]+ray_dir[x,y,z]), align_normal(true), up_axis('y'), sink(0.0), offset(0.0), scale(1.0), spin_deg(0.0)"),
-        ("scatter_on", "part(template), target, prefix?, count(12; 1..500), seed(1), min_dist(0.05), scale_range[0.85,1.15], yaw_jitter_deg(180), align_normal(true), up_axis('y'), normal_min_y(0.35), sink(0.0), offset(0.0), group?"),
+        ("place_on", "part, target, point[x,y,z]? | (ray_from[x,y,z]+ray_dir[x,y,z]), align_normal(true), up_axis('y'|'-y'|'z'|'-z'|'x'|'-x'), sink(0.0), offset(0.0), scale(1.0), spin_deg(0.0)"),
+        ("scatter_on", "part(template), target, prefix?(auto '{part}_scattered' when merge=true), count(12; <=2000 when merge=true else <=500), merge(false), seed(1), min_dist(0.05), scale_range[0.85,1.15], yaw_jitter_deg(180), pitch_range[0,0], roll_range[0,0], align_normal(true), up_axis('y'|'-y'|'z'|'-z'|'x'|'-x'), up_blend(0.0), normal_min_y(0.35), normal_max_y(1.0), y_range[min,max]?, tint_colors[]?, color_jitter(0.0), sink(0.0), offset(0.0), group?"),
         ("morph_save", "part, name, target_part? | base_snapshot?, restore_base(true) -> stores named blendshape delta"),
         ("morph_set", "part, name+weight(typical 0..1; overshoot/negative allowed) OR weights:{'name':w}"),
         ("morph_list", "part -> morph target names and current weights"),

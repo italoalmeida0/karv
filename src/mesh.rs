@@ -15,6 +15,12 @@ pub struct Mesh {
     /// Optional per-vertex texture coordinates (TEXCOORD_0 in glTF 2.0)
     #[serde(default)]
     pub uvs: Vec<[f32; 2]>,
+    /// True when parametric UVs wrap periodically around U in [0, 1) on watertight seam topology
+    #[serde(default)]
+    pub uv_periodic_u: bool,
+    /// True when parametric UVs wrap periodically around V in [0, 1) on closed loop topology
+    #[serde(default)]
+    pub uv_periodic_v: bool,
     /// Optional named blendshapes / morph targets (per-vertex POSITION deltas, glTF 2.0 targets)
     #[serde(default)]
     pub morph_targets: BTreeMap<String, Vec<[f32; 3]>>,
@@ -55,6 +61,8 @@ impl Mesh {
             indices: Vec::new(),
             flat_shading: true,
             uvs: Vec::new(),
+            uv_periodic_u: false,
+            uv_periodic_v: false,
             morph_targets: BTreeMap::new(),
             morph_weights: BTreeMap::new(),
             skin_joints: Vec::new(),
@@ -88,7 +96,164 @@ impl Mesh {
         self.add_tri(a, c, d);
     }
 
+    /// Read triangle corner UVs, unwrapping periodic U/V seam jumps (`[0..1)` -> `[0..1]`) on the fly!
+    #[inline]
+    pub fn tri_uvs(&self, a: u32, b: u32, c: u32) -> [[f32; 2]; 3] {
+        let mut uvs = [self.uvs[a as usize], self.uvs[b as usize], self.uvs[c as usize]];
+        if self.uv_periodic_u {
+            let min_u = uvs[0][0].min(uvs[1][0]).min(uvs[2][0]);
+            let max_u = uvs[0][0].max(uvs[1][0]).max(uvs[2][0]);
+            if max_u - min_u > 0.5 {
+                for uv in &mut uvs { if uv[0] < 0.5 { uv[0] += 1.0; } }
+            }
+        }
+        if self.uv_periodic_v {
+            let min_v = uvs[0][1].min(uvs[1][1]).min(uvs[2][1]);
+            let max_v = uvs[0][1].max(uvs[1][1]).max(uvs[2][1]);
+            if max_v - min_v > 0.5 {
+                for uv in &mut uvs { if uv[1] < 0.5 { uv[1] += 1.0; } }
+            }
+        }
+        uvs
+    }
+
+    /// Split periodic U/V wrap seams (`[0..1)` -> `[0..1]`) cleanly into per-corner seam vertices
+    /// while preserving pre-split smooth vertex normals, colors, face colors, skin weights, and morphs!
+    pub fn resolve_periodic_uvs(&mut self) {
+        if (!self.uv_periodic_u && !self.uv_periodic_v)
+            || self.uvs.len() != self.positions.len()
+            || self.indices.is_empty()
+        {
+            self.uv_periodic_u = false;
+            self.uv_periodic_v = false;
+            return;
+        }
+        let wrap_u = self.uv_periodic_u;
+        let wrap_v = self.uv_periodic_v;
+        let mut needs_split = false;
+        let mut corner_uvs: Vec<[[f32; 2]; 3]> = Vec::with_capacity(self.indices.len());
+        for &[ia, ib, ic] in &self.indices {
+            let mut uvs = [self.uvs[ia as usize], self.uvs[ib as usize], self.uvs[ic as usize]];
+            if wrap_u {
+                let min_u = uvs[0][0].min(uvs[1][0]).min(uvs[2][0]);
+                let max_u = uvs[0][0].max(uvs[1][0]).max(uvs[2][0]);
+                if max_u - min_u > 0.5 {
+                    needs_split = true;
+                    for uv in &mut uvs {
+                        if uv[0] < 0.5 { uv[0] += 1.0; }
+                    }
+                }
+            }
+            if wrap_v {
+                let min_v = uvs[0][1].min(uvs[1][1]).min(uvs[2][1]);
+                let max_v = uvs[0][1].max(uvs[1][1]).max(uvs[2][1]);
+                if max_v - min_v > 0.5 {
+                    needs_split = true;
+                    for uv in &mut uvs {
+                        if uv[1] < 0.5 { uv[1] += 1.0; }
+                    }
+                }
+            }
+            corner_uvs.push(uvs);
+        }
+        self.uv_periodic_u = false;
+        self.uv_periodic_v = false;
+        if !needs_split {
+            return;
+        }
+        self.ensure_normals();
+        let nv = self.positions.len();
+        let has_norm = self.normals.len() == nv;
+        let has_skin = self.skin_joints.len() == nv && self.skin_weights.len() == nv;
+        let valid_morphs: Vec<(String, Vec<[f32; 3]>)> = self
+            .morph_targets
+            .iter()
+            .filter(|(_, d)| d.len() == nv)
+            .map(|(k, d)| (k.clone(), d.clone()))
+            .collect();
+        let mut new_morphs: Vec<Vec<[f32; 3]>> = valid_morphs.iter().map(|_| Vec::with_capacity(nv)).collect();
+
+        let mut new_pos = Vec::with_capacity(nv + 32);
+        let mut new_norm = if has_norm { Vec::with_capacity(nv + 32) } else { Vec::new() };
+        let mut new_col = Vec::with_capacity(nv + 32);
+        let mut new_uv = Vec::with_capacity(nv + 32);
+        let mut new_sj = if has_skin { Vec::with_capacity(nv + 32) } else { Vec::new() };
+        let mut new_sw = if has_skin { Vec::with_capacity(nv + 32) } else { Vec::new() };
+        let mut new_idx = Vec::with_capacity(self.indices.len());
+        let mut map: HashMap<(u32, i64, i64), u32> = HashMap::with_capacity(nv * 2);
+
+        for (ti, &[ia, ib, ic]) in self.indices.iter().enumerate() {
+            let orig = [ia, ib, ic];
+            let uvs = corner_uvs[ti];
+            let mut tri_out = [0u32; 3];
+            for c in 0..3 {
+                let vi = orig[c];
+                let uv = [
+                    if uvs[c][0].is_finite() { uvs[c][0] } else { 0.0 },
+                    if uvs[c][1].is_finite() { uvs[c][1] } else { 0.0 },
+                ];
+                let key = (vi, (uv[0] as f64 * 10000.0).round() as i64, (uv[1] as f64 * 10000.0).round() as i64);
+                let dst_i = *map.entry(key).or_insert_with(|| {
+                    let id = new_pos.len() as u32;
+                    let u = vi as usize;
+                    new_pos.push(self.positions[u]);
+                    if has_norm { new_norm.push(self.normals[u]); }
+                    new_col.push(self.colors[u]);
+                    new_uv.push(uv);
+                    if has_skin {
+                        new_sj.push(self.skin_joints[u]);
+                        new_sw.push(self.skin_weights[u]);
+                    }
+                    for (mi, (_, deltas)) in valid_morphs.iter().enumerate() {
+                        new_morphs[mi].push(deltas[u]);
+                    }
+                    id
+                });
+                tri_out[c] = dst_i;
+            }
+            new_idx.push(tri_out);
+        }
+
+        self.positions = new_pos;
+        if has_norm { self.normals = new_norm; }
+        self.colors = new_col;
+        self.uvs = new_uv;
+        if has_skin {
+            self.skin_joints = new_sj;
+            self.skin_weights = new_sw;
+        }
+        if !valid_morphs.is_empty() {
+            self.morph_targets.clear();
+            for ((k, _), deltas) in valid_morphs.into_iter().zip(new_morphs.into_iter()) {
+                self.morph_targets.insert(k, deltas);
+            }
+        }
+        self.indices = new_idx;
+        if has_norm && !self.flat_shading && self.normal_blend <= 1e-4 {
+            self.tri_normals = self.indices.iter().map(|&[a, b, c]| {
+                let pa = self.positions[a as usize];
+                let pb = self.positions[b as usize];
+                let pc = self.positions[c as usize];
+                (pb - pa).cross(pc - pa).norm_or(Vec3::Y)
+            }).collect();
+        } else {
+            self.compute_normals();
+        }
+    }
+
     pub fn merge(&mut self, other: &Mesh) {
+        if self.uv_periodic_u || self.uv_periodic_v {
+            self.resolve_periodic_uvs();
+        }
+        let owned_other;
+        let other = if other.uv_periodic_u || other.uv_periodic_v {
+            let mut c = other.clone();
+            c.resolve_periodic_uvs();
+            owned_other = c;
+            &owned_other
+        } else {
+            other
+        };
         let had_fc = !self.face_colors.is_empty() || !other.face_colors.is_empty();
         if had_fc && self.face_colors.len() != self.indices.len() {
             self.ensure_face_colors();
@@ -468,6 +633,8 @@ impl Mesh {
         if self.positions.is_empty() {
             return;
         }
+        let wrap_u = self.uv_periodic_u;
+        let wrap_v = self.uv_periodic_v;
         let n_orig = self.positions.len();
         let has_uv = self.uvs.len() == n_orig;
         let has_skin = self.skin_joints.len() == n_orig && self.skin_weights.len() == n_orig;
@@ -496,8 +663,18 @@ impl Mesh {
                     new_col[k][ch] = (new_col[k][ch] * c + self.colors[i][ch]) / (c + 1.0);
                 }
                 if has_uv {
-                    new_uv[k][0] = (new_uv[k][0] * c + self.uvs[i][0]) / (c + 1.0);
-                    new_uv[k][1] = (new_uv[k][1] * c + self.uvs[i][1]) / (c + 1.0);
+                    let mut u_add = self.uvs[i][0];
+                    if wrap_u && (u_add - new_uv[k][0]).abs() > 0.5 {
+                        if u_add < new_uv[k][0] { u_add += 1.0; } else { u_add -= 1.0; }
+                    }
+                    let mut v_add = self.uvs[i][1];
+                    if wrap_v && (v_add - new_uv[k][1]).abs() > 0.5 {
+                        if v_add < new_uv[k][1] { v_add += 1.0; } else { v_add -= 1.0; }
+                    }
+                    new_uv[k][0] = (new_uv[k][0] * c + u_add) / (c + 1.0);
+                    new_uv[k][1] = (new_uv[k][1] * c + v_add) / (c + 1.0);
+                    if wrap_u { new_uv[k][0] = new_uv[k][0].rem_euclid(1.0); }
+                    if wrap_v { new_uv[k][1] = new_uv[k][1].rem_euclid(1.0); }
                 }
                 if has_skin {
                     let acc = &mut skin_accum[k];
@@ -710,7 +887,19 @@ impl Mesh {
                 if has_uv {
                     let ua = self.uvs[u as usize];
                     let ub = self.uvs[v as usize];
-                    new_uv.push([0.5 * (ua[0] + ub[0]), 0.5 * (ua[1] + ub[1])]);
+                    let mut u0 = ua[0];
+                    let mut u1 = ub[0];
+                    if self.uv_periodic_u && (u1 - u0).abs() > 0.5 {
+                        if u0 < u1 { u0 += 1.0; } else { u1 += 1.0; }
+                    }
+                    let mut v0 = ua[1];
+                    let mut v1 = ub[1];
+                    if self.uv_periodic_v && (v1 - v0).abs() > 0.5 {
+                        if v0 < v1 { v0 += 1.0; } else { v1 += 1.0; }
+                    }
+                    let um = if self.uv_periodic_u { (0.5 * (u0 + u1)).rem_euclid(1.0) } else { 0.5 * (u0 + u1) };
+                    let vm = if self.uv_periodic_v { (0.5 * (v0 + v1)).rem_euclid(1.0) } else { 0.5 * (v0 + v1) };
+                    new_uv.push([um, vm]);
                 }
                 if has_skin {
                     let (bj, bw) = Self::blend_skin_pair(
@@ -1995,6 +2184,27 @@ pub fn make_strand_ext(
         0.0
     };
 
+    // Cumulative arc length along the spline for isotropic curve-following V UVs
+    let mut arc_lens = Vec::with_capacity(samples);
+    let mut acc_len = 0.0f32;
+    arc_lens.push(0.0);
+    for i in 1..samples {
+        acc_len += path[i].0.dist(path[i - 1].0);
+        arc_lens.push(acc_len);
+    }
+    let total_arc = if closed && samples >= 2 {
+        acc_len + path[0].0.dist(path[samples - 1].0)
+    } else {
+        acc_len
+    }.max(1e-4);
+    let avg_r = path.iter().map(|p| 0.5 * (p.1 + p.2)).sum::<f32>() / samples.max(1) as f32;
+    let mean_circ = (std::f32::consts::TAU * avg_r).max(1e-3);
+    let v_repeat = if closed {
+        (total_arc / mean_circ).round().max(1.0)
+    } else {
+        (total_arc / mean_circ).max(0.25)
+    };
+
     let mut ring_offsets = Vec::with_capacity(samples);
     for i in 0..samples {
         let (center, rx, ry, tw) = path[i];
@@ -2005,11 +2215,17 @@ pub fn make_strand_ext(
 
         let base = m.positions.len() as u32;
         ring_offsets.push(base);
+        let v_coord = if closed {
+            arc_lens[i] / total_arc
+        } else {
+            (1.0 - arc_lens[i] / total_arc) * v_repeat
+        };
         for s in 0..sides {
             let ang = (s as f32 / sides as f32) * std::f32::consts::TAU;
             let (px, py) = profile_point(profile, ang, s);
             let p = center + rr * (px * rx) + uu * (py * ry);
             m.add_vert(p, color);
+            m.uvs.push([s as f32 / sides as f32, v_coord]);
         }
     }
 
@@ -2032,6 +2248,7 @@ pub fn make_strand_ext(
     } else {
         if cap_start {
             let c0 = m.add_vert(path[0].0, color);
+            m.uvs.push([0.5, v_repeat]);
             let r0 = ring_offsets[0];
             for s in 0..sides {
                 let sn = (s + 1) % sides;
@@ -2042,6 +2259,7 @@ pub fn make_strand_ext(
             let last = samples - 1;
             let tip = path[last].0 + tangents[last] * (path[last].1.min(path[last].2) * 0.45);
             let ce = m.add_vert(tip, color);
+            m.uvs.push([0.5, 0.0]);
             let re = ring_offsets[last];
             for s in 0..sides {
                 let sn = (s + 1) % sides;
@@ -2049,6 +2267,8 @@ pub fn make_strand_ext(
             }
         }
     }
+    m.uv_periodic_u = true;
+    m.uv_periodic_v = closed;
     if closed || (cap_start && cap_end) {
         m.fix_winding();
     }
@@ -2426,10 +2646,25 @@ pub fn make_param_loft(
         return m;
     }
     let sides = sides.clamp(6, 64);
+    let mut arc_lens = Vec::with_capacity(rings.len());
+    let mut acc = 0.0f32;
+    arc_lens.push(0.0);
+    for ir in 1..rings.len() {
+        let p0 = Vec3::new(rings[ir - 1][3], rings[ir - 1][0], rings[ir - 1][4]);
+        let p1 = Vec3::new(rings[ir][3], rings[ir][0], rings[ir][4]);
+        acc += p1.dist(p0);
+        arc_lens.push(acc);
+    }
+    let total_arc = acc.max(1e-4);
+    let avg_r = rings.iter().map(|r| 0.5 * (r[1] + r[2])).sum::<f32>() / rings.len() as f32;
+    let mean_circ = (std::f32::consts::TAU * avg_r).max(1e-3);
+    let v_repeat = (total_arc / mean_circ).max(0.25);
+
     let mut ring_ids: Vec<Vec<u32>> = Vec::with_capacity(rings.len());
-    for &[y, rx, rz, cx, cz, flat_front, twist_deg, squareness] in rings {
+    for (ir, &[y, rx, rz, cx, cz, flat_front, twist_deg, squareness]) in rings.iter().enumerate() {
         let mut ids = Vec::with_capacity(sides);
         let tw = twist_deg.to_radians();
+        let v_coord = (1.0 - arc_lens[ir] / total_arc) * v_repeat;
         for s in 0..sides {
             let a = tw + (s as f32 / sides as f32) * std::f32::consts::TAU;
             let (sa, ca) = a.sin_cos();
@@ -2446,6 +2681,7 @@ pub fn make_param_loft(
             }
             let x = ux * rx;
             ids.push(m.add_vert(Vec3::new(cx + x, y, cz + z), color));
+            m.uvs.push([s as f32 / sides as f32, v_coord]);
         }
         ring_ids.push(ids);
     }
@@ -2462,6 +2698,7 @@ pub fn make_param_loft(
     if cap_bottom {
         let r0 = rings[0];
         let bc = m.add_vert(Vec3::new(r0[3], r0[0], r0[4]), color);
+        m.uvs.push([0.5, v_repeat]);
         for s in 0..sides {
             let sn = (s + 1) % sides;
             m.add_tri(bc, ring_ids[0][s], ring_ids[0][sn]);
@@ -2470,12 +2707,14 @@ pub fn make_param_loft(
     if cap_top {
         let rl = rings[rings.len() - 1];
         let tc = m.add_vert(Vec3::new(rl[3], rl[0], rl[4]), color);
+        m.uvs.push([0.5, 0.0]);
         let last = ring_ids.len() - 1;
         for s in 0..sides {
             let sn = (s + 1) % sides;
             m.add_tri(tc, ring_ids[last][sn], ring_ids[last][s]);
         }
     }
+    m.uv_periodic_u = true;
     if cap_bottom && cap_top {
         m.fix_winding();
     }
@@ -2490,19 +2729,41 @@ pub fn make_loft_rings(rings: &[Vec<[f32; 3]>], cap_bottom: bool, cap_top: bool,
         return m;
     }
     let sides = rings[0].len();
-    let mut ring_ids = Vec::with_capacity(rings.len());
-    for ring in rings {
-        if ring.len() != sides {
-            continue;
+    let valid_rings: Vec<&Vec<[f32; 3]>> = rings.iter().filter(|r| r.len() == sides).collect();
+    if valid_rings.len() < 2 {
+        return m;
+    }
+    let ring_centers: Vec<Vec3> = valid_rings.iter().map(|r| {
+        let mut c = Vec3::ZERO;
+        for &p in *r { c += Vec3::from_arr(p); }
+        c * (1.0 / sides as f32)
+    }).collect();
+    let mut arc_lens = Vec::with_capacity(valid_rings.len());
+    let mut acc = 0.0f32;
+    arc_lens.push(0.0);
+    for ir in 1..ring_centers.len() {
+        acc += ring_centers[ir].dist(ring_centers[ir - 1]);
+        arc_lens.push(acc);
+    }
+    let total_arc = acc.max(1e-4);
+    let avg_circ: f32 = valid_rings.iter().map(|r| {
+        let mut p_len = 0.0f32;
+        for s in 0..sides {
+            p_len += Vec3::from_arr(r[s]).dist(Vec3::from_arr(r[(s + 1) % sides]));
         }
+        p_len
+    }).sum::<f32>() / valid_rings.len() as f32;
+    let v_repeat = (total_arc / avg_circ.max(1e-3)).max(0.25);
+
+    let mut ring_ids = Vec::with_capacity(valid_rings.len());
+    for (ir, ring) in valid_rings.iter().enumerate() {
         let mut ids = Vec::with_capacity(sides);
-        for &p in ring {
+        let v_coord = (1.0 - arc_lens[ir] / total_arc) * v_repeat;
+        for (s, &p) in ring.iter().enumerate() {
             ids.push(m.add_vert(Vec3::from_arr(p), color));
+            m.uvs.push([s as f32 / sides as f32, v_coord]);
         }
         ring_ids.push(ids);
-    }
-    if ring_ids.len() < 2 {
-        return m;
     }
     for ir in 0..ring_ids.len() - 1 {
         for s in 0..sides {
@@ -2511,23 +2772,154 @@ pub fn make_loft_rings(rings: &[Vec<[f32; 3]>], cap_bottom: bool, cap_top: bool,
         }
     }
     if cap_bottom {
-        let mut cen = Vec3::ZERO;
-        for &p in &rings[0] { cen += Vec3::from_arr(p); }
-        cen = cen * (1.0 / sides as f32);
-        let bc = m.add_vert(cen, color);
+        let bc = m.add_vert(ring_centers[0], color);
+        m.uvs.push([0.5, v_repeat]);
         for s in 0..sides { m.add_tri(bc, ring_ids[0][s], ring_ids[0][(s + 1) % sides]); }
     }
     if cap_top {
         let last = ring_ids.len() - 1;
-        let mut cen = Vec3::ZERO;
-        for &vid in &ring_ids[last] { cen += m.positions[vid as usize]; }
-        cen = cen * (1.0 / sides as f32);
-        let tc = m.add_vert(cen, color);
+        let tc = m.add_vert(ring_centers[last], color);
+        m.uvs.push([0.5, 0.0]);
         for s in 0..sides { m.add_tri(tc, ring_ids[last][(s + 1) % sides], ring_ids[last][s]); }
     }
+    m.uv_periodic_u = true;
     if cap_bottom && cap_top {
         m.fix_winding();
     }
+    m.compute_normals();
+    m
+}
+
+/// Subdivided zero-thickness curved foliage / decal card with exact native `[0..1]^2` parametric UVs!
+/// Ideal for AAA alpha-cutout tropical leaves (Monstera, palm fronds, ferns), hanging moss, feathers, and decals.
+#[allow(clippy::too_many_arguments)]
+pub fn make_card(
+    width: f32,
+    length: f32,
+    segs_u: usize,
+    segs_v: usize,
+    bend_deg: f32,
+    arch: f32,
+    cup: f32,
+    twist_deg: f32,
+    taper_base: f32,
+    taper_tip: f32,
+    pivot: &str,
+    axis: &str,
+    color: [f32; 3],
+) -> Mesh {
+    let mut m = Mesh::new();
+    let w = width.max(0.002);
+    let len = length.max(0.002);
+    let su = segs_u.clamp(1, 32);
+    let sv = segs_v.clamp(1, 48);
+    let bend_rad = bend_deg.clamp(-240.0, 240.0).to_radians();
+    let twist_rad = twist_deg.clamp(-360.0, 360.0).to_radians();
+    let tb = taper_base.clamp(0.02, 2.0);
+    let tt = taper_tip.clamp(0.02, 2.0);
+    let ax = axis.trim().to_ascii_lowercase();
+    let is_up_y = ax == "y" || ax == "+y" || ax == "up";
+    let is_down_y = ax == "-y" || ax == "down" || ax == "hang";
+
+    // Precompute exact arc-length spine curve + frame along t in [0..1]
+    let eval_spine = |t: f32| -> (f32, f32) {
+        let (along, perp) = if bend_rad.abs() > 1e-4 {
+            let th = bend_rad * t;
+            (len * th.sin() / bend_rad, -len * (1.0 - th.cos()) / bend_rad)
+        } else {
+            (len * t, 0.0)
+        };
+        let arch_off = arch * len * 4.0 * t * (1.0 - t);
+        (along, perp + arch_off)
+    };
+    let to_world = |along: f32, perp: f32| -> Vec3 {
+        if is_up_y {
+            Vec3::new(0.0, along, -perp)
+        } else if is_down_y {
+            Vec3::new(0.0, -along, -perp)
+        } else {
+            Vec3::new(0.0, perp, along)
+        }
+    };
+
+    let mut spine_pts = Vec::with_capacity(sv + 1);
+    for iv in 0..=sv {
+        let t = iv as f32 / sv as f32;
+        let (al, pe) = eval_spine(t);
+        spine_pts.push(to_world(al, pe));
+    }
+    let center_shift = if pivot.eq_ignore_ascii_case("center") {
+        let (al_m, pe_m) = eval_spine(0.5);
+        to_world(al_m, pe_m)
+    } else {
+        Vec3::ZERO
+    };
+
+    let smoothstep = |x: f32| -> f32 {
+        let c = x.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+
+    let cols = su + 1;
+    for iv in 0..=sv {
+        let t = iv as f32 / sv as f32;
+        let p_c = spine_pts[iv] - center_shift;
+        let fwd = if iv == 0 {
+            (spine_pts[1] - spine_pts[0]).norm_or(Vec3::Z)
+        } else if iv == sv {
+            (spine_pts[sv] - spine_pts[sv - 1]).norm_or(Vec3::Z)
+        } else {
+            (spine_pts[iv + 1] - spine_pts[iv - 1]).norm_or(Vec3::Z)
+        };
+        let base_right = Vec3::X;
+        let base_up = if is_up_y {
+            base_right.cross(fwd).norm_or(Vec3::Z)
+        } else {
+            fwd.cross(base_right).norm_or(if is_down_y { Vec3::Z } else { Vec3::Y })
+        };
+        let (st, ct) = (twist_rad * t).sin_cos();
+        let rr = base_right * ct + base_up * st;
+        let uu = -base_right * st + base_up * ct;
+
+        // Taper profile: 1.0 across full card by default (tb=1, tt=1) so alpha cutouts map 1:1
+        let wf = if (tb - 1.0).abs() > 1e-4 && t < 0.30 {
+            tb + (1.0 - tb) * smoothstep(t / 0.30)
+        } else if (tt - 1.0).abs() > 1e-4 && t > 0.65 {
+            1.0 + (tt - 1.0) * smoothstep((t - 0.65) / 0.35)
+        } else {
+            1.0
+        };
+        let cup_env = 0.35 + 0.65 * (4.0 * t * (1.0 - t)).max(0.0).sqrt();
+        // PNG convention: v=0 top of image, v=1 bottom.
+        // Hanging moss (-y): v=0 top anchor, v=1 bottom tip. Upright/horizontal: v=1 stem base, v=0 leaf tip.
+        let v_uv = if is_down_y { t } else { 1.0 - t };
+
+        for iu in 0..=su {
+            let u_frac = iu as f32 / su as f32;
+            let lat = (u_frac - 0.5) * 2.0; // -1..+1
+            let cup_h = cup * w * lat * lat * cup_env;
+            let pos = p_c + rr * (lat * 0.5 * w * wf) + uu * cup_h;
+            m.add_vert(pos, color);
+            m.uvs.push([u_frac, v_uv]);
+        }
+    }
+
+    for iv in 0..sv {
+        for iu in 0..su {
+            let v00 = (iv * cols + iu) as u32;
+            let v10 = v00 + 1;
+            let v01 = ((iv + 1) * cols + iu) as u32;
+            let v11 = v01 + 1;
+            if is_up_y {
+                m.add_quad(v00, v10, v11, v01);
+            } else {
+                m.add_quad(v00, v01, v11, v10);
+            }
+        }
+    }
+    m.flat_shading = false;
+    m.uv_periodic_u = false;
+    m.uv_periodic_v = false;
     m.compute_normals();
     m
 }

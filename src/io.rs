@@ -359,7 +359,33 @@ pub fn export_obj(path: &Path, raw_scene: &SceneData) -> Result<(), String> {
             let c = vert_cols[i];
             writeln!(f, "v {:.5} {:.5} {:.5} {:.4} {:.4} {:.4}", p.x, p.y, p.z, c[0], c[1], c[2]).map_err(|e| e.to_string())?;
         }
-        if has_uv {
+        // Build seam-unwrapped VT table when mesh has periodic parametric UVs (preserves 100% manifold `v`/`vn`!)
+        let mut custom_vts: Vec<[f32; 2]> = Vec::new();
+        let mut tri_vt_idx: Vec<[usize; 3]> = Vec::new();
+        let use_periodic_vt = has_uv && (part.mesh.uv_periodic_u || part.mesh.uv_periodic_v);
+        if use_periodic_vt {
+            let mut vt_map: std::collections::HashMap<(i64, i64), usize> = std::collections::HashMap::with_capacity(nv * 2);
+            tri_vt_idx.reserve(part.mesh.indices.len());
+            for &[a, b, c] in &part.mesh.indices {
+                let uvs = part.mesh.tri_uvs(a, b, c);
+                let mut idx3 = [0usize; 3];
+                for k in 0..3 {
+                    let u = if uvs[k][0].is_finite() { uvs[k][0] } else { 0.0 };
+                    let v = if uvs[k][1].is_finite() { uvs[k][1] } else { 0.0 };
+                    let key = ((u as f64 * 100000.0).round() as i64, (v as f64 * 100000.0).round() as i64);
+                    let id = *vt_map.entry(key).or_insert_with(|| {
+                        let new_id = custom_vts.len();
+                        custom_vts.push([u, v]);
+                        new_id
+                    });
+                    idx3[k] = id;
+                }
+                tri_vt_idx.push(idx3);
+            }
+            for &[u, v] in &custom_vts {
+                writeln!(f, "vt {:.5} {:.5}", u, 1.0 - v).map_err(|e| e.to_string())?;
+            }
+        } else if has_uv {
             for &[u, v] in &part.mesh.uvs {
                 // OBJ V=0 is bottom-left; flip back from Karv/glTF top-left origin so OBJ round-trips identically!
                 writeln!(f, "vt {:.5} {:.5}", u, 1.0 - v).map_err(|e| e.to_string())?;
@@ -370,22 +396,27 @@ pub fn export_obj(path: &Path, raw_scene: &SceneData) -> Result<(), String> {
                 writeln!(f, "vn {:.5} {:.5} {:.5}", n.x, n.y, n.z).map_err(|e| e.to_string())?;
             }
         }
-        for &[a, b, c] in &part.mesh.indices {
+        for (ti, &[a, b, c]) in part.mesh.indices.iter().enumerate() {
             let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            let (ta, tb, tc) = if use_periodic_vt {
+                (tri_vt_idx[ti][0], tri_vt_idx[ti][1], tri_vt_idx[ti][2])
+            } else {
+                (ia, ib, ic)
+            };
             match (has_uv, has_vn) {
                 (true, true) => writeln!(
                     f,
                     "f {}/{}/{} {}/{}/{} {}/{}/{}",
-                    ia + v_off, ia + vt_off, ia + vn_off,
-                    ib + v_off, ib + vt_off, ib + vn_off,
-                    ic + v_off, ic + vt_off, ic + vn_off,
+                    ia + v_off, ta + vt_off, ia + vn_off,
+                    ib + v_off, tb + vt_off, ib + vn_off,
+                    ic + v_off, tc + vt_off, ic + vn_off,
                 ).map_err(|e| e.to_string())?,
                 (true, false) => writeln!(
                     f,
                     "f {}/{} {}/{} {}/{}",
-                    ia + v_off, ia + vt_off,
-                    ib + v_off, ib + vt_off,
-                    ic + v_off, ic + vt_off,
+                    ia + v_off, ta + vt_off,
+                    ib + v_off, tb + vt_off,
+                    ic + v_off, tc + vt_off,
                 ).map_err(|e| e.to_string())?,
                 (false, true) => writeln!(
                     f,
@@ -402,7 +433,7 @@ pub fn export_obj(path: &Path, raw_scene: &SceneData) -> Result<(), String> {
             }
         }
         v_off += nv;
-        if has_uv { vt_off += nv; }
+        if has_uv { vt_off += if use_periodic_vt { custom_vts.len() } else { nv }; }
         if has_vn { vn_off += nv; }
     }
     Ok(())
@@ -795,6 +826,7 @@ pub fn export_glb(path: &Path, scene: &SceneData) -> Result<(), String> {
         if need_proc_uvs && mm.uvs.len() != mm.positions.len() {
             crate::modeling::uv_unwrap_mesh(&mut mm, "box", 1.0);
         }
+        mm.resolve_periodic_uvs();
         let has_uvs = mm.uvs.len() == mm.positions.len();
         let has_fc = mm.face_colors.len() == mm.indices.len();
 

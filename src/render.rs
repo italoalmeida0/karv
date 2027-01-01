@@ -627,9 +627,7 @@ impl ShadowMap {
                         let w2 = 1.0 - w0 - w1;
                         if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
                             if let Some(mt) = mask_tex {
-                                let ua = m.uvs[a as usize];
-                                let ub = m.uvs[b as usize];
-                                let uc = m.uvs[c as usize];
+                                let [ua, ub, uc] = m.tri_uvs(a, b, c);
                                 let u = w0 * ua[0] + w1 * ub[0] + w2 * uc[0];
                                 let v = w0 * ua[1] + w1 * ub[1] + w2 * uc[1];
                                 if mt.sample_bilinear(u, v)[3] < cutoff {
@@ -949,7 +947,8 @@ fn render_view(
                 let iza = if cam.ortho { 1.0 } else { 1.0 / (pa - cam.eye).dot(cam_fwd).max(1e-4) };
                 let izb = if cam.ortho { 1.0 } else { 1.0 / (pb - cam.eye).dot(cam_fwd).max(1e-4) };
                 let izc = if cam.ortho { 1.0 } else { 1.0 / (pc - cam.eye).dot(cam_fwd).max(1e-4) };
-                (m.uvs[a as usize], m.uvs[b as usize], m.uvs[c as usize], iza, izb, izc)
+                let [ua, ub, uc] = m.tri_uvs(a, b, c);
+                (ua, ub, uc, iza, izb, izc)
             } else {
                 ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0], 1.0, 1.0, 1.0)
             };
