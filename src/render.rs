@@ -83,6 +83,7 @@ pub struct RenderOptions {
     pub render_marks: Option<[f32; 4]>, // [x1, y1, x2, y2] in render pixels or normalized 0..1
     pub custom_mask: Option<CachedImage>,
     pub shadow_reject: bool,
+    pub render_region: Option<[f32; 4]>, // Optional normalized [x0, y0, x1, y1] sub-frame region for fast surgical renders
     pub title: Option<String>,
 }
 
@@ -133,6 +134,7 @@ impl Default for RenderOptions {
             render_marks: None,
             custom_mask: None,
             shadow_reject: true,
+            render_region: None,
             title: None,
         }
     }
@@ -2249,6 +2251,7 @@ pub fn render_scene(
                         aperture_override: opts.aperture,
                         focus_dist_override: opts.focus_dist,
                         frame_index: 0,
+                        crop_rect: None,
                     };
                     crate::pathtrace::render_pathtraced_with_bvh(
                         scene, &bvh, bounds, cam.eye, cam.target, cam.fov_deg, &pt_cfg, None,
@@ -2362,6 +2365,8 @@ pub fn render_scene(
     } else if matches!(opts.mode, RenderMode::PathTrace) {
         let aspect = opts.width as f32 / opts.height.max(1) as f32;
         let cam = make_camera(bounds, &opts.view, aspect, opts.yaw_deg, opts.pitch_deg, opts.fov_deg, opts.fixed_dist, opts.custom_camera.as_ref());
+        let crop_rect = resolve_crop_rect(opts.render_region, opts.width, opts.height);
+        let (out_w, out_h) = crop_rect.map(|r| (r[2], r[3])).unwrap_or((opts.width, opts.height));
         let pt_cfg = crate::pathtrace::PathTraceConfig {
             width: opts.width,
             height: opts.height,
@@ -2373,6 +2378,7 @@ pub fn render_scene(
             aperture_override: opts.aperture,
             focus_dist_override: opts.focus_dist,
             frame_index: 0,
+            crop_rect,
         };
         let rgba = crate::pathtrace::render_pathtraced(
             scene,
@@ -2386,11 +2392,11 @@ pub fn render_scene(
             None,
         );
         let mut fb = Framebuffer {
-            w: opts.width,
-            h: opts.height,
+            w: out_w,
+            h: out_h,
             rgba,
-            depth: vec![1.0; (opts.width * opts.height) as usize],
-            sil_mask: vec![false; (opts.width * opts.height) as usize],
+            depth: vec![1.0; (out_w * out_h) as usize],
+            sil_mask: vec![false; (out_w * out_h) as usize],
         };
         let pt_cam = if cam.ortho {
             let fwd = (cam.target - cam.eye).norm_or(Vec3::new(0.0, 0.0, -1.0));
@@ -2414,12 +2420,18 @@ pub fn render_scene(
         } else {
             cam
         };
-        draw_scene_overlays(&mut fb, scene, opts, &pt_cam, opts.width, opts.height);
+        if crop_rect.is_none() {
+            draw_scene_overlays(&mut fb, scene, opts, &pt_cam, opts.width, opts.height);
+        }
         if opts.show_labels {
-            let ltag = format!("PATHTRACE {}SPP{}", pt_cfg.samples, if pt_cfg.denoise { " +SVGF" } else { "" });
+            let ltag = if crop_rect.is_some() {
+                format!("PATHTRACE {}SPP{} [REGION]", pt_cfg.samples, if pt_cfg.denoise { " +SVGF" } else { "" })
+            } else {
+                format!("PATHTRACE {}SPP{}", pt_cfg.samples, if pt_cfg.denoise { " +SVGF" } else { "" })
+            };
             fb.draw_pill_label(6, 6, &ltag, [248, 250, 255], [22, 28, 38], 1);
         }
-        let meta = serde_json::json!({
+        let mut meta = serde_json::json!({
             "mode": "PathTrace",
             "lighting": opts.lighting,
             "samples": pt_cfg.samples,
@@ -2431,11 +2443,18 @@ pub fn render_scene(
             "verts": scene.total_verts(),
             "tris": scene.total_tris(),
         });
+        if let Some(rr) = opts.render_region {
+            meta["region"] = serde_json::json!(rr);
+            meta["full_width"] = serde_json::json!(opts.width);
+            meta["full_height"] = serde_json::json!(opts.height);
+        }
         (fb, meta)
     } else if matches!(opts.mode, RenderMode::Studio) {
         let aspect = opts.width as f32 / opts.height.max(1) as f32;
         let cam = make_camera(bounds, &opts.view, aspect, opts.yaw_deg, opts.pitch_deg, opts.fov_deg, opts.fixed_dist, opts.custom_camera.as_ref());
-        let rgba = crate::raytrace::render_studio_raytraced(
+        let crop_rect = resolve_crop_rect(opts.render_region, opts.width, opts.height);
+        let (out_w, out_h) = crop_rect.map(|r| (r[2], r[3])).unwrap_or((opts.width, opts.height));
+        let rgba = crate::raytrace::render_studio_raytraced_region(
             scene,
             bounds,
             cam.eye,
@@ -2443,6 +2462,7 @@ pub fn render_scene(
             cam.fov_deg,
             opts.width,
             opts.height,
+            crop_rect,
             opts.ao_rays,
             &opts.lighting,
             opts.only_part.as_deref(),
@@ -2451,11 +2471,11 @@ pub fn render_scene(
             opts.ssaa,
         );
         let mut fb = Framebuffer {
-            w: opts.width,
-            h: opts.height,
+            w: out_w,
+            h: out_h,
             rgba,
-            depth: vec![1.0; (opts.width * opts.height) as usize],
-            sil_mask: vec![false; (opts.width * opts.height) as usize],
+            depth: vec![1.0; (out_w * out_h) as usize],
+            sil_mask: vec![false; (out_w * out_h) as usize],
         };
         // Match raytracer's exact perspective basis for pixel-accurate overlays even on ortho-named views (front/right/top)!
         let studio_cam = if cam.ortho {
@@ -2480,16 +2500,19 @@ pub fn render_scene(
         } else {
             cam
         };
-        draw_scene_overlays(&mut fb, scene, opts, &studio_cam, opts.width, opts.height);
+        if crop_rect.is_none() {
+            draw_scene_overlays(&mut fb, scene, opts, &studio_cam, opts.width, opts.height);
+        }
         if opts.show_labels {
-            let ltag = if opts.lighting.is_empty() || opts.lighting == "studio" {
+            let base_tag = if opts.lighting.is_empty() || opts.lighting == "studio" {
                 format!("STUDIO PBR ({}R)", opts.ao_rays)
             } else {
                 format!("PBR {} ({}R)", opts.lighting.to_ascii_uppercase(), opts.ao_rays)
             };
+            let ltag = if crop_rect.is_some() { format!("{base_tag} [REGION]") } else { base_tag };
             fb.draw_pill_label(6, 6, &ltag, [248, 250, 255], [22, 28, 38], 1);
         }
-        let meta = serde_json::json!({
+        let mut meta = serde_json::json!({
             "mode": "Studio",
             "lighting": opts.lighting,
             "ao_rays": opts.ao_rays,
@@ -2501,9 +2524,15 @@ pub fn render_scene(
             "verts": scene.total_verts(),
             "tris": scene.total_tris(),
         });
+        if let Some(rr) = opts.render_region {
+            meta["region"] = serde_json::json!(rr);
+            meta["full_width"] = serde_json::json!(opts.width);
+            meta["full_height"] = serde_json::json!(opts.height);
+        }
         (fb, meta)
     } else {
-        let fb = if opts.ssaa {
+        let crop_rect = resolve_crop_rect(opts.render_region, opts.width, opts.height);
+        let full_fb = if opts.ssaa {
             let hi = render_view(scene, opts, bounds, &opts.view, opts.width * 2, opts.height * 2, shadow_map.as_ref(), diff_map_opt.as_ref());
             let mut ds = downsample_2x(&hi);
             let aspect = opts.width as f32 / opts.height.max(1) as f32;
@@ -2513,7 +2542,12 @@ pub fn render_scene(
         } else {
             render_view(scene, opts, bounds, &opts.view, opts.width, opts.height, shadow_map.as_ref(), diff_map_opt.as_ref())
         };
-        let meta = serde_json::json!({
+        let fb = if let Some(cr) = crop_rect {
+            crop_framebuffer(&full_fb, cr)
+        } else {
+            full_fb
+        };
+        let mut meta = serde_json::json!({
             "mode": format!("{:?}", opts.mode),
             "sheet": false,
             "view": opts.view,
@@ -2524,8 +2558,52 @@ pub fn render_scene(
             "tris": scene.total_tris(),
             "diff": diff_stats,
         });
+        if let Some(rr) = opts.render_region {
+            meta["region"] = serde_json::json!(rr);
+            meta["full_width"] = serde_json::json!(opts.width);
+            meta["full_height"] = serde_json::json!(opts.height);
+        }
         (fb, meta)
     }
+}
+
+fn resolve_crop_rect(region: Option<[f32; 4]>, w: u32, h: u32) -> Option<[u32; 4]> {
+    let [rx0, ry0, rx1, ry1] = region?;
+    let wf = w.max(1) as f32;
+    let hf = h.max(1) as f32;
+    let min_w = 16u32.min(w.max(1));
+    let min_h = 16u32.min(h.max(1));
+    let mut x0 = (rx0.clamp(0.0, 1.0) * wf).floor() as u32;
+    let mut y0 = (ry0.clamp(0.0, 1.0) * hf).floor() as u32;
+    let x1 = (rx1.clamp(0.0, 1.0) * wf).ceil() as u32;
+    let y1 = (ry1.clamp(0.0, 1.0) * hf).ceil() as u32;
+    x0 = x0.min(w.saturating_sub(min_w));
+    y0 = y0.min(h.saturating_sub(min_h));
+    let cw = x1.saturating_sub(x0).max(min_w).min(w.saturating_sub(x0));
+    let ch = y1.saturating_sub(y0).max(min_h).min(h.saturating_sub(y0));
+    Some([x0, y0, cw, ch])
+}
+
+fn crop_framebuffer(src: &Framebuffer, rect: [u32; 4]) -> Framebuffer {
+    let [x0, y0, cw, ch] = rect;
+    let sw = src.w as usize;
+    let cwu = cw as usize;
+    let chu = ch as usize;
+    let mut rgba = vec![0u8; cwu * chu * 4];
+    let mut depth = vec![1.0f32; cwu * chu];
+    let mut sil_mask = vec![false; cwu * chu];
+    for ly in 0..chu {
+        let sy = y0 as usize + ly;
+        let src_row = sy * sw + x0 as usize;
+        let dst_row = ly * cwu;
+        rgba[dst_row * 4..(dst_row + cwu) * 4]
+            .copy_from_slice(&src.rgba[src_row * 4..(src_row + cwu) * 4]);
+        depth[dst_row..dst_row + cwu]
+            .copy_from_slice(&src.depth[src_row..src_row + cwu]);
+        sil_mask[dst_row..dst_row + cwu]
+            .copy_from_slice(&src.sil_mask[src_row..src_row + cwu]);
+    }
+    Framebuffer { w: cw, h: ch, rgba, depth, sil_mask }
 }
 
 fn crop_fb_clone(src: &Framebuffer) -> Framebuffer {

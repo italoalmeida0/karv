@@ -277,7 +277,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "temporal", "temporal_denoise", "exposure", "aperture", "focus_dist",
         "lighting", "shadows", "ssaa", "ao_rays", "grid", "rulers", "wire", "bbox",
         "handles", "lattice", "faces", "verts", "labels", "skeleton", "title",
-        "only_part", "only", "zoom_part", "zoom_box", "slice", "ref_compare", "part_compare",
+        "only_part", "only", "zoom_part", "zoom_box", "region", "crop", "slice", "ref_compare", "part_compare",
         "ref_crop", "use_ref_camera", "align", "overlay", "ref_marks", "render_marks",
         "mask", "ref_mask", "shadow_reject",
         "parts", "exclude_groups", "exclude_parts", "verbose",
@@ -437,9 +437,9 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "tex_noise" => Some(&[
             "name", "tex", "kind", "noise", "channel", "freq", "octaves", "oct", "seed",
             "warp_amp", "warp_freq", "min", "min_val", "max", "max_val", "ramp", "colors",
-            "blend", "alpha", "cols", "rows", "mortar",
+            "blend", "alpha", "preserve_alpha", "cols", "rows", "mortar",
         ]),
-        "tex_expr" => Some(&["name", "tex", "channel", "expr", "blend", "alpha"]),
+        "tex_expr" => Some(&["name", "tex", "channel", "expr", "blend", "alpha", "preserve_alpha"]),
         "tex_filter" => Some(&[
             "name", "tex", "filter", "kind", "channel", "radius", "strength", "amount",
             "min", "black", "max", "white", "gamma", "hue", "sat", "light", "val", "color", "freq", "seed",
@@ -454,7 +454,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         ]),
         "tex_apply" => Some(&[
             "name", "tex", "part", "parts", "group", "normal_scale", "normal_strength",
-            "roughness", "metallic", "emissive_strength", "alpha_mode", "tint", "keep_vertex_color",
+            "roughness", "roughness_scale", "metallic", "metallic_scale", "emissive_strength", "alpha_mode", "tint", "keep_vertex_color",
             "uv_mode", "tile_size", "scale", "uv_scale", "offset", "uv_offset",
             "rotate_deg", "uv_rotate_deg", "flip_u", "flip_v",
         ]),
@@ -991,10 +991,12 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
     }
     let mode = RenderMode::from_str(mode_s);
     let mut warnings = Vec::new();
-    // Default to single-view (sheet=false) for Studio PBR OR when caller explicitly requests a specific view/yaw/pitch!
+    // Default to single-view (sheet=false) for Studio/PathTrace, explicit view/yaw/pitch, OR region/crop!
+    let raw_region = r.get("region").or_else(|| r.get("crop")).filter(|v| !v.is_null());
     let explicit_view = r.get("view").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
         || r.get("yaw").is_some()
-        || r.get("pitch").is_some();
+        || r.get("pitch").is_some()
+        || raw_region.is_some();
     let sheet = match r.get("sheet").and_then(|v| v.as_bool()) {
         Some(b) => b,
         None => if matches!(mode, RenderMode::Studio | RenderMode::PathTrace) || explicit_view { false } else { default_sheet },
@@ -1220,6 +1222,44 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         render_marks,
         custom_mask,
         shadow_reject: b1(r.get("shadow_reject"), true),
+        render_region: if let Some(rv) = raw_region {
+            if sheet {
+                warnings.push("inspect 'region'/'crop' applies to single-view renders only (pass sheet=false)".into());
+                None
+            } else {
+                let arr = rv.as_array().ok_or("inspect 'region' must be a 4-element array [x0, y0, x1, y1]")?;
+                if arr.len() != 4 {
+                    return Err(format!("inspect 'region' expects 4 elements [x0, y0, x1, y1], got {}", arr.len()));
+                }
+                let mut vals = [0.0f32; 4];
+                for i in 0..4 {
+                    let f = arr[i].as_f64().ok_or_else(|| format!("inspect 'region[{i}]' must be a number"))? as f32;
+                    if !f.is_finite() {
+                        return Err(format!("inspect 'region[{i}]' must be finite"));
+                    }
+                    vals[i] = f;
+                }
+                // Support both normalized [0..1] and pixel coordinates (when any coord > 1.0001)
+                let is_px = vals.iter().any(|&v| v > 1.0001);
+                let (mut x0, mut y0, mut x1, mut y1) = if is_px {
+                    (vals[0] / width as f32, vals[1] / height as f32, vals[2] / width as f32, vals[3] / height as f32)
+                } else {
+                    (vals[0], vals[1], vals[2], vals[3])
+                };
+                if x0 > x1 { std::mem::swap(&mut x0, &mut x1); }
+                if y0 > y1 { std::mem::swap(&mut y0, &mut y1); }
+                x0 = x0.clamp(0.0, 1.0);
+                y0 = y0.clamp(0.0, 1.0);
+                x1 = x1.clamp(0.0, 1.0);
+                y1 = y1.clamp(0.0, 1.0);
+                if (x1 - x0) < 1e-4 || (y1 - y0) < 1e-4 {
+                    return Err("inspect 'region' must have non-zero width and height inside frame bounds".into());
+                }
+                Some([x0, y0, x1, y1])
+            }
+        } else {
+            None
+        },
         title: r.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()),
     }, warnings))
 }
@@ -4770,7 +4810,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 let mut m = if let Some(pr) = preset_opt {
                     let mut pm = crate::scene::Material::from_preset(pr);
                     let is_em_preset = matches!(pr.trim().to_ascii_lowercase().as_str(), "emissive" | "glow" | "neon");
-                    // Preserve imported PBR textures on preset change unless caller explicitly passes clear_textures=true!
+                    // Preserve imported/authored PBR textures on preset change unless caller explicitly passes clear_textures=true!
                     if !clear_tex {
                         pm.albedo_tex = p.material.albedo_tex.clone();
                         pm.mr_tex = p.material.mr_tex.clone();
@@ -4779,6 +4819,12 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                         if p.material.albedo_tex.is_some() {
                             pm.alpha_mode = p.material.alpha_mode.clone();
                             pm.alpha_cutoff = p.material.alpha_cutoff;
+                        }
+                        // When an ORM metallicRoughness texture is attached, preserve its scalar multipliers
+                        // (typically 1.0 from tex_apply) so preset scalars never accidentally double-multiply roughness or zero metallic!
+                        if pm.mr_tex.is_some() {
+                            pm.roughness = p.material.roughness;
+                            pm.metallic = p.material.metallic;
                         }
                         if pm.emissive_tex.is_some() && !is_em_preset && cmd.get("emissive").is_none() {
                             pm.emissive = p.material.emissive;
@@ -4854,6 +4900,13 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 p.material = m;
             }
             let mut warnings: Vec<String> = Vec::new();
+            if let Some(rv) = cmd.get("roughness").and_then(|x| x.as_f64()) {
+                if rv < 0.99 && !b1(cmd.get("clear_textures"), false) && applied_sample.mr_tex.is_some() {
+                    warnings.push(format!(
+                        "roughness={rv:.2} multiplies the attached ORM roughness map (effective = map * {rv:.2}); omit roughness or pass 1.0 to use the painted map directly"
+                    ));
+                }
+            }
             let mut check_clamp = |k: &str, lo: f64, hi: f64| {
                 if let Some(v) = cmd.get(k).and_then(|x| x.as_f64()) {
                     if v < lo || v > hi {
@@ -6862,9 +6915,15 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
             }
             let targets = resolve_target_parts(state, cmd)?;
             let n_scale = f1(cmd.get("normal_scale").or_else(|| cmd.get("normal_strength")), 1.0).clamp(0.0, 4.0);
-            let rough_mul = f1(cmd.get("roughness"), 1.0).clamp(0.02, 1.0);
-            let metal_mul = f1(cmd.get("metallic"), 1.0).clamp(0.0, 1.0);
+            let rough_mul = f1(cmd.get("roughness_scale").or_else(|| cmd.get("roughness")), 1.0).clamp(0.02, 1.0);
+            let metal_mul = f1(cmd.get("metallic_scale").or_else(|| cmd.get("metallic")), 1.0).clamp(0.0, 1.0);
             let em_str = f1(cmd.get("emissive_strength"), 1.2).max(0.0);
+            let mut tex_warnings: Vec<String> = Vec::new();
+            if cmd.get("roughness").is_some() && cmd.get("roughness_scale").is_none() && rough_mul < 0.99 {
+                tex_warnings.push(format!(
+                    "tex_apply 'roughness'={rough_mul:.2} multiplies the canvas ORM roughness map (effective = map * {rough_mul:.2}); omit roughness or pass 1.0 to use the canvas roughness directly"
+                ));
+            }
             let keep_vc = b1(cmd.get("keep_vertex_color"), false);
             let tint = parse_color_val(cmd.get("tint")).map(|c| [c[0], c[1], c[2]]);
             let alpha_mode_ov = cmd.get("alpha_mode").and_then(|v| v.as_str());
@@ -6942,10 +7001,14 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                     p.material.alpha_mode = "OPAQUE".into();
                 }
             }
-            let resp = json!({
+            let mut resp = json!({
                 "ok": true, "cmd": "tex_apply", "tex": name, "parts": targets.len(),
-                "unwrapped": unwrapped, "normal_scale": n_scale, "op_ms": ms(t0)
+                "unwrapped": unwrapped, "normal_scale": n_scale,
+                "roughness_scale": rough_mul, "metallic_scale": metal_mul, "op_ms": ms(t0)
             });
+            if !tex_warnings.is_empty() {
+                resp["warnings"] = json!(tex_warnings);
+            }
             attach_optional_render(state, cmd, resp, false, false)
         }
         _ => {
@@ -7268,8 +7331,9 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                             out
                         })
                         .unwrap_or_default();
-                    canvas.draw_noise(kind, channel, freq, octaves, seed, warp_amp, warp_freq, min_v, max_v, &ramp, blend, alpha, cols, rows, mortar)?;
-                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_noise", "name": name, "kind": kind, "channel": channel, "op_ms": ms(t0) }), png_bytes: None })
+                    let preserve_alpha = cmd.get("preserve_alpha").and_then(|v| v.as_bool());
+                    let kept_alpha = canvas.draw_noise(kind, channel, freq, octaves, seed, warp_amp, warp_freq, min_v, max_v, &ramp, blend, alpha, cols, rows, mortar, preserve_alpha)?;
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_noise", "name": name, "kind": kind, "channel": channel, "preserve_alpha": kept_alpha, "op_ms": ms(t0) }), png_bytes: None })
                 }
                 "tex_expr" => {
                     let channel = s1(cmd.get("channel"), "albedo");
@@ -7277,8 +7341,9 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                     if expr.is_empty() { return Err("tex_expr requires 'expr'".into()); }
                     let blend = ScalarBlend::from_str(s1(cmd.get("blend"), "replace"));
                     let alpha = f1(cmd.get("alpha"), 1.0);
-                    canvas.apply_expr(channel, expr, blend, alpha)?;
-                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_expr", "name": name, "channel": channel, "op_ms": ms(t0) }), png_bytes: None })
+                    let preserve_alpha = cmd.get("preserve_alpha").and_then(|v| v.as_bool());
+                    let kept_alpha = canvas.apply_expr(channel, expr, blend, alpha, preserve_alpha)?;
+                    Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_expr", "name": name, "channel": channel, "preserve_alpha": kept_alpha, "op_ms": ms(t0) }), png_bytes: None })
                 }
                 "tex_filter" => {
                     canvas.apply_filter(cmd)?;

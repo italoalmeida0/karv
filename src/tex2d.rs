@@ -1436,6 +1436,19 @@ fn eval_expr(e: &Expr, env: &PixelEnv) -> EvalVal {
     }
 }
 
+/// Returns true if an expression explicitly constructs alpha (via `rgba(...)` or `#rrggbbaa` color literal).
+fn expr_writes_alpha(e: &Expr) -> bool {
+    match e {
+        Expr::Col(c) => c[3] < 0.999,
+        Expr::Call(FnId::Rgba, _) => true,
+        Expr::Call(_, args) => args.iter().any(expr_writes_alpha),
+        Expr::Neg(x) | Expr::Not(x) => expr_writes_alpha(x),
+        Expr::Bin(_, a, b) => expr_writes_alpha(a) || expr_writes_alpha(b),
+        Expr::Ternary(c, t, f) => expr_writes_alpha(c) || expr_writes_alpha(t) || expr_writes_alpha(f),
+        Expr::Num(_) | Expr::Var(_) => false,
+    }
+}
+
 /// Proper Porter-Duff straight-color compositing onto premultiplied RGBA8 (avoids alpha^2 darkening!).
 #[inline]
 fn composite_straight_rgba(dst: &mut [u8], o: usize, src: [f32; 4], cov: f32, blend: ScalarBlend) {
@@ -2932,7 +2945,8 @@ impl TexCanvas {
         extra_cols: f32,
         extra_rows: f32,
         mortar: f32,
-    ) -> Result<(), String> {
+        preserve_alpha: Option<bool>,
+    ) -> Result<bool, String> {
         let wu = self.width as usize;
         let hu = self.height as usize;
         let wf = self.width as f32;
@@ -2990,10 +3004,15 @@ impl TexCanvas {
 
         let threads = tex_threads(wu, hu);
         let rows_per = (hu + threads - 1) / threads;
+        let mut used_preserve_alpha = false;
 
         match ch.as_str() {
             "albedo" | "color" => {
                 let data = dst.albedo.data_mut();
+                let ramp_has_alpha = ramp.iter().any(|(_, c)| c[3] < 0.999);
+                let layer_has_alpha = data.chunks_exact(4).any(|px| px[3] < 250);
+                let keep_alpha = preserve_alpha.unwrap_or(layer_has_alpha && !ramp_has_alpha);
+                used_preserve_alpha = keep_alpha;
                 std::thread::scope(|sc| {
                     for (band_i, band) in data.chunks_mut(rows_per * wu * 4).enumerate() {
                         let y0 = band_i * rows_per;
@@ -3009,10 +3028,28 @@ impl TexCanvas {
                                         cov *= cd[g_row + px] as f32 / 255.0;
                                         if cov <= 1e-4 { continue; }
                                     }
-                                    let n = eval_noise(px, py);
-                                    let val = (min_val + (max_val - min_val) * n).clamp(0.0, 1.0);
-                                    let c = if !ramp.is_empty() { eval_color_stops(ramp, n) } else { [val, val, val, 1.0] };
-                                    composite_straight_rgba(band, (l_row + px) * 4, c, cov, blend);
+                                    let o = (l_row + px) * 4;
+                                    if keep_alpha {
+                                        let da = band[o + 3] as f32 / 255.0;
+                                        if da <= 1e-4 { continue; }
+                                        let n = eval_noise(px, py);
+                                        let val = (min_val + (max_val - min_val) * n).clamp(0.0, 1.0);
+                                        let c = if !ramp.is_empty() { eval_color_stops(ramp, n) } else { [val, val, val, 1.0] };
+                                        let dr = band[o] as f32 / 255.0 / da;
+                                        let dg = band[o + 1] as f32 / 255.0 / da;
+                                        let db = band[o + 2] as f32 / 255.0 / da;
+                                        let sc_a = (cov * c[3]).clamp(0.0, 1.0);
+                                        let nr = blend.apply(dr, c[0], sc_a).clamp(0.0, 1.0);
+                                        let ng = blend.apply(dg, c[1], sc_a).clamp(0.0, 1.0);
+                                        let nb = blend.apply(db, c[2], sc_a).clamp(0.0, 1.0);
+                                        let pm = to_premul_u8(nr, ng, nb, da);
+                                        band[o] = pm.red(); band[o + 1] = pm.green(); band[o + 2] = pm.blue(); band[o + 3] = pm.alpha();
+                                    } else {
+                                        let n = eval_noise(px, py);
+                                        let val = (min_val + (max_val - min_val) * n).clamp(0.0, 1.0);
+                                        let c = if !ramp.is_empty() { eval_color_stops(ramp, n) } else { [val, val, val, 1.0] };
+                                        composite_straight_rgba(band, o, c, cov, blend);
+                                    }
                                 }
                             }
                         });
@@ -3118,11 +3155,13 @@ impl TexCanvas {
             }
         }
         self.dirty = true;
-        Ok(())
+        Ok(used_preserve_alpha)
     }
 
     /// Evaluate a fast compiled per-pixel formula shader (`tex_expr`) across all pixels (multi-threaded at >=256px)!
-    pub fn apply_expr(&mut self, channel: &str, expr_str: &str, blend: ScalarBlend, alpha: f32) -> Result<(), String> {
+    /// When `channel` is `"albedo"` on a canvas with transparency and `preserve_alpha` is omitted, automatically
+    /// preserves existing pixel alpha unless the expression explicitly calls `rgba(...)` or uses `#rrggbbaa`.
+    pub fn apply_expr(&mut self, channel: &str, expr_str: &str, blend: ScalarBlend, alpha: f32, preserve_alpha: Option<bool>) -> Result<bool, String> {
         let ast = compile_expr(expr_str)?;
         let ch = channel.trim().to_ascii_lowercase();
         if !matches!(ch.as_str(), "albedo" | "color" | "height" | "rough" | "roughness" | "metallic" | "metal" | "ao" | "emissive" | "alpha") {
@@ -3144,6 +3183,15 @@ impl TexCanvas {
         let rows_per = (hu + threads - 1) / threads;
         let ast_ref = &ast;
         let ch_str = ch.as_str();
+        let is_albedo = matches!(ch_str, "albedo" | "color");
+        let keep_alpha = if is_albedo {
+            preserve_alpha.unwrap_or_else(|| {
+                let layer_has_alpha = dst.albedo.data().chunks_exact(4).any(|px| px[3] < 250);
+                layer_has_alpha && !expr_writes_alpha(ast_ref)
+            })
+        } else {
+            false
+        };
 
         // Split ALL channel slices into disjoint horizontal row bands so every thread reads & writes
         // its own pixels with zero cloning, zero locks, and bit-for-bit identical output!
@@ -3195,6 +3243,9 @@ impl TexCanvas {
                             }
                             let o = li * 4;
                             let da = ad_b[o + 3] as f32 / 255.0;
+                            if keep_alpha && da <= 1e-4 {
+                                continue;
+                            }
                             let (dr, dg, db) = if da > 1e-4 {
                                 (ad_b[o] as f32 / 255.0 / da, ad_b[o + 1] as f32 / 255.0 / da, ad_b[o + 2] as f32 / 255.0 / da)
                             } else { (0.0, 0.0, 0.0) };
@@ -3220,7 +3271,16 @@ impl TexCanvas {
                                     c[1] = c[1].clamp(0.0, 1.0);
                                     c[2] = c[2].clamp(0.0, 1.0);
                                     c[3] = c[3].clamp(0.0, 1.0);
-                                    composite_straight_rgba(ad_b, o, c, cov, blend);
+                                    if keep_alpha {
+                                        let sc_a = (cov * c[3]).clamp(0.0, 1.0);
+                                        let nr = blend.apply(dr, c[0], sc_a).clamp(0.0, 1.0);
+                                        let ng = blend.apply(dg, c[1], sc_a).clamp(0.0, 1.0);
+                                        let nb = blend.apply(db, c[2], sc_a).clamp(0.0, 1.0);
+                                        let pm = to_premul_u8(nr, ng, nb, da);
+                                        ad_b[o] = pm.red(); ad_b[o + 1] = pm.green(); ad_b[o + 2] = pm.blue(); ad_b[o + 3] = pm.alpha();
+                                    } else {
+                                        composite_straight_rgba(ad_b, o, c, cov, blend);
+                                    }
                                 }
                                 "height" => {
                                     h_b[li] = blend.apply(h_b[li], res.as_f32().clamp(0.0, 1.0), cov);
@@ -3257,7 +3317,7 @@ impl TexCanvas {
             }
         });
         self.dirty = true;
-        Ok(())
+        Ok(keep_alpha)
     }
 
     /// Periodic channel filters: blur, sharpen, invert, levels, hsv, grain, edge_wear, cavity_tint!

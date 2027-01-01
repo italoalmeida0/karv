@@ -1198,8 +1198,9 @@ pub(crate) fn aces_tonemap(x: f32) -> f32 {
     ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
 }
 
-/// Multi-threaded AAA PBR Studio / Cinematic Raytracer (single view).
-pub fn render_studio_raytraced(
+/// Multi-threaded AAA PBR Studio / Cinematic Raytracer (full frame or optional `[x0, y0, cw, ch]` region).
+#[allow(clippy::too_many_arguments)]
+pub fn render_studio_raytraced_region(
     scene: &SceneData,
     bounds: Aabb,
     eye: Vec3,
@@ -1207,6 +1208,7 @@ pub fn render_studio_raytraced(
     fov_y_deg: f32,
     w: u32,
     h: u32,
+    crop_rect: Option<[u32; 4]>,
     ao_rays: u32,
     lighting_preset: &str,
     only_part: Option<&str>,
@@ -1215,10 +1217,11 @@ pub fn render_studio_raytraced(
     ssaa: bool,
 ) -> Vec<u8> {
     let bvh = SceneBvh::build(scene, only_part, filter_parts);
-    render_studio_with_bvh(&bvh, bounds, eye, target, fov_y_deg, w, h, ao_rays, lighting_preset, only_part.is_some(), show_wire, ssaa)
+    render_studio_with_bvh_region(&bvh, bounds, eye, target, fov_y_deg, w, h, crop_rect, ao_rays, lighting_preset, only_part.is_some(), show_wire, ssaa)
 }
 
 /// Render a PBR Studio frame reusing an already-built `SceneBvh` (used by 6-panel PBR `sheet=true`!).
+#[allow(clippy::too_many_arguments)]
 pub fn render_studio_with_bvh(
     bvh: &SceneBvh,
     bounds: Aabb,
@@ -1233,11 +1236,42 @@ pub fn render_studio_with_bvh(
     show_wire: bool,
     ssaa: bool,
 ) -> Vec<u8> {
+    render_studio_with_bvh_region(bvh, bounds, eye, target, fov_y_deg, w, h, None, ao_rays, lighting_preset, isolated_part, show_wire, ssaa)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_studio_with_bvh_region(
+    bvh: &SceneBvh,
+    bounds: Aabb,
+    eye: Vec3,
+    target: Vec3,
+    fov_y_deg: f32,
+    full_w: u32,
+    full_h: u32,
+    crop_rect: Option<[u32; 4]>,
+    ao_rays: u32,
+    lighting_preset: &str,
+    isolated_part: bool,
+    show_wire: bool,
+    ssaa: bool,
+) -> Vec<u8> {
+    let fw = full_w.max(1);
+    let fh = full_h.max(1);
+    let (cx0, cy0, w, h) = match crop_rect {
+        Some([rx, ry, rw, rh]) => {
+            let x0 = rx.min(fw.saturating_sub(1));
+            let y0 = ry.min(fh.saturating_sub(1));
+            let cw = rw.max(1).min(fw - x0);
+            let ch = rh.max(1).min(fh - y0);
+            (x0 as usize, y0 as usize, cw, ch)
+        }
+        None => (0usize, 0usize, fw, fh),
+    };
     let rig = make_lighting(lighting_preset);
     let forward = (target - eye).norm_or(Vec3::new(0.0, 0.0, -1.0));
     let right = forward.cross(Vec3::Y).norm_or(Vec3::X);
     let up = right.cross(forward).norm_or(Vec3::Y);
-    let aspect = w as f32 / h.max(1) as f32;
+    let aspect = fw as f32 / fh as f32;
     let half_h = (fov_y_deg.to_radians() * 0.5).tan();
     let half_w = half_h * aspect;
     let floor_y = bounds.min.y;
@@ -1280,7 +1314,7 @@ pub fn render_studio_with_bvh(
                             (hit.dist, hit.hp, hit.gn, hit.sn, hit.color, hit.front_face, hit.edge_world_dist);
                         let view_d = -dir;
                         let ndv_fp = gn.dot(view_d).abs().max(0.18);
-                        let px_world = (2.0 * hit_d * half_h) / (h.max(1) as f32 * ndv_fp);
+                        let px_world = (2.0 * hit_d * half_h) / (fh as f32 * ndv_fp);
                         let (hn, rough) = apply_procedural_bump(hp, sn, mat, hit.roughness, px_world);
                         let ray_eps = (diag * 0.0005).clamp(1e-6, 0.002);
                         let orig = hp + gn * ray_eps;
@@ -1391,7 +1425,7 @@ pub fn render_studio_with_bvh(
                                     sample_env(rdir, &rig)
                                 } else {
                                     let rmat = &bvh_ref.mats[rh.mat_idx as usize];
-                                    let r_px = (2.0 * (hit_d + rh.dist) * half_h) / h.max(1) as f32;
+                                    let r_px = (2.0 * (hit_d + rh.dist) * half_h) / fh as f32;
                                     shade_secondary_hit(bvh_ref, rdir, &rh, rmat, &rig, shadow_max, r_px, ray_eps)
                                 }
                             } else {
@@ -1434,7 +1468,7 @@ pub fn render_studio_with_bvh(
                                 if let Some(th) = bvh_ref.trace(cur_orig, dir, max_t * 0.6) {
                                     total_d += th.dist;
                                     let tmat = &bvh_ref.mats[th.mat_idx as usize];
-                                    let r_px = (2.0 * total_d * half_h) / h.max(1) as f32;
+                                    let r_px = (2.0 * total_d * half_h) / fh as f32;
                                     let layer = shade_secondary_hit(bvh_ref, dir, &th, tmat, &rig, shadow_max, r_px, ray_eps);
                                     if tmat.alpha_mode == 2 && th.opacity < 0.99 {
                                         let a = th.opacity.clamp(0.0, 1.0);
@@ -1491,7 +1525,7 @@ pub fn render_studio_with_bvh(
                                     let tmat = &bvh_ref.mats[th.mat_idx as usize];
                                     if tmat.alpha_mode == 2 && th.opacity < 0.99 {
                                         // Straight-alpha BLEND card behind glass: composite without bending ray!
-                                        let r_px = (2.0 * total_refr_d * half_h) / h.max(1) as f32;
+                                        let r_px = (2.0 * total_refr_d * half_h) / fh as f32;
                                         let layer = shade_secondary_hit(bvh_ref, refr_dir, &th, tmat, &rig, shadow_max, r_px, ray_eps);
                                         let a = th.opacity.clamp(0.0, 1.0);
                                         for c in 0..3 { blend_acc[c] += layer[c] * a * blend_rem; }
@@ -1519,7 +1553,7 @@ pub fn render_studio_with_bvh(
                                         }
                                         continue;
                                     }
-                                    let r_px = (2.0 * total_refr_d * half_h) / h.max(1) as f32;
+                                    let r_px = (2.0 * total_refr_d * half_h) / fh as f32;
                                     let b_col = shade_secondary_hit(bvh_ref, refr_dir, &th, tmat, &rig, shadow_max, r_px, ray_eps);
                                     for c in 0..3 { behind[c] = blend_acc[c] + b_col[c] * blend_rem; }
                                     hit_opaque = true;
@@ -1571,7 +1605,7 @@ pub fn render_studio_with_bvh(
                         // Optional constant ~1px screen-space occluded wireframe overlay (grazing-angle compensated!)
                         if show_wire {
                             let ndv_g = gn.dot(view_d).abs().max(0.22);
-                            let px_world = (2.0 * hit_d * half_h) / (h.max(1) as f32 * ndv_g);
+                            let px_world = (2.0 * hit_d * half_h) / (fh as f32 * ndv_g);
                             if edge_world_dist < px_world * 0.90 {
                                 col[0] *= 0.22;
                                 col[1] *= 0.24;
@@ -1630,20 +1664,22 @@ pub fn render_studio_with_bvh(
                 };
 
                 for y in y0..y1 {
-                    let bt = y as f32 / (h.max(2) - 1) as f32;
+                    let fy = cy0 + y;
+                    let bt = fy as f32 / (fh.max(2) - 1) as f32;
                     let bg_r = rig.bg_top[0] + (rig.bg_bot[0] - rig.bg_top[0]) * bt;
                     let bg_g = rig.bg_top[1] + (rig.bg_bot[1] - rig.bg_top[1]) * bt;
                     let bg_b = rig.bg_top[2] + (rig.bg_bot[2] - rig.bg_top[2]) * bt;
 
                     for x in 0..w as usize {
+                        let fx = cx0 + x;
                         let out_p = ((y - y0) * w as usize + x) * 4;
-                        let seed_base = (y as u32).wrapping_mul(73856093) ^ (x as u32).wrapping_mul(19349663);
+                        let seed_base = (fy as u32).wrapping_mul(73856093) ^ (fx as u32).wrapping_mul(19349663);
                         let rgb = if ssaa {
                             let sub_ao = (base_samples / 2).max(2);
                             let mut acc = [0.0f32; 3];
                             for (si, &(ox, oy)) in RGSS_OFFSETS.iter().enumerate() {
-                                let nx = ((x as f32 + ox) / w as f32) * 2.0 - 1.0;
-                                let ny = 1.0 - ((y as f32 + oy) / h as f32) * 2.0;
+                                let nx = ((fx as f32 + ox) / fw as f32) * 2.0 - 1.0;
+                                let ny = 1.0 - ((fy as f32 + oy) / fh as f32) * 2.0;
                                 let dir = (forward + right * (nx * half_w) + up * (ny * half_h)).norm();
                                 let srgb = shade_sample(dir, seed_base.wrapping_add((si as u32).wrapping_mul(2654435761)), bg_r, bg_g, bg_b, sub_ao);
                                 acc[0] += srgb[0];
@@ -1652,8 +1688,8 @@ pub fn render_studio_with_bvh(
                             }
                             [acc[0] * 0.25, acc[1] * 0.25, acc[2] * 0.25]
                         } else {
-                            let nx = ((x as f32 + 0.5) / w as f32) * 2.0 - 1.0;
-                            let ny = 1.0 - ((y as f32 + 0.5) / h as f32) * 2.0;
+                            let nx = ((fx as f32 + 0.5) / fw as f32) * 2.0 - 1.0;
+                            let ny = 1.0 - ((fy as f32 + 0.5) / fh as f32) * 2.0;
                             let dir = (forward + right * (nx * half_w) + up * (ny * half_h)).norm();
                             shade_sample(dir, seed_base, bg_r, bg_g, bg_b, base_samples)
                         };

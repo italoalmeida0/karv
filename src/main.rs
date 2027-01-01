@@ -1560,4 +1560,160 @@ mod tests {
         let center_o = (32 * info.width as usize + 32) * stride;
         assert!(buf[center_o + 1] <= 3, "pure black foliage must not emit green light (got G={})", buf[center_o + 1]);
     }
+
+    #[test]
+    fn test_preserve_alpha_roughness_scale_and_region_render() {
+        let mut st = test_state("ux_3fixes");
+
+        // 1) tex_expr & tex_noise auto preserve_alpha on cutout canvas
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_new", "name": "cut", "size": 64, "tile": false,
+            "bg": "#000000", "alpha": 0.0, "rough": 0.52
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_circle", "name": "cut", "cx": 32, "cy": 32, "r": 18,
+            "color": "#225522", "height": 0.7, "rough": 0.48
+        })).unwrap();
+
+        let e_auto = engine::execute(&mut st, &json!({
+            "cmd": "tex_expr", "name": "cut", "channel": "albedo",
+            "expr": "mix(#113311, #99ee22, u)"
+        })).unwrap();
+        assert_eq!(e_auto.json["preserve_alpha"], json!(true));
+        {
+            let d = st.tex_canvases["cut"].base.albedo.data();
+            let corner_a = d[(2 * 64 + 2) * 4 + 3];
+            let center_o = (32 * 64 + 32) * 4;
+            assert_eq!(corner_a, 0, "auto preserve_alpha must keep transparent cutout background untouched");
+            assert_eq!(d[center_o + 3], 255, "opaque leaf interior must remain alpha=255");
+            assert!(d[center_o + 1] > 120, "opaque interior must receive new tex_expr color (got G={})", d[center_o + 1]);
+        }
+
+        let n_auto = engine::execute(&mut st, &json!({
+            "cmd": "tex_noise", "name": "cut", "kind": "fbm", "channel": "albedo",
+            "freq": 6.0, "ramp": ["#1a4414", "#66aa22"], "alpha": 0.4
+        })).unwrap();
+        assert_eq!(n_auto.json["preserve_alpha"], json!(true));
+        assert_eq!(st.tex_canvases["cut"].base.albedo.data()[(2 * 64 + 2) * 4 + 3], 0);
+
+        // Expression using rgba(...) must auto-disable preserve_alpha so caller can write alpha freely!
+        let e_rgba = engine::execute(&mut st, &json!({
+            "cmd": "tex_expr", "name": "cut", "channel": "albedo",
+            "expr": "rgba(0.9, 0.2, 0.1, sd_circle(u, v, 0.5, 0.5, 0.42) < 0 ? 1.0 : 0.0)"
+        })).unwrap();
+        assert_eq!(e_rgba.json["preserve_alpha"], json!(false));
+        assert_eq!(st.tex_canvases["cut"].base.albedo.data()[(2 * 64 + 2) * 4 + 3], 0);
+        assert_eq!(st.tex_canvases["cut"].base.albedo.data()[(32 * 64 + 54) * 4 + 3], 255);
+
+        // Explicit preserve_alpha=false overrides auto-preservation and fills transparent pixels
+        let e_force = engine::execute(&mut st, &json!({
+            "cmd": "tex_expr", "name": "cut", "channel": "albedo",
+            "expr": "rgb(1.0, 0.0, 0.0)", "preserve_alpha": false
+        })).unwrap();
+        assert_eq!(e_force.json["preserve_alpha"], json!(false));
+        assert_eq!(st.tex_canvases["cut"].base.albedo.data()[(2 * 64 + 2) * 4 + 3], 255);
+
+        // 2) tex_apply roughness multiplier warning + set_material preset preserving ORM multipliers
+        engine::execute(&mut st, &json!({ "cmd": "card", "name": "leaf", "width": 0.8, "length": 0.8, "pivot": "center", "axis": "y" })).unwrap();
+        let ap_ok = engine::execute(&mut st, &json!({ "cmd": "tex_apply", "name": "cut", "part": "leaf" })).unwrap();
+        assert_eq!(ap_ok.json["roughness_scale"], json!(1.0));
+        assert!(ap_ok.json.get("warnings").is_none());
+        assert!((st.scene.parts["leaf"].material.roughness - 1.0).abs() < 1e-4);
+
+        // Calling set_material(preset="foliage") AFTER tex_apply must NOT clobber roughness=1.0 or metallic=1.0!
+        let sm_preset = engine::execute(&mut st, &json!({
+            "cmd": "set_material", "part": "leaf", "preset": "foliage", "subsurface": 0.55
+        })).unwrap();
+        assert!((st.scene.parts["leaf"].material.roughness - 1.0).abs() < 1e-4, "preset must preserve ORM roughness=1.0 multiplier");
+        assert!((st.scene.parts["leaf"].material.metallic - 1.0).abs() < 1e-4, "preset must preserve ORM metallic=1.0 multiplier");
+        assert!((st.scene.parts["leaf"].material.subsurface - 0.55).abs() < 1e-4);
+        assert!(sm_preset.json["warnings"].as_array().unwrap().is_empty());
+
+        // Passing roughness=0.45 on tex_apply or set_material with ORM attached must emit a clear warning!
+        let ap_warn = engine::execute(&mut st, &json!({ "cmd": "tex_apply", "name": "cut", "part": "leaf", "roughness": 0.45 })).unwrap();
+        assert!(ap_warn.json["warnings"].as_array().unwrap()[0].as_str().unwrap().contains("multiplies"));
+        let sm_warn = engine::execute(&mut st, &json!({ "cmd": "set_material", "part": "leaf", "roughness": 0.45 })).unwrap();
+        assert!(sm_warn.json["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("multiplies")));
+        // Explicit roughness_scale opts in cleanly without warning
+        let ap_scale = engine::execute(&mut st, &json!({ "cmd": "tex_apply", "name": "cut", "part": "leaf", "roughness_scale": 0.85 })).unwrap();
+        assert!(ap_scale.json.get("warnings").is_none());
+        assert!((st.scene.parts["leaf"].material.roughness - 0.85).abs() < 1e-4);
+
+        // 3) Fast surgical region / crop rendering in pathtrace, studio, and shaded
+        let decode_png = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let dec = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = dec.read_info().unwrap();
+            let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut buf).unwrap();
+            let stride = match info.color_type { png::ColorType::Rgba => 4, _ => 3 };
+            buf.truncate((info.width * info.height) as usize * stride);
+            (info.width, info.height, buf)
+        };
+
+        // PathTrace bit-exact pixel parity (denoise=false, labels=false; width>=200 avoids min-dim clamp)
+        let pt_full = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "pathtrace", "sheet": false, "view": "front",
+            "samples": 4, "bounces": 2, "denoise": false, "labels": false, "width": 256, "height": 256
+        })).unwrap();
+        let pt_reg = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "pathtrace", "sheet": false, "view": "front",
+            "samples": 4, "bounces": 2, "denoise": false, "labels": false, "width": 256, "height": 256,
+            "region": [0.25, 0.25, 0.75, 0.75]
+        })).unwrap();
+        assert_eq!(pt_reg.json["render_meta"]["width"], json!(128));
+        assert_eq!(pt_reg.json["render_meta"]["height"], json!(128));
+        assert_eq!(pt_reg.json["render_meta"]["full_width"], json!(256));
+        assert_eq!(pt_reg.json["render_meta"]["region"], json!([0.25, 0.25, 0.75, 0.75]));
+        let (fw, fh, fbuf) = decode_png(pt_full.png_bytes.as_ref().unwrap());
+        let (rw, rh, rbuf) = decode_png(pt_reg.png_bytes.as_ref().unwrap());
+        assert_eq!((fw, fh), (256, 256));
+        assert_eq!((rw, rh), (128, 128));
+        let stride = fbuf.len() / (fw * fh) as usize;
+        for y in 0..128usize {
+            let full_row = ((y + 64) * 256 + 64) * stride;
+            let reg_row = y * 128 * stride;
+            assert_eq!(&fbuf[full_row..full_row + 128 * stride], &rbuf[reg_row..reg_row + 128 * stride],
+                "pathtrace region row {y} must match full-frame crop bit-for-bit");
+        }
+
+        // Studio bit-exact pixel parity using pixel coordinates!
+        let st_full = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "studio", "sheet": false, "view": "front",
+            "ao_rays": 4, "labels": false, "width": 256, "height": 256
+        })).unwrap();
+        let st_reg = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "studio", "sheet": false, "view": "front",
+            "ao_rays": 4, "labels": false, "width": 256, "height": 256,
+            "crop": [64, 64, 192, 192]
+        })).unwrap();
+        let (_, _, sfbuf) = decode_png(st_full.png_bytes.as_ref().unwrap());
+        let (srw, srh, srbuf) = decode_png(st_reg.png_bytes.as_ref().unwrap());
+        assert_eq!((srw, srh), (128, 128));
+        let sstride = sfbuf.len() / (256 * 256);
+        for y in 0..128usize {
+            let full_row = ((y + 64) * 256 + 64) * sstride;
+            let reg_row = y * 128 * sstride;
+            assert_eq!(&sfbuf[full_row..full_row + 128 * sstride], &srbuf[reg_row..reg_row + 128 * sstride],
+                "studio region row {y} must match full-frame crop bit-for-bit");
+        }
+
+        // Shaded rasterizer crop + edge-clamping + invalid empty region error
+        let sh_reg = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "shaded", "view": "front", "width": 256, "height": 256,
+            "region": [0.5, 0.25, 1.0, 0.75]
+        })).unwrap();
+        let (shw, shh, _) = decode_png(sh_reg.png_bytes.as_ref().unwrap());
+        assert_eq!((shw, shh), (128, 128));
+
+        let edge_reg = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "shaded", "view": "front", "width": 256, "height": 256,
+            "region": [0.99, 0.99, 1.0, 1.0]
+        })).unwrap();
+        let (ew, eh, _) = decode_png(edge_reg.png_bytes.as_ref().unwrap());
+        assert!(ew >= 16 && eh >= 16);
+
+        assert!(engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "pathtrace", "region": [0.5, 0.5, 0.5, 0.8]
+        })).is_err());
+    }
 }

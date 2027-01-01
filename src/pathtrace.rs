@@ -33,6 +33,8 @@ pub struct PathTraceConfig {
     pub aperture_override: Option<f32>,
     pub focus_dist_override: Option<f32>,
     pub frame_index: u32,
+    /// Optional sub-frame crop region `[x0, y0, crop_w, crop_h]` in full-frame `(width, height)` pixel coordinates.
+    pub crop_rect: Option<[u32; 4]>,
 }
 
 impl Default for PathTraceConfig {
@@ -48,6 +50,7 @@ impl Default for PathTraceConfig {
             aperture_override: None,
             focus_dist_override: None,
             frame_index: 0,
+            crop_rect: None,
         }
     }
 }
@@ -1435,7 +1438,11 @@ pub fn render_pathtraced_with_bvh(
     cfg: &PathTraceConfig,
     temporal: Option<&mut TemporalHistory>,
 ) -> Vec<u8> {
-    let mut ws = PathTraceWorkspace::new(cfg.width, cfg.height);
+    let (out_w, out_h) = match cfg.crop_rect {
+        Some([_, _, cw, ch]) => (cw.max(1), ch.max(1)),
+        None => (cfg.width.max(1), cfg.height.max(1)),
+    };
+    let mut ws = PathTraceWorkspace::new(out_w, out_h);
     render_pathtraced_into(scene, bvh, bounds, eye, target, fov_y_deg, cfg, &mut ws, temporal);
     ws.rgba
 }
@@ -1453,8 +1460,18 @@ pub fn render_pathtraced_into<'a>(
     ws: &'a mut PathTraceWorkspace,
     temporal: Option<&mut TemporalHistory>,
 ) -> &'a [u8] {
-    let w = cfg.width.max(1) as usize;
-    let h = cfg.height.max(1) as usize;
+    let full_w = cfg.width.max(1) as usize;
+    let full_h = cfg.height.max(1) as usize;
+    let (x0, y0, w, h) = match cfg.crop_rect {
+        Some([cx, cy, cw, ch]) => {
+            let x0 = (cx as usize).min(full_w.saturating_sub(1));
+            let y0 = (cy as usize).min(full_h.saturating_sub(1));
+            let cw = (cw.max(1) as usize).min(full_w - x0);
+            let ch = (ch.max(1) as usize).min(full_h - y0);
+            (x0, y0, cw, ch)
+        }
+        None => (0, 0, full_w, full_h),
+    };
     ws.ensure_size(w, h);
     let spp = cfg.samples.clamp(1, 512);
     let max_bounces = cfg.max_bounces.clamp(1, 12);
@@ -1473,7 +1490,7 @@ pub fn render_pathtraced_into<'a>(
     let forward = (target - eye).norm_or(Vec3::new(0.0, 0.0, -1.0));
     let right = forward.cross(Vec3::Y).norm_or(Vec3::X);
     let up = right.cross(forward).norm_or(Vec3::Y);
-    let aspect = w as f32 / h as f32;
+    let aspect = full_w as f32 / full_h as f32;
     let half_h = (fov_y_deg.to_radians() * 0.5).tan();
     let half_w = half_h * aspect;
     let diag = if bounds.is_valid() { bounds.size().len().max(1e-3) } else { 1.0 };
@@ -1521,12 +1538,15 @@ pub fn render_pathtraced_into<'a>(
                     let y1 = (ty + TILE).min(h);
 
                     for py in ty..y1 {
+                        let fy = y0 + py;
                         for px in tx..x1 {
+                            let fx = x0 + px;
                             let idx = py * w + px;
-                            let shift_x = hash_pixel(px as u32, py as u32, frame_salt ^ 0x1A2B3C4D);
-                            let shift_y = hash_pixel(px as u32, py as u32, frame_salt ^ 0x5E6F7081);
-                            let seed = ((py as u64) << 32) ^ ((px as u64) << 12) ^ (frame_salt as u64);
-                            let mut rng = Rng::new(seed, idx as u64 + 1);
+                            let full_idx = fy * full_w + fx;
+                            let shift_x = hash_pixel(fx as u32, fy as u32, frame_salt ^ 0x1A2B3C4D);
+                            let shift_y = hash_pixel(fx as u32, fy as u32, frame_salt ^ 0x5E6F7081);
+                            let seed = ((fy as u64) << 32) ^ ((fx as u64) << 12) ^ (frame_salt as u64);
+                            let mut rng = Rng::new(seed, full_idx as u64 + 1);
 
                             let mut sum_rad = [0.0f32; 3];
                             let mut sum_em = [0.0f32; 3];
@@ -1545,8 +1565,8 @@ pub fn render_pathtraced_into<'a>(
                             for s in 0..spp {
                                 actual_spp = s + 1;
                                 let (jx, jy) = r2_sample(s, shift_x, shift_y);
-                                let ndc_x = ((px as f32 + jx) / w as f32) * 2.0 - 1.0;
-                                let ndc_y = 1.0 - ((py as f32 + jy) / h as f32) * 2.0;
+                                let ndc_x = ((fx as f32 + jx) / full_w as f32) * 2.0 - 1.0;
+                                let ndc_y = 1.0 - ((fy as f32 + jy) / full_h as f32) * 2.0;
                                 let pin_dir = (forward + right * (ndc_x * half_w) + up * (ndc_y * half_h)).norm();
 
                                 let (mut ro, mut rd) = if aperture > 1e-6 {
@@ -1621,7 +1641,7 @@ pub fn render_pathtraced_into<'a>(
                                                 let (bn, rough) = if mat.bump_strength <= 1e-4 && mat.roughness_var <= 1e-4 {
                                                     (mh.sn, mh.roughness)
                                                 } else {
-                                                    let px_w = (2.0 * (cum_t + mh.dist) * half_h) / (h as f32 * mh.gn.dot(-rd).abs().max(0.18));
+                                                    let px_w = (2.0 * (cum_t + mh.dist) * half_h) / (full_h as f32 * mh.gn.dot(-rd).abs().max(0.18));
                                                     bvh.apply_hit_bump(&mh, px_w)
                                                 };
                                                 let s = BsdfSurface {
@@ -1915,20 +1935,24 @@ pub fn render_pathtraced_into<'a>(
     }
 
     // Final Remodulate + Emissive + Exposure + AgX Neutral Filmic Tone Map + Triangular 1-LSB Dither -> RGBA8
+    let crop_x0 = x0;
+    let crop_y0 = y0;
     let rows_per = (h + threads - 1) / threads;
     let aov_ref = &ws.aov;
     std::thread::scope(|sc| {
         let mut rest = ws.rgba.as_mut_slice();
         for t in 0..threads {
-            let y0 = t * rows_per;
-            if y0 >= h { break; }
-            let y1 = (y0 + rows_per).min(h);
-            let slice_len = (y1 - y0) * w * 4;
+            let ty0 = t * rows_per;
+            if ty0 >= h { break; }
+            let ty1 = (ty0 + rows_per).min(h);
+            let slice_len = (ty1 - ty0) * w * 4;
             let (chunk, tail) = rest.split_at_mut(slice_len);
             rest = tail;
             sc.spawn(move || {
-                for y in y0..y1 {
+                for y in ty0..ty1 {
+                    let fy = (crop_y0 + y) as u32;
                     for x in 0..w {
+                        let fx = (crop_x0 + x) as u32;
                         let i = y * w + x;
                         let dm = aov_ref.demod[i];
                         let g = aov_ref.guide[i];
@@ -1947,10 +1971,10 @@ pub fn render_pathtraced_into<'a>(
                             ]
                         };
                         let mapped = agx_neutral_tonemap(hdr);
-                        let d1 = hash_pixel(x as u32, y as u32, 0x9E3779B9);
-                        let d2 = hash_pixel(x as u32, y as u32, 0x7F4A7C15);
+                        let d1 = hash_pixel(fx, fy, 0x9E3779B9);
+                        let d2 = hash_pixel(fx, fy, 0x7F4A7C15);
                         let dith = (d1 - d2) * (0.75 / 255.0);
-                        let o = ((y - y0) * w + x) * 4;
+                        let o = ((y - ty0) * w + x) * 4;
                         chunk[o] = ((linear_to_srgb(mapped[0]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
                         chunk[o + 1] = ((linear_to_srgb(mapped[1]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;
                         chunk[o + 2] = ((linear_to_srgb(mapped[2]) + dith).clamp(0.0, 1.0) * 255.0).round() as u8;

@@ -14,6 +14,21 @@ Single binary. Zero GPU, Blender, Python, or FFmpeg dependencies. Runs in millis
 
 <table>
   <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/foliage_hero.png" alt="Tropical Jungle Foliage Diorama — Monte Carlo PathTrace 64 SPP + SVGF" width="100%" /><br/>
+      <b>Tropical Jungle Foliage</b> — AAA Foliage &amp; Path Tracing<br/>
+      <sub>369 parts · 127.5k tris · procedural 2D PBR maps · <code>PATHTRACE 64SPP +SVGF</code></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/foliage_closeup.png" alt="Botanical Macro Close-Up — Procedural Albedo, Normal, Roughness &amp; Backlit SSS" width="100%" /><br/>
+      <b>Macro Botanical Detail</b> — 2D PBR Texture Studio + Backlit SSS<br/>
+      <sub>Micro-veins, alpha-cutout Monstera &amp; elephant-ear normal/ORM maps authored in Karv</sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
     <td align="center" width="33%">
       <img src="docs/assets/helmet_hero.png" alt="Valkyrie MK-IV Orbital Helmet — PBR Dramatic" width="100%" /><br/>
       <b>Valkyrie MK-IV</b> — Hard-Surface PBR<br/>
@@ -26,7 +41,7 @@ Single binary. Zero GPU, Blender, Python, or FFmpeg dependencies. Runs in millis
     </td>
     <td align="center" width="33%">
       <img src="docs/assets/aviator_hero.png" alt="Aviator — 1:1 Reference Character + Rig + Animation" width="100%" /><br/>
-      <b>Aviator</b> — 1:1 Character + Rig & Walk<br/>
+      <b>Aviator</b> — 1:1 Character + Rig &amp; Walk<br/>
       <sub>297 parts · 22.7k tris · 20 bones · 4 clips</sub>
     </td>
   </tr>
@@ -46,7 +61,7 @@ Single binary. Zero GPU, Blender, Python, or FFmpeg dependencies. Runs in millis
   </tr>
 </table>
 
-> Every image and animated GIF above was rendered headlessly by Karv's pure-Rust CPU raytracer and GIF/H.264 encoder — zero GPU, zero Blender, zero external Python or FFmpeg.
+> Every image, PBR texture map, and animated GIF above was authored and rendered headlessly by Karv's pure-Rust CPU path tracer, raytracer, 2D PBR texture engine, and GIF/H.264 encoder — zero GPU, zero Blender, zero external Python or FFmpeg.
 
 ### Close-Ups, Lighting, Rigging & Automated Animation QA
 
@@ -124,7 +139,7 @@ Karv strips away every ounce of operational noise so the AI spends 100% of its b
 | **Hard-Surface CAD** | Voxel/mesh `boolean` (`union`, `subtract`, `intersect`), `bevel`, `shell`, exact `cut_mesh` tailoring + automatic smooth `hem` piping, `inset_extrude`, linear/radial `array`, creased `subdivide`, `remesh`, `decimate` |
 | **2D PBR Texture Studio** | Multi-threaded pure-Rust `tiny-skia` 6-channel PBR canvas (`Albedo`, 32-bit float `Height`, `Roughness`, `Metallic`, `Emissive`, `AO`) with auto 3×3 seamless tiling, ZBrush concentric `bevel` polygons, tapered V-groove `tex_crack`, painterly `tex_brush`/`tex_blade`, wind-swept `tex_scatter`, periodic `tex_noise` + compiled per-pixel `tex_expr` shader, OpenGL/DirectX Scharr Normal baking + BFS `alpha_bleed` cutout padding (zero dark halos or cliff normals), 4-panel live 3D lit `tex_inspect` sheet, standalone PNG/ORM `tex_export`, and `tex_load` |
 | **PBR Materials, UV & Painting** | Presets (`metal`, `brushed_metal`, `gold`, `chrome`, `carbon_fiber`, `glass`, `water`, `car_paint`, `fabric`, `leather`, `skin`, `wood`, `brick`, `rock`, `emissive`, etc.), procedural bump maps, `tex_apply` + live tangent-space `normal_tex` across `shaded`/`toon`/`studio`/`pathtrace`, seam-split `uv_unwrap` (`world_box` constant texel density, downhill `slope`/`roof`, `planar`/`cylindrical`/`spherical`), `uv_transform`, `inspect(mode="uv")` checker, `tex_uv_guide`, `paint_fill`, `paint_wear`, `shade(..., normal_target='ellipsoid')` |
-| **CPU Raytracer, Toon & Path Tracer** | Interactive `shaded` rasterizer (perforated `alpha_mode="MASK"` shadows), cel-shaded `toon` renderer (chromatic shadows + tinted ink outline), fast `studio` PBR raytracer, and full multi-bounce Monte Carlo `pathtrace` renderer (SAH BVH, GGX VNDF, NEE + MIS, thin-walled backlit foliage subsurface transmission, physical `area`/`disk`/`point`/`sun` lights via `light_add` & `set_environment`, Snell glass/water refraction, thin-lens DoF, SVGF wavelet + temporal denoiser, AgX-neutral tone map) |
+| **CPU Raytracer, Toon & Path Tracer** | Interactive `shaded` rasterizer (perforated `alpha_mode="MASK"` shadows), cel-shaded `toon` renderer (chromatic shadows + tinted ink outline), fast `studio` PBR raytracer, and full multi-bounce Monte Carlo `pathtrace` renderer (SAH BVH, GGX VNDF, NEE + MIS, thin-walled backlit foliage subsurface transmission, physical `area`/`disk`/`point`/`sun` lights via `light_add` & `set_environment`, Snell glass/water refraction, thin-lens DoF, SVGF wavelet + temporal denoiser, AgX-neutral tone map, and fast surgical sub-frame `region`/`crop` rendering) |
 | **Skeletal Rigging** | Auto-fitted templates (`humanoid`, `humanoid_fingers`, `chibi`, `chibi_fingers`, `biped`, `quadruped`), custom bones, rigid per-part binding (`rig_auto_bind`, `rig_bind_part`), and joint-focused smooth skinning (`rig_skin_part`, `rig_set_weights`) |
 | **Animation & Video QA** | Parametric presets (`idle`, `walk`, `run`, `jump`, `wave`, `attack`, `celebrate`), custom keyframes, 8–12 frame `anim_sheet`, automated `anim_diagnose` (floor clipping, detached parts, inverted bends), and pure-Rust BT.601 H.264 `.mp4` (up to `1080p60`) / `.gif` + `turntable` export |
 | **1:1 Reference Matching** | Reference grid, color picker, foreground palette extraction, silhouette ratio measurement, radial contour tracing, camera solving (`ground_ellipse`, `pairs`, `part_pairs`, `auto`), pixel-to-3D unprojection, IoU comparison + Cyan/Red internal-line anaglyph & 2-landmark alignment (`ref_marks`/`render_marks`) |
