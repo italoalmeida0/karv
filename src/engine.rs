@@ -297,6 +297,18 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
             "points", "samples", "sides", "profile", "closed", "cap_start", "cap_end", "thickness",
             "twist_deg", "base", "pos", "tip", "mid", "bend", "r_base", "r_mid", "r_tip",
         ]),
+        "sweep" => Some(&[
+            "name", "part", "profile", "profile_preset", "preset", "width", "height",
+            "path", "points", "samples", "smooth", "sag", "closed_path", "closed", "closed_profile",
+            "scale_start", "scale_end", "twist_deg", "taper", "cap",
+            "color", "flat", "group", "mirror_x", "overwrite",
+        ]),
+        "array_curve" | "curve_array" => Some(&[
+            "part", "template", "path", "points", "count", "spacing", "smooth", "sag",
+            "closed_path", "closed", "align_tangent", "up_axis", "roll_step_deg",
+            "scale_range", "jitter_deg", "tint_colors", "colors", "color_jitter",
+            "merge", "prefix", "to", "group", "seed",
+        ]),
         "transform" | "move" => Some(&[
             "part", "translate", "delta", "offset", "rotate_deg", "rot", "scale", "local", "move_rig",
         ]),
@@ -315,7 +327,8 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "set_material" | "material" | "mat" => Some(&[
             "part", "parts", "group", "preset", "type", "color", "use_preset_color",
             "metallic", "roughness", "opacity", "ior", "clearcoat", "clearcoat_roughness",
-            "subsurface", "sheen", "emissive", "emissive_strength",
+            "subsurface", "subsurface_color", "sss_color", "anisotropy", "aniso",
+            "anisotropy_rotation", "aniso_rot", "sheen", "emissive", "emissive_strength",
             "bump_type", "bump_scale", "bump_strength", "normal_scale", "roughness_var", "double_sided",
             "clear_textures",
         ]),
@@ -458,6 +471,13 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
             "name", "tex", "part", "parts", "group", "ao_rays", "rays", "ao_dist", "dist",
             "self_only", "write_ao", "curvature_channel", "curv_channel", "gradient_channel", "grad_channel",
             "padding", "pad", "curvature_contrast", "contrast", "seed",
+        ]),
+        "tex_project" => Some(&[
+            "name", "tex", "decal", "source", "from", "part", "parts", "group",
+            "origin", "pos", "dir", "view", "up", "width", "height", "size",
+            "max_angle_deg", "max_angle", "opacity", "alpha", "blend",
+            "project_height", "project_rough", "project_metallic", "project_emissive",
+            "padding", "pad",
         ]),
         "tex_inspect" => Some(&[
             "name", "tex", "view", "tile_2x2", "light", "lighting", "light_pos", "spec",
@@ -2602,6 +2622,99 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             p.group = group;
             state.scene.parts.insert(name.clone(), p);
             let resp = json!({ "ok": true, "cmd": action, "part": name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "sweep" => {
+            let name = match cmd.get("name").or_else(|| cmd.get("part")) {
+                Some(v) => {
+                    let s = v.as_str().ok_or("sweep 'name' must be a string")?;
+                    if s.trim().is_empty() { return Err("sweep part name cannot be empty".into()); }
+                    s.to_string()
+                }
+                None => "sweep".to_string(),
+            };
+            if let Some(existing) = state.scene.parts.get(&name) {
+                if existing.locked { return Err(format!("part '{name}' is locked")); }
+                if !b1(cmd.get("overwrite"), true) {
+                    return Err(format!("part '{name}' already exists"));
+                }
+            }
+            let path_arr = cmd.get("path").or_else(|| cmd.get("points")).and_then(|v| v.as_array())
+                .ok_or("sweep requires 'path' (or 'points'): [[x,y,z],...] or [[x,y,z,scale],...]")?;
+            let mut path_pts: Vec<(Vec3, f32)> = Vec::with_capacity(path_arr.len());
+            for (idx, item) in path_arr.iter().enumerate() {
+                let a = item.as_array().ok_or_else(|| format!("sweep path[{idx}] must be [x,y,z] or [x,y,z,scale]"))?;
+                if a.len() < 3 {
+                    return Err(format!("sweep path[{idx}] requires at least 3 coordinates"));
+                }
+                let x = a[0].as_f64().ok_or_else(|| format!("sweep path[{idx}][0] must be a number"))? as f32;
+                let y = a[1].as_f64().ok_or_else(|| format!("sweep path[{idx}][1] must be a number"))? as f32;
+                let z = a[2].as_f64().ok_or_else(|| format!("sweep path[{idx}][2] must be a number"))? as f32;
+                let sc = a.get(3).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                if !(x.is_finite() && y.is_finite() && z.is_finite() && sc.is_finite()) {
+                    return Err(format!("sweep path[{idx}] contains non-finite coordinates"));
+                }
+                path_pts.push((Vec3::new(x, y, z), sc.max(1e-3)));
+            }
+            let (profile_pts, preset_closed) = if let Some(prof_v) = cmd.get("profile").filter(|v| !v.is_null()) {
+                let arr = prof_v.as_array().ok_or("sweep 'profile' must be [[x,y],...]")?;
+                let mut pts = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let a = item.as_array().ok_or_else(|| format!("sweep profile[{idx}] must be [x,y]"))?;
+                    if a.len() < 2 { return Err(format!("sweep profile[{idx}] requires [x,y]")); }
+                    let px = a[0].as_f64().ok_or_else(|| format!("sweep profile[{idx}][0] must be number"))? as f32;
+                    let py = a[1].as_f64().ok_or_else(|| format!("sweep profile[{idx}][1] must be number"))? as f32;
+                    if !px.is_finite() || !py.is_finite() {
+                        return Err(format!("sweep profile[{idx}] contains non-finite coordinates"));
+                    }
+                    pts.push([px, py]);
+                }
+                (pts, true)
+            } else {
+                let pr = s1(cmd.get("profile_preset").or_else(|| cmd.get("preset")), "diamond");
+                let w = finite_f1(cmd.get("width"), 0.06, "width")?;
+                let h = finite_f1(cmd.get("height"), 0.025, "height")?;
+                crate::modeling::sweep_profile_preset(pr, w, h)?
+            };
+            let closed_profile = b1(cmd.get("closed_profile"), preset_closed);
+            let closed_path = b1(cmd.get("closed_path").or_else(|| cmd.get("closed")), false);
+            let default_samples = (path_pts.len() * 4).clamp(8, 96);
+            let samples = pos_usize_arg(cmd.get("samples"), default_samples, "samples")?.clamp(2, 256);
+            let smooth = b1(cmd.get("smooth"), true);
+            let sag = finite_f1(cmd.get("sag"), 0.0, "sag")?;
+            let scale_start = finite_f1(cmd.get("scale_start"), 1.0, "scale_start")?;
+            let scale_end = finite_f1(cmd.get("scale_end"), 1.0, "scale_end")?;
+            let twist_deg = finite_f1(cmd.get("twist_deg"), 0.0, "twist_deg")?;
+            let taper = finite_f1(cmd.get("taper"), 0.0, "taper")?;
+            let cap = b1(cmd.get("cap"), closed_profile && !closed_path);
+            let color = color_arg_strict(cmd.get("color"), [0.78, 0.78, 0.80], "color")?;
+            let flat = b1(cmd.get("flat"), false);
+            let group = s1(cmd.get("group"), "").to_string();
+            let mirror_x = b1(cmd.get("mirror_x"), false);
+
+            let mut m = crate::modeling::build_sweep_mesh(
+                &profile_pts, &path_pts, samples, smooth, sag, closed_path, closed_profile,
+                scale_start, scale_end, twist_deg, taper, cap, color, flat,
+            )?;
+            if mirror_x {
+                m.mirror_copy('x');
+                m.compute_normals();
+            }
+            let skin_snap = snapshot_part_skin(state, &name);
+            restore_part_skin(&mut m, skin_snap);
+            let (nv, nt) = (m.positions.len(), m.indices.len());
+            state.push_undo(&format!("sweep:{name}"));
+            let mut p = Part::new(&name, m, "sweep");
+            p.group = group;
+            if !closed_profile {
+                p.material.double_sided = true;
+            }
+            state.scene.parts.insert(name.clone(), p);
+            let resp = json!({
+                "ok": true, "cmd": "sweep", "part": name,
+                "verts": nv, "tris": nt, "samples": samples,
+                "closed_path": closed_path, "closed_profile": closed_profile, "op_ms": ms(t0)
+            });
             attach_optional_render(state, cmd, resp, false, true)
         }
         "mirror_part" => {
@@ -5044,12 +5157,27 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             if let Some(pr) = preset_opt {
                 if !crate::scene::Material::is_valid_preset(pr) {
                     return Err(format!(
-                        "unknown material preset '{pr}'; valid presets include: matte, metal, iron, steel, silver, chrome, gold, brass, bronze, copper, brushed_metal, car_paint, carbon_fiber, fabric, fur, leather, skin, realistic_skin, hair, plastic, porcelain, rubber, wood, stone, rock, concrete, asphalt, brick, foliage, glass, water, gem, eye, emissive"
+                        "unknown material preset '{pr}'; valid presets include: matte, metal, iron, steel, silver, chrome, gold, brass, bronze, copper, brushed_metal, car_paint, carbon_fiber, fabric, silk, satin, fur, leather, skin, realistic_skin, wax, marble, jade, hair, plastic, porcelain, rubber, wood, stone, rock, concrete, asphalt, brick, foliage, glass, water, gem, eye, emissive"
                     ));
                 }
             }
-            let explicit_col = if cmd.get("color").is_some() {
-                Some(color_arg_strict(cmd.get("color"), [0.8, 0.8, 0.8], "color")?)
+            let explicit_col = if let Some(cv) = cmd.get("color").filter(|v| !v.is_null()) {
+                Some(color_arg_strict(Some(cv), [0.8, 0.8, 0.8], "color")?)
+            } else {
+                None
+            };
+            let explicit_sss_col = if let Some(sv) = cmd.get("subsurface_color").or_else(|| cmd.get("sss_color")).filter(|v| !v.is_null()) {
+                Some(color_arg_strict(Some(sv), [0.92, 0.34, 0.22], "subsurface_color")?)
+            } else {
+                None
+            };
+            let explicit_aniso = if let Some(av) = cmd.get("anisotropy").or_else(|| cmd.get("aniso")).filter(|v| !v.is_null()) {
+                Some(finite_f1(Some(av), 0.0, "anisotropy")?)
+            } else {
+                None
+            };
+            let explicit_aniso_rot = if let Some(rv) = cmd.get("anisotropy_rotation").or_else(|| cmd.get("aniso_rot")).filter(|v| !v.is_null()) {
+                Some(finite_f1(Some(rv), 0.0, "anisotropy_rotation")?)
             } else {
                 None
             };
@@ -5119,6 +5247,9 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 if let Some(v) = cmd.get("clearcoat").and_then(|x| x.as_f64()) { m.clearcoat = (v as f32).clamp(0.0, 1.0); }
                 if let Some(v) = cmd.get("clearcoat_roughness").and_then(|x| x.as_f64()) { m.clearcoat_roughness = (v as f32).clamp(0.02, 0.9); }
                 if let Some(v) = cmd.get("subsurface").and_then(|x| x.as_f64()) { m.subsurface = (v as f32).clamp(0.0, 1.0); }
+                if let Some(sc) = explicit_sss_col { m.subsurface_color = sc; }
+                if let Some(av) = explicit_aniso { m.anisotropy = av.clamp(-0.95, 0.95); }
+                if let Some(rv) = explicit_aniso_rot { m.anisotropy_rotation = rv.rem_euclid(360.0); }
                 if let Some(v) = cmd.get("sheen").and_then(|x| x.as_f64()) { m.sheen = (v as f32).clamp(0.0, 1.0); }
                 if let Some(v) = cmd.get("emissive_strength").and_then(|x| x.as_f64()) { m.emissive_strength = (v as f32).max(0.0); }
                 if let Some(ev) = cmd.get("emissive") {
@@ -5190,6 +5321,11 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             check_clamp("sheen", 0.0, 1.0);
             check_clamp("bump_strength", 0.0, 1.5);
             check_clamp("roughness_var", 0.0, 0.5);
+            if let Some(av) = explicit_aniso {
+                if av < -0.95 || av > 0.95 {
+                    warnings.push(format!("anisotropy clamped from {av} to {} (limit -0.95..0.95)", av.clamp(-0.95, 0.95)));
+                }
+            }
             let resp = json!({
                 "ok": true, "cmd": "set_material", "affected": targets.len(),
                 "material": applied_sample, "warnings": warnings, "op_ms": ms(t0)
@@ -5641,6 +5777,150 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let (nv, nt) = (np.mesh.positions.len(), np.mesh.indices.len());
             state.scene.parts.insert(to_name.clone(), np);
             let resp = json!({ "ok": true, "cmd": "array", "part": to_name, "count": count, "verts": nv, "tris": nt, "warnings": warnings, "op_ms": ms(t0) });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "array_curve" | "curve_array" => {
+            let tmpl_name = s1(cmd.get("part").or_else(|| cmd.get("template")), "");
+            if tmpl_name.is_empty() {
+                return Err("array_curve requires 'part' (template part name)".into());
+            }
+            let tmpl = state.scene.parts.get(tmpl_name).ok_or_else(|| format!("template part '{tmpl_name}' not found"))?.clone();
+            if tmpl.mesh.is_empty() {
+                return Err(format!("template part '{tmpl_name}' has no geometry"));
+            }
+            let path_arr = cmd.get("path").or_else(|| cmd.get("points")).and_then(|v| v.as_array())
+                .ok_or("array_curve requires 'path' (or 'points'): [[x,y,z],...] or [[x,y,z,scale],...]")?;
+            let mut path_pts: Vec<(Vec3, f32)> = Vec::with_capacity(path_arr.len());
+            for (idx, item) in path_arr.iter().enumerate() {
+                let a = item.as_array().ok_or_else(|| format!("array_curve path[{idx}] must be [x,y,z] or [x,y,z,scale]"))?;
+                if a.len() < 3 {
+                    return Err(format!("array_curve path[{idx}] requires at least 3 coordinates"));
+                }
+                let x = a[0].as_f64().ok_or_else(|| format!("array_curve path[{idx}][0] must be number"))? as f32;
+                let y = a[1].as_f64().ok_or_else(|| format!("array_curve path[{idx}][1] must be number"))? as f32;
+                let z = a[2].as_f64().ok_or_else(|| format!("array_curve path[{idx}][2] must be number"))? as f32;
+                let sc = a.get(3).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                if !(x.is_finite() && y.is_finite() && z.is_finite() && sc.is_finite()) {
+                    return Err(format!("array_curve path[{idx}] contains non-finite coordinates"));
+                }
+                path_pts.push((Vec3::new(x, y, z), sc.max(1e-3)));
+            }
+            if path_pts.len() < 2 {
+                return Err("array_curve requires at least 2 path points".into());
+            }
+            let merge = b1(cmd.get("merge"), true);
+            let explicit_prefix = cmd.get("prefix").or_else(|| cmd.get("to")).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let default_merged = format!("{tmpl_name}_curve");
+            let prefix = explicit_prefix.unwrap_or(if merge { default_merged.as_str() } else { tmpl_name }).to_string();
+            let smooth = b1(cmd.get("smooth"), true);
+            let sag = finite_f1(cmd.get("sag"), 0.0, "sag")?;
+            let closed_path = b1(cmd.get("closed_path").or_else(|| cmd.get("closed")), false);
+            let max_cap = if merge { 2000 } else { 500 };
+            let req_count = if cmd.get("count").is_some() && !cmd.get("count").unwrap().is_null() {
+                pos_usize_arg(cmd.get("count"), 12, "count")?
+            } else if let Some(sv) = cmd.get("spacing").filter(|v| !v.is_null()) {
+                let sp = finite_f1(Some(sv), 0.05, "spacing")?;
+                if sp <= 1e-5 { return Err("array_curve spacing must be > 0".into()); }
+                let total_len = crate::modeling::curve_arc_length(&path_pts, smooth, sag, closed_path)?;
+                let gaps = (total_len / sp).round() as usize;
+                gaps.saturating_add(usize::from(!closed_path)).max(2)
+            } else {
+                12
+            };
+            let count = req_count.clamp(2, max_cap);
+            let mut warnings: Vec<String> = Vec::new();
+            if req_count < 2 || req_count > max_cap {
+                warnings.push(format!("array_curve count clamped from {req_count} to {count} (limit 2..{max_cap})"));
+            }
+            const MAX_OP_TRIS: usize = 600_000;
+            let est_tris = tmpl.mesh.indices.len().saturating_mul(count);
+            if est_tris > MAX_OP_TRIS {
+                return Err(format!(
+                    "array_curve(count={count}) on '{tmpl_name}' ({} tris) would produce {est_tris} triangles (safety limit {MAX_OP_TRIS})",
+                    tmpl.mesh.indices.len()
+                ));
+            }
+            let align_tangent = b1(cmd.get("align_tangent"), true);
+            let (ax_ch, ax_sgn) = parse_signed_axis_strict(cmd.get("up_axis"), ('y', 1.0), "up_axis")?;
+            let up_axis_str = format!("{}{}", if ax_sgn < 0.0 { "-" } else { "+" }, ax_ch);
+            let roll_step_deg = finite_f1(cmd.get("roll_step_deg"), 0.0, "roll_step_deg")?;
+            let jitter_deg = finite_f1(cmd.get("jitter_deg"), 0.0, "jitter_deg")?;
+            let scale_range = match cmd.get("scale_range") {
+                None | Some(Value::Null) => [1.0f32, 1.0f32],
+                Some(v) => {
+                    let a = v.as_array().ok_or("invalid scale_range: expected [min, max]")?;
+                    if a.is_empty() { return Err("invalid scale_range: empty array".into()); }
+                    let s0 = a[0].as_f64().ok_or("invalid scale_range[0]")? as f32;
+                    let s1v = a.get(1).and_then(|x| x.as_f64()).unwrap_or(s0 as f64) as f32;
+                    if !s0.is_finite() || !s1v.is_finite() { return Err("invalid scale_range: non-finite".into()); }
+                    [s0, s1v]
+                }
+            };
+            let color_jitter = finite_f1(cmd.get("color_jitter"), 0.0, "color_jitter")?.clamp(0.0, 0.5);
+            let mut tint_colors: Vec<[f32; 3]> = Vec::new();
+            if let Some(v) = cmd.get("tint_colors").or_else(|| cmd.get("colors")).filter(|v| !v.is_null()) {
+                let arr = v.as_array().ok_or("invalid tint_colors: expected array of colors")?;
+                for item in arr {
+                    tint_colors.push(color_arg_strict(Some(item), [1.0, 1.0, 1.0], "tint_colors")?);
+                }
+            }
+            let seed = nonneg_u32_arg(cmd.get("seed"), 1, "seed")? as u64;
+            let group = cmd.get("group").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| tmpl.group.clone());
+
+            let instances = crate::modeling::build_array_curve_instances(
+                &tmpl.mesh, &path_pts, count, smooth, sag, closed_path, align_tangent,
+                &up_axis_str, roll_step_deg, scale_range, jitter_deg, &tint_colors, color_jitter, seed,
+            )?;
+
+            let mut spawned: Vec<Part> = Vec::new();
+            if merge {
+                let all_have_norms = instances.iter().all(|m| m.normals.len() == m.positions.len() && m.tri_normals.len() == m.indices.len());
+                let mut merged = crate::mesh::Mesh::new();
+                merged.flat_shading = tmpl.mesh.flat_shading;
+                for m in &instances {
+                    merged.merge(m);
+                }
+                if all_have_norms {
+                    // Preserve pre-split smooth UV-seam & custom ellipsoid normals rotated per instance!
+                    merged.normals.reserve(merged.positions.len());
+                    merged.tri_normals.reserve(merged.indices.len());
+                    for m in &instances {
+                        merged.normals.extend_from_slice(&m.normals);
+                        merged.tri_normals.extend_from_slice(&m.tri_normals);
+                    }
+                } else {
+                    merged.compute_normals();
+                }
+                let mut p = Part::new(&prefix, merged, "array_curve");
+                p.material = tmpl.material.clone();
+                p.group = group;
+                spawned.push(p);
+            } else {
+                for (i, mut m) in instances.into_iter().enumerate() {
+                    m.ensure_normals();
+                    let pname = format!("{prefix}_{:03}", i + 1);
+                    let mut p = Part::new(&pname, m, "array_curve");
+                    p.material = tmpl.material.clone();
+                    p.group = group.clone();
+                    spawned.push(p);
+                }
+            }
+            let created_names: Vec<String> = spawned.iter().map(|p| p.name.clone()).collect();
+            for cn in &created_names {
+                if state.scene.parts.get(cn).map(|p| p.locked).unwrap_or(false) {
+                    return Err(format!("part '{cn}' is locked"));
+                }
+            }
+            let total_tris: usize = spawned.iter().map(|p| p.mesh.indices.len()).sum();
+            state.push_undo(&format!("array_curve:{prefix}"));
+            for sp in spawned {
+                state.scene.parts.insert(sp.name.clone(), sp);
+            }
+            let resp = json!({
+                "ok": true, "cmd": "array_curve", "template": tmpl_name,
+                "count": count, "merged": merge, "parts": created_names,
+                "tris": total_tris, "warnings": warnings, "op_ms": ms(t0)
+            });
             attach_optional_render(state, cmd, resp, false, true)
         }
         "uv_unwrap" => {
@@ -7376,6 +7656,98 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
             let seed = nonneg_u32_arg(cmd.get("seed"), 1, "seed")?;
             let mut canvas = state.tex_canvases.remove(&name).unwrap();
             let res = canvas.bake_from_mesh(&state.scene, &targets, ao_rays, ao_dist, self_only, write_ao, curv_ch, grad_ch, padding, contrast, seed);
+            state.tex_canvases.insert(name, canvas);
+            let mut report = res?;
+            report["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: report, png_bytes: None })
+        }
+        "tex_project" => {
+            let name = tex_name();
+            if name.is_empty() { return Err("tex_project requires destination canvas 'name'".into()); }
+            let decal_name = s1(cmd.get("decal").or_else(|| cmd.get("source")).or_else(|| cmd.get("from")), "").to_string();
+            if decal_name.is_empty() { return Err("tex_project requires source 'decal' canvas name".into()); }
+            if decal_name == name { return Err("tex_project source 'decal' must differ from destination 'name'".into()); }
+            if !state.tex_canvases.contains_key(&name) {
+                return Err(format!("destination texture canvas '{name}' not found (create with tex_new first)"));
+            }
+            if !state.tex_canvases.contains_key(&decal_name) {
+                return Err(format!("decal texture canvas '{decal_name}' not found (create with tex_new/tex_load first)"));
+            }
+            let targets = resolve_target_parts_readonly(state, cmd)?;
+            let mut bb = crate::math::Aabb::empty();
+            for tn in &targets {
+                if let Some(p) = state.scene.parts.get(tn) {
+                    let pb = p.mesh.bbox();
+                    if pb.is_valid() {
+                        bb.expand(pb.min);
+                        bb.expand(pb.max);
+                    }
+                }
+            }
+            if !bb.is_valid() {
+                return Err("tex_project target parts have no geometry".into());
+            }
+            let view_str = s1(cmd.get("view"), "front").trim().to_ascii_lowercase();
+            let default_dir = match view_str.as_str() {
+                "back" | "-z" => [0.0f32, 0.0, 1.0],
+                "right" | "+x" => [-1.0, 0.0, 0.0],
+                "left" | "-x" => [1.0, 0.0, 0.0],
+                "top" | "+y" => [0.0, -1.0, 0.0],
+                "bottom" | "-y" => [0.0, 1.0, 0.0],
+                "front" | "+z" => [0.0, 0.0, -1.0],
+                other => return Err(format!("unknown tex_project view '{other}'; valid: front, back, left, right, top, bottom")),
+            };
+            let dir = Vec3::from_arr(f3_strict(cmd.get("dir"), default_dir, "dir", false)?);
+            let origin = Vec3::from_arr(f3_strict(cmd.get("origin").or_else(|| cmd.get("pos")), bb.center().to_arr(), "origin", false)?);
+            let up = Vec3::from_arr(f3_strict(cmd.get("up"), [0.0, 1.0, 0.0], "up", false)?);
+            let def_sz = (bb.size().len() * 0.65).max(0.05);
+            let (mut proj_w, mut proj_h) = match cmd.get("size") {
+                None | Some(Value::Null) => (def_sz, def_sz),
+                Some(v) if v.is_array() => {
+                    let a = v.as_array().unwrap();
+                    if a.is_empty() { return Err("invalid size: array cannot be empty".into()); }
+                    let w0 = a[0].as_f64().ok_or("invalid size[0]: expected number")? as f32;
+                    let h0 = if let Some(v1) = a.get(1) {
+                        v1.as_f64().ok_or("invalid size[1]: expected number")? as f32
+                    } else {
+                        w0
+                    };
+                    (w0, h0)
+                }
+                Some(v) if v.is_number() => {
+                    let s = v.as_f64().unwrap() as f32;
+                    (s, s)
+                }
+                _ => return Err("invalid size: expected positive number or [width, height]".into()),
+            };
+            if let Some(wv) = cmd.get("width").filter(|v| !v.is_null()) { proj_w = finite_f1(Some(wv), proj_w, "width")?; }
+            if let Some(hv) = cmd.get("height").filter(|v| !v.is_null()) { proj_h = finite_f1(Some(hv), proj_h, "height")?; }
+            let max_angle_deg = finite_f1(cmd.get("max_angle_deg").or_else(|| cmd.get("max_angle")), 75.0, "max_angle_deg")?;
+            let opacity = finite_f1(cmd.get("opacity").or_else(|| cmd.get("alpha")), 1.0, "opacity")?;
+            let blend_s = s1(cmd.get("blend"), "replace").trim().to_ascii_lowercase();
+            let blend = match blend_s.as_str() {
+                "replace" | "normal" => ScalarBlend::Replace,
+                "add" | "plus" => ScalarBlend::Add,
+                "sub" | "subtract" => ScalarBlend::Sub,
+                "mul" | "multiply" => ScalarBlend::Mul,
+                "max" | "lighten" => ScalarBlend::Max,
+                "min" | "darken" => ScalarBlend::Min,
+                other => return Err(format!("unknown tex_project blend '{other}'; valid: replace, add, sub, mul, max, min")),
+            };
+            let padding = nonneg_u32_arg(cmd.get("padding").or_else(|| cmd.get("pad")), 4, "padding")?;
+            let project_height = cmd.get("project_height").and_then(|v| v.as_bool());
+            let project_rough = cmd.get("project_rough").and_then(|v| v.as_bool());
+            let project_metallic = cmd.get("project_metallic").and_then(|v| v.as_bool());
+            let project_emissive = cmd.get("project_emissive").and_then(|v| v.as_bool());
+
+            let mut canvas = state.tex_canvases.remove(&name).unwrap();
+            let mut decal_canvas = state.tex_canvases.remove(&decal_name).unwrap();
+            let res = canvas.project_decal_from_mesh(
+                &mut decal_canvas, &state.scene, &targets, origin, dir, up,
+                proj_w, proj_h, max_angle_deg, opacity, blend,
+                project_height, project_rough, project_metallic, project_emissive, padding,
+            );
+            state.tex_canvases.insert(decal_name, decal_canvas);
             state.tex_canvases.insert(name, canvas);
             let mut report = res?;
             report["op_ms"] = json!(ms(t0));

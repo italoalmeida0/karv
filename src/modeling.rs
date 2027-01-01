@@ -3956,3 +3956,533 @@ pub fn cut_mesh_with_hem(src: &Mesh, spec: &CutSpec) -> Result<CutMeshResult, St
 
     Ok(CutMeshResult { mesh: final_mesh, hem_mesh, loop_count, open_chain_count })
 }
+
+// ---------------------------------------------------------------------------
+// 11) General 2D-Profile Sweep & Curve/Catenary Instancing (`sweep`, `array_curve`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct CurveFrame {
+    pub pos: Vec3,
+    pub tangent: Vec3,
+    pub normal: Vec3,
+    pub binormal: Vec3,
+    pub scale: f32,
+    pub t: f32,
+}
+
+fn catmull_rom_vec3(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    (p1 * 2.0
+        + (p2 - p0) * t
+        + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2
+        + (-p0 + p1 * 3.0 - p2 * 3.0 + p3) * t3)
+        * 0.5
+}
+
+fn catmull_rom_f32(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * (2.0 * p1
+        + (p2 - p0) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+/// Resample a 3D control path (with optional per-point scale + optional hanging catenary `sag`)
+/// by uniform arc length and compute Rotation-Minimizing Bishop Frames (zero abrupt twisting!).
+/// Build dense oversampled Catmull-Rom / linear curve with optional hanging catenary sag and cumulative arc length.
+fn sample_dense_curve(
+    points: &[(Vec3, f32)],
+    samples_hint: usize,
+    smooth: bool,
+    sag: f32,
+    closed_path: bool,
+) -> Result<(Vec<Vec3>, Vec<f32>, Vec<f32>), String> {
+    if points.len() < 2 {
+        return Err("curve path requires at least 2 points".into());
+    }
+    if closed_path && points.len() < 3 {
+        return Err("closed curve path requires at least 3 points".into());
+    }
+    let n_ctrl = points.len();
+    let n_segs = if closed_path { n_ctrl } else { n_ctrl - 1 };
+    let sub_per_seg = (samples_hint * 4 / n_segs.max(1)).clamp(12, 32);
+    let total_dense = n_segs * sub_per_seg + 1;
+    let mut dense_p: Vec<Vec3> = Vec::with_capacity(total_dense);
+    let mut dense_s: Vec<f32> = Vec::with_capacity(total_dense);
+
+    let get_pt = |idx: isize| -> (Vec3, f32) {
+        if closed_path {
+            let k = idx.rem_euclid(n_ctrl as isize) as usize;
+            points[k]
+        } else {
+            let k = idx.clamp(0, (n_ctrl - 1) as isize) as usize;
+            points[k]
+        }
+    };
+
+    for seg in 0..n_segs {
+        let (p0, s0) = get_pt(seg as isize - 1);
+        let (p1, s1) = get_pt(seg as isize);
+        let (p2, s2) = get_pt(seg as isize + 1);
+        let (p3, s3) = get_pt(seg as isize + 2);
+        let steps = if seg + 1 == n_segs { sub_per_seg + 1 } else { sub_per_seg };
+        for k in 0..steps {
+            let lt = k as f32 / sub_per_seg as f32;
+            let (pos, sc) = if smooth && n_ctrl >= 3 {
+                (catmull_rom_vec3(p0, p1, p2, p3, lt), catmull_rom_f32(s0, s1, s2, s3, lt).max(0.001))
+            } else {
+                (p1 + (p2 - p1) * lt, (s1 + (s2 - s1) * lt).max(0.001))
+            };
+            dense_p.push(pos);
+            dense_s.push(sc);
+        }
+    }
+
+    // Apply hanging gravity catenary sag along open paths (`-Y * 4 * t * (1 - t) * sag`)
+    if !closed_path && sag.abs() > 1e-6 && dense_p.len() >= 2 {
+        let m = (dense_p.len() - 1) as f32;
+        for (i, p) in dense_p.iter_mut().enumerate() {
+            let u = i as f32 / m;
+            p.y -= 4.0 * u * (1.0 - u) * sag;
+        }
+    }
+
+    let mut cum_len = vec![0.0f32; dense_p.len()];
+    for i in 1..dense_p.len() {
+        cum_len[i] = cum_len[i - 1] + dense_p[i].dist(dense_p[i - 1]);
+    }
+    if *cum_len.last().unwrap_or(&0.0) < 1e-6 {
+        return Err("curve path has zero total length".into());
+    }
+    Ok((dense_p, dense_s, cum_len))
+}
+
+/// Exact oversampled arc length of a 3D Catmull-Rom / linear curve with optional catenary sag.
+pub fn curve_arc_length(
+    points: &[(Vec3, f32)],
+    smooth: bool,
+    sag: f32,
+    closed_path: bool,
+) -> Result<f32, String> {
+    let (_, _, cum_len) = sample_dense_curve(points, 32, smooth, sag, closed_path)?;
+    Ok(*cum_len.last().unwrap_or(&0.0))
+}
+
+pub fn sample_curve_frames(
+    points: &[(Vec3, f32)],
+    samples: usize,
+    smooth: bool,
+    sag: f32,
+    closed_path: bool,
+) -> Result<Vec<CurveFrame>, String> {
+    let n_out = samples.clamp(2, 512);
+    let (dense_p, dense_s, cum_len) = sample_dense_curve(points, n_out, smooth, sag, closed_path)?;
+    let total_len = *cum_len.last().unwrap_or(&0.0);
+
+    // Uniform arc-length resampling with exact dense-curve tangents (never collapses at closed n_out=2 or steep catenary ends!)
+    let mut out_p: Vec<Vec3> = Vec::with_capacity(n_out);
+    let mut out_s: Vec<f32> = Vec::with_capacity(n_out);
+    let mut out_t: Vec<f32> = Vec::with_capacity(n_out);
+    let mut tangents: Vec<Vec3> = Vec::with_capacity(n_out);
+    let mut di = 0usize;
+    let denom = if closed_path { n_out as f32 } else { (n_out - 1) as f32 };
+    let n_unique = (dense_p.len() - 1).max(1);
+    for i in 0..n_out {
+        let frac = i as f32 / denom;
+        let target_l = frac * total_len;
+        while di + 2 < cum_len.len() && cum_len[di + 1] < target_l {
+            di += 1;
+        }
+        let seg_l = (cum_len[di + 1] - cum_len[di]).max(1e-7);
+        let a = ((target_l - cum_len[di]) / seg_l).clamp(0.0, 1.0);
+        out_p.push(dense_p[di] + (dense_p[di + 1] - dense_p[di]) * a);
+        out_s.push(dense_s[di] + (dense_s[di + 1] - dense_s[di]) * a);
+        out_t.push(frac);
+
+        // Evaluate smooth tangent from dense oversampled spline around di
+        let dp_len = dense_p.len();
+        let tan = if closed_path {
+            let i_prev = (di + n_unique - 1) % n_unique;
+            let i_next = (di + 1) % n_unique;
+            let d = dense_p[i_next] - dense_p[i_prev];
+            if d.len_sq() > 1e-10 { d.norm() } else { (dense_p[(di + 1) % dp_len] - dense_p[di]).norm_or(Vec3::Y) }
+        } else {
+            let i_prev = di.saturating_sub(1);
+            let i_next = (di + 2).min(dp_len - 1);
+            let d = dense_p[i_next] - dense_p[i_prev];
+            if d.len_sq() > 1e-10 { d.norm() } else { (dense_p[di + 1] - dense_p[di]).norm_or(Vec3::Y) }
+        };
+        tangents.push(tan);
+    }
+
+    // Initial frame using world-up reference (or world-X if tangent is vertical)
+    let t0 = tangents[0];
+    let up_ref = if t0.y.abs() < 0.92 { Vec3::Y } else { Vec3::X };
+    let mut n_cur = up_ref.cross(t0).norm_or(Vec3::X);
+    let mut frames: Vec<CurveFrame> = Vec::with_capacity(n_out);
+    frames.push(CurveFrame {
+        pos: out_p[0],
+        tangent: t0,
+        normal: n_cur,
+        binormal: t0.cross(n_cur).norm_or(Vec3::Z),
+        scale: out_s[0],
+        t: out_t[0],
+    });
+
+    // Parallel transport (Rotation-Minimizing Bishop frames)
+    for i in 1..n_out {
+        let t_prev = tangents[i - 1];
+        let t_cur = tangents[i];
+        let axis = t_prev.cross(t_cur);
+        let axis_len = axis.len();
+        if axis_len > 1e-6 {
+            let ax = axis * (1.0 / axis_len);
+            let cos_a = t_prev.dot(t_cur).clamp(-1.0, 1.0);
+            let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+            // Rodrigues rotation of n_cur around ax by angle
+            n_cur = n_cur * cos_a + ax.cross(n_cur) * sin_a + ax * (ax.dot(n_cur) * (1.0 - cos_a));
+        }
+        // Re-orthogonalize cleanly
+        n_cur = (n_cur - t_cur * t_cur.dot(n_cur)).norm_or(Vec3::X);
+        let b_cur = t_cur.cross(n_cur).norm_or(Vec3::Z);
+        frames.push(CurveFrame {
+            pos: out_p[i],
+            tangent: t_cur,
+            normal: n_cur,
+            binormal: b_cur,
+            scale: out_s[i],
+            t: out_t[i],
+        });
+    }
+
+    // Holonomy correction for closed loops so start & end cross-sections align with zero twist jump!
+    if closed_path && n_out >= 3 {
+        let t_last = frames[n_out - 1].tangent;
+        let t_first = frames[0].tangent;
+        let mut n_wrap = frames[n_out - 1].normal;
+        let axis = t_last.cross(t_first);
+        let alen = axis.len();
+        if alen > 1e-6 {
+            let ax = axis * (1.0 / alen);
+            let cos_a = t_last.dot(t_first).clamp(-1.0, 1.0);
+            let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+            n_wrap = n_wrap * cos_a + ax.cross(n_wrap) * sin_a + ax * (ax.dot(n_wrap) * (1.0 - cos_a));
+        }
+        n_wrap = (n_wrap - t_first * t_first.dot(n_wrap)).norm_or(frames[0].normal);
+        let cos_h = n_wrap.dot(frames[0].normal).clamp(-1.0, 1.0);
+        let sin_h = n_wrap.dot(frames[0].binormal);
+        let holonomy = sin_h.atan2(cos_h);
+        if holonomy.abs() > 1e-5 {
+            for (i, fr) in frames.iter_mut().enumerate() {
+                let ang = -holonomy * (i as f32 / n_out as f32);
+                let (s, c) = ang.sin_cos();
+                let nn = (fr.normal * c + fr.binormal * s).norm_or(fr.normal);
+                fr.normal = nn;
+                fr.binormal = fr.tangent.cross(nn).norm_or(fr.binormal);
+            }
+        }
+    }
+
+    Ok(frames)
+}
+
+/// Built-in 2D cross-section presets for `sweep` (returns `(points_2d, closed_profile)`).
+pub fn sweep_profile_preset(preset: &str, w: f32, h: f32) -> Result<(Vec<[f32; 2]>, bool), String> {
+    let hw = (w * 0.5).max(1e-4);
+    let hh = (h * 0.5).max(1e-4);
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "diamond" | "blade" | "sword" => Ok((vec![[hw, 0.0], [0.0, hh], [-hw, 0.0], [0.0, -hh]], true)),
+        "hair_v" | "hair" | "strand" => Ok((
+            vec![[-hw, -hh * 0.4], [-hw * 0.5, hh * 0.35], [0.0, hh], [hw * 0.5, hh * 0.35], [hw, -hh * 0.4]],
+            false,
+        )),
+        "ribbon" | "strip" => Ok((vec![[-hw, 0.0], [0.0, hh * 0.35], [hw, 0.0]], false)),
+        "channel" | "u_channel" => Ok((
+            vec![[-hw, hh], [-hw, -hh], [hw, -hh], [hw, hh]],
+            false,
+        )),
+        "bevel_rect" | "molding" | "beam" => {
+            let b = (hw.min(hh) * 0.28).max(1e-4);
+            Ok((
+                vec![
+                    [hw - b, -hh], [hw, -hh + b], [hw, hh - b], [hw - b, hh],
+                    [-hw + b, hh], [-hw, hh - b], [-hw, -hh + b], [-hw + b, -hh],
+                ],
+                true,
+            ))
+        }
+        "square" | "rect" => Ok((vec![[hw, -hh], [hw, hh], [-hw, hh], [-hw, -hh]], true)),
+        "hex" | "hexagon" => {
+            let mut pts = Vec::with_capacity(6);
+            for i in 0..6 {
+                let a = (i as f32 / 6.0) * std::f32::consts::TAU;
+                pts.push([a.cos() * hw, a.sin() * hh]);
+            }
+            Ok((pts, true))
+        }
+        other => Err(format!("unknown sweep profile_preset '{other}'; valid: diamond, blade, hair_v, ribbon, channel, bevel_rect, square, hex")),
+    }
+}
+
+/// Sweep any 2D cross-section profile (open or closed) along a 3D curve with Rotation-Minimizing Bishop frames,
+/// linear twist, start/end scaling, tip taper, and continuous arc-length parametric UVs!
+#[allow(clippy::too_many_arguments)]
+pub fn build_sweep_mesh(
+    profile_in: &[[f32; 2]],
+    path: &[(Vec3, f32)],
+    samples: usize,
+    smooth_path: bool,
+    sag: f32,
+    closed_path: bool,
+    closed_profile: bool,
+    scale_start: f32,
+    scale_end: f32,
+    twist_deg: f32,
+    taper: f32,
+    cap: bool,
+    color: [f32; 3],
+    flat: bool,
+) -> Result<Mesh, String> {
+    if profile_in.len() < 2 {
+        return Err("sweep profile requires at least 2 points".into());
+    }
+    if closed_profile && profile_in.len() < 3 {
+        return Err("closed sweep profile requires at least 3 points".into());
+    }
+    if closed_path && samples < 3 {
+        return Err("closed-path sweep requires at least 3 samples".into());
+    }
+    let mut profile = profile_in.to_vec();
+    if closed_profile {
+        // Ensure CCW 2D winding so swept outward face normals are consistent
+        let mut area2 = 0.0f32;
+        for i in 0..profile.len() {
+            let a = profile[i];
+            let b = profile[(i + 1) % profile.len()];
+            area2 += a[0] * b[1] - b[0] * a[1];
+        }
+        if area2 < 0.0 {
+            profile.reverse();
+        }
+    }
+
+    let frames = sample_curve_frames(path, samples, smooth_path, sag, closed_path)?;
+    let nr = frames.len();
+    let np = profile.len();
+
+    // Arc-length U parameterization around profile
+    let mut u_coords = vec![0.0f32; np];
+    let mut perim = 0.0f32;
+    for i in 1..np {
+        let dx = profile[i][0] - profile[i - 1][0];
+        let dy = profile[i][1] - profile[i - 1][1];
+        perim += (dx * dx + dy * dy).sqrt();
+        u_coords[i] = perim;
+    }
+    if closed_profile {
+        let dx = profile[0][0] - profile[np - 1][0];
+        let dy = profile[0][1] - profile[np - 1][1];
+        perim += (dx * dx + dy * dy).sqrt();
+    }
+    let inv_perim = 1.0 / perim.max(1e-6);
+    for u in &mut u_coords {
+        *u *= inv_perim;
+    }
+
+    let mut mesh = Mesh::new();
+    mesh.flat_shading = flat;
+    mesh.uv_periodic_u = closed_profile;
+    mesh.uv_periodic_v = closed_path;
+    let taper_c = taper.clamp(0.0, 0.99);
+
+    for fr in &frames {
+        let t = fr.t;
+        let base_s = (scale_start + (scale_end - scale_start) * t) * fr.scale;
+        let tap_mul = if taper_c > 1e-4 {
+            1.0 - taper_c * t * t
+        } else {
+            1.0
+        };
+        let sc = (base_s * tap_mul).max(1e-4);
+        let tw_rad = (twist_deg * t).to_radians();
+        let (st, ct) = tw_rad.sin_cos();
+        let ax_x = fr.normal * ct + fr.binormal * st;
+        let ax_y = fr.binormal * ct - fr.normal * st;
+
+        for pi in 0..np {
+            let [px, py] = profile[pi];
+            let world_p = fr.pos + ax_x * (px * sc) + ax_y * (py * sc);
+            mesh.positions.push(world_p);
+            mesh.colors.push(color);
+            mesh.uvs.push([u_coords[pi], t]);
+        }
+    }
+
+    let seg_rows = if closed_path { nr } else { nr - 1 };
+    let seg_cols = if closed_profile { np } else { np - 1 };
+    for r in 0..seg_rows {
+        let r0 = r * np;
+        let r1 = ((r + 1) % nr) * np;
+        for c in 0..seg_cols {
+            let c1 = (c + 1) % np;
+            let a = (r0 + c) as u32;
+            let b = (r0 + c1) as u32;
+            let d = (r1 + c1) as u32;
+            let e = (r1 + c) as u32;
+            mesh.indices.push([a, b, d]);
+            mesh.indices.push([a, d, e]);
+        }
+    }
+
+    // End caps for closed open-path profiles
+    if cap && closed_profile && !closed_path && nr >= 2 {
+        // Start cap (faces -tangent)
+        let mut c_start = Vec3::ZERO;
+        for pi in 0..np { c_start += mesh.positions[pi]; }
+        c_start = c_start * (1.0 / np as f32);
+        let cs_idx = mesh.positions.len() as u32;
+        mesh.positions.push(c_start);
+        mesh.colors.push(color);
+        mesh.uvs.push([0.5, 0.0]);
+        for c in 0..np {
+            let c1 = (c + 1) % np;
+            mesh.indices.push([cs_idx, c1 as u32, c as u32]);
+        }
+
+        // End cap (faces +tangent)
+        let base_last = (nr - 1) * np;
+        let mut c_end = Vec3::ZERO;
+        for pi in 0..np { c_end += mesh.positions[base_last + pi]; }
+        c_end = c_end * (1.0 / np as f32);
+        let ce_idx = mesh.positions.len() as u32;
+        mesh.positions.push(c_end);
+        mesh.colors.push(color);
+        mesh.uvs.push([0.5, 1.0]);
+        for c in 0..np {
+            let c1 = (c + 1) % np;
+            mesh.indices.push([ce_idx, (base_last + c) as u32, (base_last + c1) as u32]);
+        }
+    }
+
+    mesh.compute_normals();
+    Ok(mesh)
+}
+
+/// Instance a template mesh evenly along a 3D curve or hanging catenary (chains, necklaces, rivets, beads, stitches!).
+#[allow(clippy::too_many_arguments)]
+pub fn build_array_curve_instances(
+    template: &Mesh,
+    path: &[(Vec3, f32)],
+    count: usize,
+    smooth_path: bool,
+    sag: f32,
+    closed_path: bool,
+    align_tangent: bool,
+    up_axis: &str,
+    roll_step_deg: f32,
+    scale_range: [f32; 2],
+    jitter_deg: f32,
+    tint_colors: &[[f32; 3]],
+    color_jitter: f32,
+    seed: u64,
+) -> Result<Vec<Mesh>, String> {
+    if template.is_empty() {
+        return Err("template mesh is empty".into());
+    }
+    let frames = sample_curve_frames(path, count.max(2), smooth_path, sag, closed_path)?;
+    let bb = template.bbox();
+    let tmpl_center = bb.center();
+    let mut base_tmpl = template.clone();
+    if base_tmpl.uvs.len() == base_tmpl.positions.len() && (base_tmpl.uv_periodic_u || base_tmpl.uv_periodic_v) {
+        base_tmpl.resolve_periodic_uvs();
+    }
+
+    // Simple deterministic LCG RNG
+    let mut rng_state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut next_f = || -> f32 {
+        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((rng_state >> 40) as u32) as f32 / 16777216.0
+    };
+
+    let ax_key = up_axis.trim().to_ascii_lowercase();
+    let s_lo = scale_range[0].min(scale_range[1]).max(0.01);
+    let s_hi = scale_range[0].max(scale_range[1]).max(0.01);
+
+    let mut out = Vec::with_capacity(frames.len());
+    for (idx, fr) in frames.iter().enumerate() {
+        let mut m = base_tmpl.clone();
+        let sc = (s_lo + (s_hi - s_lo) * next_f()) * fr.scale;
+        let roll_rad = (roll_step_deg * idx as f32 + (next_f() - 0.5) * 2.0 * jitter_deg).to_radians();
+        let (sr, cr) = roll_rad.sin_cos();
+
+        // Build right-handed orthonormal basis (det = +1) mapping template's chosen axis to curve tangent!
+        let (bx, by, bz) = if align_tangent {
+            let t = fr.tangent;
+            let n = (fr.normal * cr + fr.binormal * sr).norm_or(fr.normal);
+            let b = t.cross(n).norm_or(fr.binormal);
+            match ax_key.as_str() {
+                "x" | "+x" => (t, n, b),     // (t × n) · b = +1
+                "-x" => (-t, n, -b),         // (-t × n) · (-b) = +1
+                "z" | "+z" => (n, b, t),     // (n × b) · t = +1
+                "-z" => (-n, b, -t),         // (-n × b) · (-t) = +1
+                "-y" => (n, -t, b),          // (n × -t) · b = +1
+                _ => (b, t, n),              // default +Y along tangent: (b × t) · n = +1
+            }
+        } else {
+            let x = Vec3::new(cr, 0.0, sr);
+            let z = Vec3::new(-sr, 0.0, cr);
+            (x, Vec3::Y, z)
+        };
+
+        for p in &mut m.positions {
+            let rel = (*p - tmpl_center) * sc;
+            *p = fr.pos + bx * rel.x + by * rel.y + bz * rel.z;
+        }
+        if !m.normals.is_empty() {
+            for n in &mut m.normals {
+                *n = (bx * n.x + by * n.y + bz * n.z).norm_or(Vec3::Y);
+            }
+        }
+        if !m.tri_normals.is_empty() {
+            for tn in &mut m.tri_normals {
+                *tn = (bx * tn.x + by * tn.y + bz * tn.z).norm_or(Vec3::Y);
+            }
+        }
+        for deltas in m.morph_targets.values_mut() {
+            for d in deltas {
+                let v = Vec3::from_arr(*d) * sc;
+                *d = (bx * v.x + by * v.y + bz * v.z).to_arr();
+            }
+        }
+        if !tint_colors.is_empty() {
+            let tc = tint_colors[idx % tint_colors.len()];
+            let j = color_jitter.clamp(0.0, 0.5);
+            let dr = (next_f() - 0.5) * 2.0 * j;
+            let dg = (next_f() - 0.5) * 2.0 * j;
+            let db = (next_f() - 0.5) * 2.0 * j;
+            let c_final = [(tc[0] + dr).clamp(0.0, 1.0), (tc[1] + dg).clamp(0.0, 1.0), (tc[2] + db).clamp(0.0, 1.0)];
+            for vc in &mut m.colors {
+                *vc = c_final;
+            }
+            m.face_colors.clear();
+        } else if color_jitter > 1e-4 {
+            let j = color_jitter.clamp(0.0, 0.5);
+            let d = (next_f() - 0.5) * 2.0 * j;
+            for vc in &mut m.colors {
+                vc[0] = (vc[0] + d).clamp(0.0, 1.0);
+                vc[1] = (vc[1] + d).clamp(0.0, 1.0);
+                vc[2] = (vc[2] + d).clamp(0.0, 1.0);
+            }
+            for fc in &mut m.face_colors {
+                fc[0] = (fc[0] + d).clamp(0.0, 1.0);
+                fc[1] = (fc[1] + d).clamp(0.0, 1.0);
+                fc[2] = (fc[2] + d).clamp(0.0, 1.0);
+            }
+        }
+        out.push(m);
+    }
+    Ok(out)
+}

@@ -12,6 +12,148 @@
 use crate::math::{Aabb, Vec3};
 use crate::modeling::eval_procedural_height_filtered;
 use crate::scene::{EmbeddedTexture, Material, SceneData};
+use std::sync::OnceLock;
+
+/// Pre-Integrated Solid Subsurface Diffusion LUT (Penner / d'Eon GPU Gems 3, 6 radial Gaussians).
+/// Stores signed delta from Lambert `[delta_broad, delta_mid, delta_tight]` indexed by `(ndl in -1..1, curv in 0..1.5)`.
+/// Computed once in <0.5 ms and shared by both `raytrace` (Studio) and `pathtrace` (Monte Carlo GI)!
+const SSS_LUT_W: usize = 129;
+const SSS_LUT_H: usize = 33;
+static SOLID_SSS_LUT: OnceLock<Box<[[[f32; 3]; SSS_LUT_W]; SSS_LUT_H]>> = OnceLock::new();
+
+fn init_solid_sss_lut() -> Box<[[[f32; 3]; SSS_LUT_W]; SSS_LUT_H]> {
+    // d'Eon et al. six-Gaussian skin/solid diffusion profile (sigma, R_w, G_w, B_w)
+    const PROFILE: [(f32, f32, f32, f32); 6] = [
+        (0.080, 0.233, 0.455, 0.649),
+        (0.220, 0.100, 0.336, 0.344),
+        (0.432, 0.118, 0.198, 0.000),
+        (0.753, 0.113, 0.007, 0.007),
+        (1.411, 0.358, 0.004, 0.000),
+        (2.722, 0.078, 0.000, 0.000),
+    ];
+    let mut lut = Box::new([[[0.0f32; 3]; SSS_LUT_W]; SSS_LUT_H]);
+    let mut samples: Vec<(f32, f32, f32, f32, f32, f32)> = Vec::with_capacity(6 * 65);
+    for j in 0..SSS_LUT_H {
+        let t_c = j as f32 / (SSS_LUT_H - 1) as f32;
+        let curv = 1.15 * t_c;
+        samples.clear();
+        for &(sigma, a, c, d) in &PROFILE {
+            for i in -32..=32 {
+                let t = i as f32 * 0.125;
+                let angle = curv * sigma * t;
+                if angle.abs() > std::f32::consts::PI {
+                    continue;
+                }
+                let w = (-0.5 * t * t).exp();
+                samples.push((angle.cos(), angle.sin(), w, a, c, d));
+            }
+        }
+        for i in 0..SSS_LUT_W {
+            let cosine = (i as f32 * 2.0) / (SSS_LUT_W - 1) as f32 - 1.0;
+            let sine = (1.0 - cosine * cosine).max(0.0).sqrt();
+            let lambert = cosine.max(0.0);
+            let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+            let (mut rw, mut gw, mut bw) = (0.0f32, 0.0f32, 0.0f32);
+            for &(cx, sx, w, a, c, d) in &samples {
+                let diff = (cx * cosine + sx * sine).max(0.0) - lambert;
+                let irr = w * diff;
+                r += irr * a;
+                g += irr * c;
+                b += irr * d;
+                rw += w * a;
+                gw += w * c;
+                bw += w * d;
+            }
+            lut[j][i] = [
+                if rw > 1e-6 { r / rw } else { 0.0 },
+                if gw > 1e-6 { g / gw } else { 0.0 },
+                if bw > 1e-6 { b / bw } else { 0.0 },
+            ];
+        }
+    }
+    lut
+}
+
+/// Evaluate pre-integrated Solid SSS diffuse irradiance multiplier `[r, g, b]` for a light at `ndl_raw = N·L`.
+/// Maps broad vs tight diffusion via `sss_color` so skin (warm red), jade (green), wax (amber), and marble all look rich!
+#[inline(always)]
+pub(crate) fn eval_solid_sss_irradiance(ndl_raw: f32, subsurface: f32, sss_color: [f32; 3]) -> [f32; 3] {
+    let lut = SOLID_SSS_LUT.get_or_init(init_solid_sss_lut);
+    let u = ((ndl_raw.clamp(-1.0, 1.0) + 1.0) * 0.5) * (SSS_LUT_W - 1) as f32;
+    let v = subsurface.clamp(0.0, 1.0) * (SSS_LUT_H - 1) as f32;
+    let x0 = (u.floor() as usize).min(SSS_LUT_W - 2);
+    let y0 = (v.floor() as usize).min(SSS_LUT_H - 2);
+    let tx = u - x0 as f32;
+    let ty = v - y0 as f32;
+    let c00 = lut[y0][x0];
+    let c10 = lut[y0][x0 + 1];
+    let c01 = lut[y0 + 1][x0];
+    let c11 = lut[y0 + 1][x0 + 1];
+    // Only broad (ch 0) and tight (ch 2) diffusion profiles are blended via sss_color
+    let top0 = c00[0] + (c10[0] - c00[0]) * tx;
+    let bot0 = c01[0] + (c11[0] - c01[0]) * tx;
+    let broad = top0 + (bot0 - top0) * ty;
+    let top2 = c00[2] + (c10[2] - c00[2]) * tx;
+    let bot2 = c01[2] + (c11[2] - c01[2]) * tx;
+    let tight = top2 + (bot2 - top2) * ty;
+    let lambert = ndl_raw.max(0.0);
+    let span = broad - tight;
+    // C1 smooth back-hemisphere fade (-0.65..-0.35) eliminates deep-back light bleed & matches pathtrace NEE cutoff seamlessly!
+    let back_fade = if ndl_raw < -0.35 {
+        let t = ((ndl_raw + 0.65) / 0.30).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    } else {
+        1.0
+    };
+    [
+        (lambert + (tight + span * sss_color[0].clamp(0.0, 1.0)) * back_fade).max(0.0),
+        (lambert + (tight + span * sss_color[1].clamp(0.0, 1.0)) * back_fade).max(0.0),
+        (lambert + (tight + span * sss_color[2].clamp(0.0, 1.0)) * back_fade).max(0.0),
+    ]
+}
+
+/// Burley/Heitz anisotropic roughness parameterization `(ax, ay)` from scalar roughness + anisotropy `[-0.95..0.95]`.
+#[inline(always)]
+pub(crate) fn aniso_alphas(roughness: f32, anisotropy: f32) -> (f32, f32) {
+    let alpha = (roughness * roughness).clamp(0.0025, 1.0);
+    if anisotropy.abs() <= 0.01 {
+        return (alpha, alpha);
+    }
+    let a = anisotropy.clamp(-0.95, 0.95);
+    let aspect = (1.0 - 0.9 * a.abs()).sqrt().max(0.15);
+    if a >= 0.0 {
+        ((alpha / aspect).clamp(0.0025, 1.0), (alpha * aspect).clamp(0.0025, 1.0))
+    } else {
+        ((alpha * aspect).clamp(0.0025, 1.0), (alpha / aspect).clamp(0.0025, 1.0))
+    }
+}
+
+/// Rotate an orthogonal tangent basis `(t1, t2)` around normal `n` by `rot_deg` respecting UV `tangent_sign`
+/// (matches glTF `KHR_materials_anisotropy` convention and preserves `mirror_x` symmetry!).
+#[inline(always)]
+pub(crate) fn build_aniso_frame(n: Vec3, hit_tangent: Vec3, tangent_sign: f32, has_tangent: bool, rot_deg: f32) -> (Vec3, Vec3) {
+    let (mut t1, mut t2) = if has_tangent {
+        let orth = hit_tangent - n * n.dot(hit_tangent);
+        if orth.len_sq() > 1e-6 {
+            let t = orth.norm();
+            (t, n.cross(t).norm_or(Vec3::Z))
+        } else {
+            crate::math::basis_from_tangent(n)
+        }
+    } else {
+        crate::math::basis_from_tangent(n)
+    };
+    if rot_deg.abs() > 1e-3 {
+        let rad = rot_deg.to_radians();
+        let (s, c) = rad.sin_cos();
+        let sgn = if has_tangent && tangent_sign < 0.0 { -1.0 } else { 1.0 };
+        let nt1 = (t1 * c + (t2 * sgn) * s).norm_or(t1);
+        let nt2 = n.cross(nt1).norm_or(t2);
+        t1 = nt1;
+        t2 = nt2;
+    }
+    (t1, t2)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct RtMat {
@@ -24,7 +166,11 @@ pub(crate) struct RtMat {
     pub(crate) clearcoat: f32,
     pub(crate) clearcoat_roughness: f32,
     pub(crate) subsurface: f32,
+    pub(crate) subsurface_color: [f32; 3],
+    pub(crate) solid_sss: bool,
     pub(crate) sheen: f32,
+    pub(crate) anisotropy: f32,
+    pub(crate) anisotropy_rotation: f32,
     pub(crate) bump_type: String,
     pub(crate) bump_scale: f32,
     pub(crate) bump_strength: f32,
@@ -47,6 +193,7 @@ impl RtMat {
             "BLEND" => 2,
             _ => 0,
         };
+        let solid_sss = m.uses_solid_sss();
         Self {
             metallic: m.metallic.clamp(0.0, 1.0),
             roughness: m.roughness.clamp(0.03, 1.0),
@@ -57,7 +204,11 @@ impl RtMat {
             clearcoat: m.clearcoat.clamp(0.0, 1.0),
             clearcoat_roughness: m.clearcoat_roughness.clamp(0.02, 0.8),
             subsurface: m.subsurface.clamp(0.0, 1.0),
+            subsurface_color: m.subsurface_color,
+            solid_sss,
             sheen: m.sheen.clamp(0.0, 1.0),
+            anisotropy: m.anisotropy.clamp(-0.95, 0.95),
+            anisotropy_rotation: m.anisotropy_rotation,
             bump_type: m.bump_type.clone(),
             bump_scale: m.bump_scale.max(0.1),
             bump_strength: m.bump_strength.clamp(0.0, 1.5),
@@ -120,6 +271,9 @@ pub struct RtHit {
     pub hp: Vec3,
     pub gn: Vec3,
     pub sn: Vec3,
+    pub tangent: Vec3,
+    pub tangent_sign: f32,
+    pub has_tangent: bool,
     pub color: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
@@ -810,11 +964,15 @@ impl SceneBvh {
                 }
             }
         }
+        let t_sign = if flipped { -t.tangent_sign } else { t.tangent_sign };
         RtHit {
             dist: d,
             hp: orig + dir * d,
             gn,
             sn,
+            tangent: t.tangent,
+            tangent_sign: t_sign,
+            has_tangent: t.has_tangent,
             color,
             metallic,
             roughness,
@@ -1067,9 +1225,26 @@ fn fresnel_schlick(cos_t: f32, f0: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
+fn ggx_d_aniso(hd_t: f32, hd_b: f32, ndh: f32, ax: f32, ay: f32) -> f32 {
+    let x = hd_t / ax;
+    let y = hd_b / ay;
+    let d = x * x + y * y + ndh * ndh;
+    1.0 / (std::f32::consts::PI * ax * ay * d * d).max(1e-6)
+}
+
+#[inline]
+fn smith_g_aniso(vt: f32, vb: f32, vn: f32, lt: f32, lb: f32, ln: f32, ax: f32, ay: f32) -> f32 {
+    let lv = 0.5 * (((ax * vt) * (ax * vt) + (ay * vb) * (ay * vb) + vn * vn).sqrt() / vn.max(1e-5) - 1.0);
+    let ll = 0.5 * (((ax * lt) * (ax * lt) + (ay * lb) * (ay * lb) + ln * ln).sqrt() / ln.max(1e-5) - 1.0);
+    1.0 / (1.0 + lv.max(0.0) + ll.max(0.0))
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_pbr_direct(
     n: Vec3,
+    t1: Vec3,
+    t2: Vec3,
     v: Vec3,
     l: Vec3,
     lcol: [f32; 3],
@@ -1084,34 +1259,62 @@ fn eval_pbr_direct(
     let ndl = ndl_raw.max(0.0);
     let ndv = n.dot(v).max(1e-4);
 
-    // Diffuse with optional subsurface wrap lighting for skin/foliage/fur
-    let diff_term = if mat.subsurface > 0.01 {
+    // Diffuse: Pre-Integrated Solid SSS (skin/wax/jade/marble) OR thin-walled wrap lighting!
+    let kd = 1.0 - metallic;
+    let mut out = if mat.solid_sss && mat.subsurface > 0.01 && kd > 0.01 {
+        let sss_i = eval_solid_sss_irradiance(ndl_raw, mat.subsurface, mat.subsurface_color);
+        [
+            albedo[0] * kd * sss_i[0] * lcol[0] * 0.62,
+            albedo[1] * kd * sss_i[1] * lcol[1] * 0.62,
+            albedo[2] * kd * sss_i[2] * lcol[2] * 0.62,
+        ]
+    } else if mat.subsurface > 0.01 {
         let wrap = ((ndl_raw + mat.subsurface * 0.65) / (1.0 + mat.subsurface * 0.65)).max(0.0);
         let back = if skip_back_trans { 0.0 } else { (-ndl_raw).max(0.0) * mat.subsurface * 0.25 };
-        wrap + back
+        let dt = wrap + back;
+        [
+            albedo[0] * kd * dt * lcol[0] * 0.62,
+            albedo[1] * kd * dt * lcol[1] * 0.62,
+            albedo[2] * kd * dt * lcol[2] * 0.62,
+        ]
     } else {
-        ndl
+        [
+            albedo[0] * kd * ndl * lcol[0] * 0.62,
+            albedo[1] * kd * ndl * lcol[1] * 0.62,
+            albedo[2] * kd * ndl * lcol[2] * 0.62,
+        ]
     };
-    let kd = 1.0 - metallic;
-    let mut out = [
-        albedo[0] * kd * diff_term * lcol[0] * 0.62,
-        albedo[1] * kd * diff_term * lcol[1] * 0.62,
-        albedo[2] * kd * diff_term * lcol[2] * 0.62,
-    ];
 
     if ndl > 1e-4 {
         let h = (l + v).norm_or(n);
         let ndh = n.dot(h).max(0.0);
         let vdh = v.dot(h).max(0.0);
-        let a = (rough * rough).max(0.002);
-        let a2 = a * a;
-        let d = ggx_d(ndh, a2);
-        let g = smith_g(ndv, ndl, rough);
         let f = fresnel_schlick(vdh, f0);
         let denom = (4.0 * ndv * ndl).max(0.02);
-        let spec_s = (d * g / denom).min(8.0) * ndl;
+        let spec_s = if mat.anisotropy.abs() > 0.01 {
+            let (ax, ay) = aniso_alphas(rough, mat.anisotropy);
+            let d = ggx_d_aniso(h.dot(t1), h.dot(t2), ndh, ax, ay);
+            let g = smith_g_aniso(v.dot(t1), v.dot(t2), ndv, l.dot(t1), l.dot(t2), ndl, ax, ay);
+            (d * g / denom).min(8.0) * ndl
+        } else {
+            let a = (rough * rough).max(0.002);
+            let d = ggx_d(ndh, a * a);
+            let g = smith_g(ndv, ndl, rough);
+            (d * g / denom).min(8.0) * ndl
+        };
         for c in 0..3 {
             out[c] += f[c] * spec_s * lcol[c] * 0.55;
+        }
+        // Subtle tinted secondary anisotropic hair/silk reflection band (Marschner/Kajiya-Kay inspired!)
+        if mat.anisotropy.abs() > 0.35 && metallic < 0.25 {
+            let (ax2, ay2) = aniso_alphas((rough * 1.35).min(0.95), mat.anisotropy);
+            let shift_axis = if mat.anisotropy >= 0.0 { t2 } else { t1 };
+            let h_shift = (h + shift_axis * 0.14).norm_or(h);
+            let d2 = ggx_d_aniso(h_shift.dot(t1), h_shift.dot(t2), n.dot(h_shift).max(0.0), ax2, ay2);
+            let sec_s = (d2 * 0.12 / denom.max(0.08)).min(2.5) * ndl * mat.anisotropy.abs();
+            for c in 0..3 {
+                out[c] += (albedo[c] * 0.85 + 0.15) * sec_s * lcol[c] * 0.30;
+            }
         }
         // Dual-lobe clearcoat highlight (car paint, eyes, lacquered surfaces)
         if mat.clearcoat > 0.01 {
@@ -1159,9 +1362,14 @@ fn shade_secondary_hit(
         die_f0 + (albedo[2] - die_f0) * hit.metallic,
     ];
     let key_c = [rig.key_col[0] * sh, rig.key_col[1] * sh, rig.key_col[2] * sh];
-    let direct = eval_pbr_direct(n, v, rig.key_dir, key_c, albedo, mat, hit.metallic, rough, f0, false);
-    let d_fill = eval_pbr_direct(n, v, rig.fill_dir, rig.fill_col, albedo, mat, hit.metallic, rough, f0, false);
-    let d_rim = eval_pbr_direct(n, v, rig.rim_dir, rig.rim_col, albedo, mat, hit.metallic, rough, f0, false);
+    let (st1, st2) = if mat.anisotropy.abs() > 0.01 {
+        build_aniso_frame(n, hit.tangent, hit.tangent_sign, hit.has_tangent, mat.anisotropy_rotation)
+    } else {
+        (Vec3::X, Vec3::Z)
+    };
+    let direct = eval_pbr_direct(n, st1, st2, v, rig.key_dir, key_c, albedo, mat, hit.metallic, rough, f0, false);
+    let d_fill = eval_pbr_direct(n, st1, st2, v, rig.fill_dir, rig.fill_col, albedo, mat, hit.metallic, rough, f0, false);
+    let d_rim = eval_pbr_direct(n, st1, st2, v, rig.rim_dir, rig.rim_col, albedo, mat, hit.metallic, rough, f0, false);
     let env_amb = sample_env(n, rig);
     let refl = (dir - n * (2.0 * dir.dot(n))).norm_or(n);
     let env_ref = sample_env(refl, rig);
@@ -1368,9 +1576,14 @@ pub fn render_studio_with_bvh_region(
                             die_f0 + (base_col[1] - die_f0) * hit.metallic,
                             die_f0 + (base_col[2] - die_f0) * hit.metallic,
                         ];
+                        let (ht1, ht2) = if mat.anisotropy.abs() > 0.01 {
+                            build_aniso_frame(hn, hit.tangent, hit.tangent_sign, hit.has_tangent, mat.anisotropy_rotation)
+                        } else {
+                            (Vec3::X, Vec3::Z)
+                        };
                         let key_l = [rig.key_col[0] * shadow, rig.key_col[1] * shadow, rig.key_col[2] * shadow];
-                        let use_thin_trans = mat.double_sided && mat.subsurface > 0.01 && hit.metallic < 0.99;
-                        let mut d_key = eval_pbr_direct(hn, view_d, rig.key_dir, key_l, base_col, mat, hit.metallic, rough, f0, use_thin_trans);
+                        let use_thin_trans = mat.double_sided && !mat.solid_sss && mat.subsurface > 0.01 && hit.metallic < 0.99;
+                        let mut d_key = eval_pbr_direct(hn, ht1, ht2, view_d, rig.key_dir, key_l, base_col, mat, hit.metallic, rough, f0, use_thin_trans);
                         // Thin-walled backlit foliage sun transmission (gated on geometric back-side so zero self-occlusion or wall light leak!)
                         if use_thin_trans && gn.dot(rig.key_dir) < -1e-4 {
                             let back_ndl = (-hn.dot(rig.key_dir)).max(0.0);
@@ -1399,8 +1612,8 @@ pub fn render_studio_with_bvh_region(
                                 d_key[2] += tr[2] * rig.key_col[2] * gain;
                             }
                         }
-                        let d_fill = eval_pbr_direct(hn, view_d, rig.fill_dir, rig.fill_col, base_col, mat, hit.metallic, rough, f0, false);
-                        let d_rim = eval_pbr_direct(hn, view_d, rig.rim_dir, rig.rim_col, base_col, mat, hit.metallic, rough, f0, false);
+                        let d_fill = eval_pbr_direct(hn, ht1, ht2, view_d, rig.fill_dir, rig.fill_col, base_col, mat, hit.metallic, rough, f0, false);
+                        let d_rim = eval_pbr_direct(hn, ht1, ht2, view_d, rig.rim_dir, rig.rim_col, base_col, mat, hit.metallic, rough, f0, false);
 
                         let ndv = hn.dot(view_d).max(0.0);
                         let fres = fresnel_schlick(ndv, f0);

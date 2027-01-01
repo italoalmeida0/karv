@@ -1212,6 +1212,17 @@ fn import_gltf_or_glb(
                     warnings.push("glTF KHR_materials_sheen sheenColorTexture map is approximated by scalar sheen".into());
                 }
             }
+            if let Some(an) = exts.get("KHR_materials_anisotropy") {
+                if let Some(st) = an.get("anisotropyStrength").and_then(|v| v.as_f64()) {
+                    mat.anisotropy = (st as f32).clamp(0.0, 0.95);
+                }
+                if let Some(rot) = an.get("anisotropyRotation").and_then(|v| v.as_f64()) {
+                    mat.anisotropy_rotation = (rot as f32).to_degrees().rem_euclid(360.0);
+                }
+                if an.get("anisotropyTexture").is_some() && warned_unsupported.insert("anisotropyTexture".into()) {
+                    warnings.push("glTF KHR_materials_anisotropy anisotropyTexture map is approximated by scalar anisotropy".into());
+                }
+            }
         }
         let base_srgb = [
             linear_to_srgb_f32(base_lin[0]),

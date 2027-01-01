@@ -866,13 +866,26 @@ pub fn export_glb_ex(path: &Path, scene: &SceneData, max_tex_dim: Option<u32>) -
             extensions_used.insert("KHR_materials_emissive_strength".into());
             exts.insert("KHR_materials_emissive_strength".into(), serde_json::json!({ "emissiveStrength": mat.emissive_strength }));
         }
+        if mat.anisotropy.abs() > 0.01 {
+            extensions_used.insert("KHR_materials_anisotropy".into());
+            let mut rot_rad = mat.anisotropy_rotation.to_radians();
+            // Negative anisotropy in Karv stretches along bitangent (= +90 deg rotation in glTF KHR_materials_anisotropy!)
+            if mat.anisotropy < 0.0 {
+                rot_rad += std::f32::consts::FRAC_PI_2;
+            }
+            rot_rad = rot_rad.rem_euclid(std::f32::consts::TAU);
+            exts.insert("KHR_materials_anisotropy".into(), serde_json::json!({
+                "anisotropyStrength": mat.anisotropy.abs().clamp(0.0, 1.0),
+                "anisotropyRotation": rot_rad,
+            }));
+        }
         if !exts.is_empty() {
             m_obj["extensions"] = serde_json::Value::Object(exts);
         }
         materials_json.push(m_obj);
         mat_map.insert(key, idx);
-        // Only auto-box-unwrap for procedural maps (never scramble UV-authored imported textures onto box UVs!)
-        Ok((idx, has_proc_tex))
+        // Only auto-box-unwrap for procedural maps or anisotropic materials lacking UVs (never scramble UV-authored textures!)
+        Ok((idx, has_proc_tex || mat.anisotropy.abs() > 0.01))
     };
 
     // 2) Export all visible parts with PBR materials, UVs, Morph Targets, and Skeletal Skinning!

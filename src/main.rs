@@ -1971,4 +1971,256 @@ mod tests {
         let ratio = top_red as f32 / bot_red.max(1) as f32;
         assert!(ratio > 0.75 && ratio < 1.33, "outline must be symmetric top vs bottom (top={top_red}, bot={bot_red})");
     }
+
+    #[test]
+    fn test_solid_sss_anisotropy_sweep_array_curve_and_tex_project() {
+        let mut st = test_state("upgrade_suite");
+
+        // 1) Pre-Integrated Solid SSS LUT: warm red shadow terminator on skin & green scatter on jade!
+        let skin_lut = raytrace::eval_solid_sss_irradiance(0.0, 0.5, [0.95, 0.30, 0.18]);
+        assert!(skin_lut[0] > skin_lut[2] + 0.04, "solid SSS LUT at terminator must shift warm red for skin (got {skin_lut:?})");
+        let jade_lut = raytrace::eval_solid_sss_irradiance(0.0, 0.65, [0.22, 0.88, 0.45]);
+        assert!(jade_lut[1] > jade_lut[0] + 0.04, "solid SSS LUT at terminator must shift green for jade (got {jade_lut:?})");
+        let back_lut = raytrace::eval_solid_sss_irradiance(-0.85, 0.5, [0.95, 0.30, 0.18]);
+        assert!(back_lut[0] < 0.02, "solid SSS LUT deep in shadow must decay cleanly to ~0 (got {back_lut:?})");
+
+        // Render skin vs matte grey neutral spheres side-by-side in pathtrace & studio
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "orb_skin", "shape": "sphere", "size": [0.8, 0.8, 0.8],
+            "pos": [0.0, 0.45, 0.0], "color": "#d8d0cc", "flat": false
+        })).unwrap();
+        let mat_skin = engine::execute(&mut st, &json!({
+            "cmd": "set_material", "part": "orb_skin", "preset": "realistic_skin",
+            "subsurface": 0.55, "subsurface_color": "#f0482c"
+        })).unwrap();
+        assert_eq!(mat_skin.json["ok"], json!(true));
+        let pt_skin = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "pathtrace", "view": "front", "lighting": "dramatic",
+            "samples": 8, "bounces": 2, "denoise": false, "width": 120, "height": 120
+        })).unwrap();
+        assert!(pt_skin.png_bytes.is_some());
+        let st_skin = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "studio", "view": "front", "lighting": "dramatic",
+            "width": 120, "height": 120
+        })).unwrap();
+        assert!(st_skin.png_bytes.is_some());
+
+        // 2) GGX Anisotropy (`hair`, `silk`, `brushed_metal`, `anisotropy`, `anisotropy_rotation`) + glTF KHR_materials_anisotropy export!
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "aniso_test" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "hair_cyl", "shape": "cylinder",
+            "r_bot": 0.35, "r_top": 0.35, "height": 0.9, "sides": 24, "rings": 6, "pos": [0.0, 0.45, 0.0], "flat": false
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "hair_cyl", "mode": "cylindrical" })).unwrap();
+        let mat_hair = engine::execute(&mut st, &json!({
+            "cmd": "set_material", "part": "hair_cyl", "preset": "hair",
+            "anisotropy": 0.8, "anisotropy_rotation": 15.0
+        })).unwrap();
+        assert_eq!(mat_hair.json["ok"], json!(true));
+        assert!((st.scene.parts["hair_cyl"].material.anisotropy - 0.8).abs() < 1e-4);
+        assert!((st.scene.parts["hair_cyl"].material.anisotropy_rotation - 15.0).abs() < 1e-4);
+        let pt_aniso = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "pathtrace", "view": "front", "samples": 8, "bounces": 2, "denoise": false, "width": 120, "height": 120
+        })).unwrap();
+        assert!(pt_aniso.png_bytes.is_some());
+        let glb_path = st.projects_dir.join("aniso_export.glb");
+        engine::execute(&mut st, &json!({ "cmd": "export", "path": glb_path.to_string_lossy() })).unwrap();
+        let glb_raw = std::fs::read(&glb_path).unwrap();
+        let glb_str = String::from_utf8_lossy(&glb_raw);
+        assert!(glb_str.contains("KHR_materials_anisotropy"), "GLB export must emit KHR_materials_anisotropy when anisotropy != 0");
+
+        // 3) `sweep`: curved sword blade (closed diamond), open `hair_v` strand (double-sided), & holonomy-free closed torus loop!
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "sweep_test" })).unwrap();
+        let sw_blade = engine::execute(&mut st, &json!({
+            "cmd": "sweep", "name": "curved_blade", "profile_preset": "blade",
+            "width": 0.12, "height": 0.03,
+            "path": [[0.0, 0.0, 0.0, 1.0], [0.02, 0.4, 0.05, 1.1], [0.06, 0.8, 0.15, 0.7], [0.10, 1.1, 0.25, 0.05]],
+            "samples": 20, "cap": true, "color": "#c8d0dc"
+        })).unwrap();
+        assert_eq!(sw_blade.json["ok"], json!(true));
+        let diag_blade = engine::execute(&mut st, &json!({ "cmd": "mesh_diagnose", "part": "curved_blade" })).unwrap();
+        assert!(diag_blade.json["signed_volume"].as_f64().unwrap() > 0.0, "swept closed blade must have positive outward winding (got {})", diag_blade.json["signed_volume"]);
+        assert_eq!(diag_blade.json["boundary_edges"].as_u64().unwrap(), 0, "capped swept blade must be watertight (0 boundary edges)");
+
+        let sw_hair = engine::execute(&mut st, &json!({
+            "cmd": "sweep", "name": "hair_lock", "profile_preset": "hair_v",
+            "width": 0.08, "height": 0.025,
+            "path": [[0.0, 1.0, 0.0], [0.05, 0.7, 0.06], [0.08, 0.4, 0.04], [0.06, 0.1, 0.0]],
+            "taper": 0.85, "samples": 16
+        })).unwrap();
+        assert_eq!(sw_hair.json["ok"], json!(true));
+        assert!(st.scene.parts["hair_lock"].material.double_sided, "open hair_v sweep must default to double_sided=true");
+        assert_eq!(st.scene.parts["hair_lock"].mesh.uvs.len(), st.scene.parts["hair_lock"].mesh.positions.len());
+
+        let sw_ring = engine::execute(&mut st, &json!({
+            "cmd": "sweep", "name": "crown_ring", "profile_preset": "bevel_rect",
+            "width": 0.04, "height": 0.04, "closed_path": true, "samples": 24,
+            "path": [[0.3, 0.0, 0.0], [0.0, 0.0, 0.3], [-0.3, 0.0, 0.0], [0.0, 0.0, -0.3]]
+        })).unwrap();
+        assert_eq!(sw_ring.json["ok"], json!(true));
+        let diag_ring = engine::execute(&mut st, &json!({ "cmd": "mesh_diagnose", "part": "crown_ring" })).unwrap();
+        assert_eq!(diag_ring.json["boundary_edges"].as_u64().unwrap(), 0, "closed-path sweep must have 0 boundary edges");
+        assert!(diag_ring.json["signed_volume"].as_f64().unwrap() > 0.0, "closed-path sweep must have outward winding");
+
+        // 4) `array_curve`: hanging catenary chain (`sag=0.25, roll_step_deg=90`) + colored bead necklace (`closed_path=true`)!
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "link", "shape": "torus", "major": 0.04, "minor": 0.012,
+            "seg_u": 12, "seg_v": 6, "color": "#889098"
+        })).unwrap();
+        let ac_chain = engine::execute(&mut st, &json!({
+            "cmd": "array_curve", "part": "link", "prefix": "iron_chain",
+            "path": [[-0.5, 1.0, 0.0], [0.5, 1.0, 0.0]], "sag": 0.28,
+            "count": 18, "roll_step_deg": 90.0, "merge": true
+        })).unwrap();
+        assert_eq!(ac_chain.json["ok"], json!(true));
+        assert!(st.scene.parts.contains_key("link"), "array_curve must preserve source template part");
+        let chain_bb = st.scene.parts["iron_chain"].mesh.bbox();
+        assert!(chain_bb.min.y < 0.78, "hanging catenary sag=0.28 must droop below y=0.78 (got min.y={})", chain_bb.min.y);
+        let chain_diag = engine::execute(&mut st, &json!({ "cmd": "mesh_diagnose", "part": "iron_chain" })).unwrap();
+        assert!(chain_diag.json["signed_volume"].as_f64().unwrap() > 0.0, "array_curve right-handed basis must keep positive signed volume!");
+
+        let ac_beads = engine::execute(&mut st, &json!({
+            "cmd": "array_curve", "part": "link", "prefix": "beads",
+            "path": [[0.2, 0.5, 0.0], [0.0, 0.5, 0.2], [-0.2, 0.5, 0.0], [0.0, 0.5, -0.2]],
+            "closed_path": true, "count": 12, "tint_colors": ["#cc3333", "#33aa55", "#3366dd"], "merge": true
+        })).unwrap();
+        assert_eq!(ac_beads.json["ok"], json!(true));
+        assert!(st.scene.parts["beads"].mesh.colors.iter().any(|c| c[0] > 0.7 && c[1] < 0.3));
+        assert!(st.scene.parts["beads"].mesh.colors.iter().any(|c| c[1] > 0.6 && c[0] < 0.3));
+
+        // 5) `tex_project`: stamp bright red decal onto front (+Z) of locked atlas-unwrapped shield; back (-Z) must stay blue!
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "proj_test" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "shield", "shape": "box", "size": [1.0, 1.0, 0.2], "pos": [0.0, 0.5, 0.0]
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "shield", "mode": "atlas" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "lock_part", "part": "shield", "locked": true })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "shield_tex", "size": 256, "tile": false, "bg": "#1e3a7a", "bg_height": 0.5 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "crest", "size": 128, "tile": false, "bg": "#000000", "alpha": 0.0 })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_circle", "name": "crest", "cx": 64.0, "cy": 64.0, "r": 42.0,
+            "color": "#ee2222", "height": 0.85, "metallic": 0.9, "rough": 0.2
+        })).unwrap();
+        let proj = engine::execute(&mut st, &json!({
+            "cmd": "tex_project", "name": "shield_tex", "decal": "crest", "part": "shield",
+            "view": "front", "width": 0.6, "height": 0.6, "padding": 4
+        })).unwrap();
+        assert_eq!(proj.json["ok"], json!(true));
+        assert!(proj.json["projected_px"].as_u64().unwrap() > 400, "decal must project onto front face UV island");
+        // Verify atlas cell 0 (front +Z: u in 0..1/3, v in 0..1/2) got red pixels, while cell 1 (back -Z: u in 1/3..2/3, v in 0..1/2) stayed blue!
+        let sc = st.tex_canvases.get_mut("shield_tex").unwrap();
+        sc.ensure_baked();
+        let alb = &sc.baked_albedo;
+        let w = sc.width as usize;
+        let front_o = (64 * w + 42) * 4; // center of front atlas cell (0..85, 0..128)
+        let back_o = (64 * w + 128) * 4; // center of back atlas cell (85..170, 0..128)
+        assert!(alb[front_o] > 180 && alb[front_o + 2] < 80, "front face center must be painted red (got {:?})", &alb[front_o..front_o+4]);
+        assert!(alb[back_o + 2] > 90 && alb[back_o] < 60, "back face center must stay untouched blue (got {:?})", &alb[back_o..back_o+4]);
+        assert!(sc.base.metallic[64 * w + 42] > 0.7, "painted metallic decal channel must auto-project onto front face");
+        assert!(sc.base.metallic[64 * w + 128] < 0.1, "back face metallic must stay untouched");
+
+        // Error guard: decal == name must fail without dropping either canvas!
+        assert!(engine::execute(&mut st, &json!({
+            "cmd": "tex_project", "name": "shield_tex", "decal": "shield_tex", "part": "shield"
+        })).is_err());
+        assert!(st.tex_canvases.contains_key("shield_tex"));
+        assert!(st.tex_canvases.contains_key("crest"));
+    }
+
+    #[test]
+    fn test_upgrade_audit_p0_p1_regressions() {
+        let mut st = test_state("upgrade_audit");
+
+        // P0 #1: Albedo-only decal via tex_new (default bg_height=0.05, rough=0.78) must NOT carve craters or chalk destination!
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "plate_f", "shape": "box", "size": [1.0, 1.0, 0.08], "pos": [0.0, 0.5, 0.20]
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "plate_f", "mode": "atlas" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_new", "name": "gloss_dst", "size": 128, "tile": false,
+            "bg": "#335588", "bg_height": 0.65, "rough": 0.25
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_new", "name": "flat_tattoo", "size": 64, "tile": false, "bg": "#000000", "alpha": 0.0
+        })).unwrap();
+        // Paint inside an unclosed layer to also verify layer_stack flattening!
+        engine::execute(&mut st, &json!({ "cmd": "tex_layer_begin", "name": "flat_tattoo" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_circle", "name": "flat_tattoo", "cx": 32.0, "cy": 32.0, "r": 22.0, "color": "#ff3322"
+        })).unwrap();
+        let pr = engine::execute(&mut st, &json!({
+            "cmd": "tex_project", "name": "gloss_dst", "decal": "flat_tattoo", "part": "plate_f",
+            "view": "front", "width": 0.6, "height": 0.6
+        })).unwrap();
+        assert_eq!(pr.json["channels_projected"]["height"], json!(false), "albedo-only decal must NOT project default bg_height=0.05!");
+        assert_eq!(pr.json["channels_projected"]["rough"], json!(false), "albedo-only decal must NOT project default rough=0.78!");
+        assert!(pr.json["projected_px"].as_u64().unwrap() > 100, "unclosed decal layer must still project albedo");
+        let dst_c = st.tex_canvases.get("gloss_dst").unwrap();
+        assert!(dst_c.base.height.iter().all(|&h| (h - 0.65).abs() < 1e-3), "destination height must stay untouched at 0.65");
+        assert!(dst_c.base.rough.iter().all(|&r| (r - 0.25).abs() < 1e-3), "destination roughness must stay untouched at 0.25");
+
+        // P0 #3: 3D BVH occlusion prevents projecting through front plate onto occluded rear plate!
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "plate_b", "shape": "box", "size": [1.0, 1.0, 0.08], "pos": [0.0, 0.5, -0.20]
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "plate_b", "mode": "atlas" })).unwrap();
+        // Shift plate_b UVs into bottom half so plate_f (+Z cell top-left) and plate_b (+Z cell shifted) don't collide in UV space
+        engine::execute(&mut st, &json!({ "cmd": "uv_transform", "part": "plate_b", "uv_offset": [0.0, 0.5] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "occ_dst", "size": 128, "tile": false, "bg": "#112244" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_project", "name": "occ_dst", "decal": "flat_tattoo", "parts": ["plate_f", "plate_b"],
+            "view": "front", "width": 0.5, "height": 0.5, "padding": 0
+        })).unwrap();
+        let occ_c = st.tex_canvases.get_mut("occ_dst").unwrap();
+        occ_c.ensure_baked();
+        let ow = occ_c.width as usize;
+        // Front plate +Z cell center ~(21, 32) -> painted red; Rear occluded plate shifted by +0.5V ~(21, 96) -> untouched dark blue!
+        let f_o = (32 * ow + 21) * 4;
+        let b_o = (96 * ow + 21) * 4;
+        assert!(occ_c.baked_albedo[f_o] > 180, "visible front plate must receive projected decal");
+        assert!(occ_c.baked_albedo[b_o] < 50 && occ_c.baked_albedo[b_o + 2] > 40, "occluded back plate behind front plate must NOT receive decal!");
+
+        // P1 #7 + P1 #8: JSON null must NOT wipe preset anisotropy/subsurface_color; foliage must NOT use solid SSS; wool must be neutral!
+        engine::execute(&mut st, &json!({ "cmd": "set_material", "part": "plate_f", "preset": "hair", "anisotropy": null, "subsurface_color": null })).unwrap();
+        assert!((st.scene.parts["plate_f"].material.anisotropy - 0.68).abs() < 1e-4, "null anisotropy must not wipe hair preset");
+        let fol = scene::Material::from_preset("foliage");
+        assert!(!fol.uses_solid_sss(), "foliage preset must stay thin-walled backlit, NOT solid SSS");
+        let wool = scene::Material::from_preset("wool");
+        assert!((wool.subsurface_color[0] - wool.subsurface_color[2]).abs() < 1e-4, "wool subsurface_color must be neutral, not red flesh");
+
+        // P1 #6 + P1 #9: array_curve exact open spacing (1.0m / 0.25 = 5 instances), closed count=2 horizontal tangent, strict up_axis, closed sweep samples>=3!
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "rivet", "shape": "box", "size": [0.05, 0.05, 0.05] })).unwrap();
+        let sp = engine::execute(&mut st, &json!({
+            "cmd": "array_curve", "part": "rivet", "prefix": "rivets",
+            "path": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], "spacing": 0.25, "merge": true
+        })).unwrap();
+        assert_eq!(sp.json["count"], json!(5), "1.0m open path with spacing=0.25 must place 5 instances (4 gaps of 0.25m)");
+        assert!(engine::execute(&mut st, &json!({
+            "cmd": "array_curve", "part": "rivet", "path": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], "up_axis": "diagonal"
+        })).is_err(), "invalid up_axis must be rejected");
+        assert!(engine::execute(&mut st, &json!({
+            "cmd": "sweep", "name": "bad_loop", "profile_preset": "square", "closed_path": true, "samples": 2,
+            "path": [[0.3, 0.0, 0.0], [0.0, 0.0, 0.3], [-0.3, 0.0, 0.0]]
+        })).is_err(), "closed_path sweep with samples=2 must be rejected");
+        let frames2 = modeling::sample_curve_frames(
+            &[(math::Vec3::new(1.0, 0.0, 0.0), 1.0), (math::Vec3::new(0.0, 0.0, 1.0), 1.0), (math::Vec3::new(-1.0, 0.0, 0.0), 1.0), (math::Vec3::new(0.0, 0.0, -1.0), 1.0)],
+            2, true, 0.0, true
+        ).unwrap();
+        assert!(frames2[0].tangent.y.abs() < 0.05 && frames2[1].tangent.y.abs() < 0.05, "closed_path count=2 must use dense spline horizontal tangents, not Vec3::Y fallback!");
+
+        // P1 #11: UV-less anisotropic mesh auto-generates UVs on GLB export and round-trips KHR_materials_anisotropy on import!
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "aniso_rt" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "silk_orb", "shape": "sphere", "size": [0.8, 0.8, 0.8] })).unwrap();
+        st.scene.parts.get_mut("silk_orb").unwrap().mesh.uvs.clear();
+        engine::execute(&mut st, &json!({
+            "cmd": "set_material", "part": "silk_orb", "preset": "silk", "anisotropy": 0.72, "anisotropy_rotation": 35.0
+        })).unwrap();
+        let glb_p = st.projects_dir.join("aniso_rt.glb");
+        engine::execute(&mut st, &json!({ "cmd": "export", "path": glb_p.to_string_lossy() })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "import_mesh", "path": glb_p.to_string_lossy(), "replace": true })).unwrap();
+        let imp_part = st.scene.parts.values().next().unwrap();
+        assert!(!imp_part.mesh.uvs.is_empty(), "UV-less anisotropic mesh must auto-generate UVs on GLB export");
+        assert!((imp_part.material.anisotropy - 0.72).abs() < 0.02, "KHR_materials_anisotropy strength must round-trip (got {})", imp_part.material.anisotropy);
+        assert!((imp_part.material.anisotropy_rotation - 35.0).abs() < 1.0, "KHR_materials_anisotropy rotation must round-trip (got {})", imp_part.material.anisotropy_rotation);
+    }
 }

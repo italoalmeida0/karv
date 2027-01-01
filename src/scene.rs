@@ -129,8 +129,16 @@ pub struct Material {
     pub clearcoat_roughness: f32,
     #[serde(default)]
     pub subsurface: f32,
+    #[serde(default = "default_sss_color")]
+    pub subsurface_color: [f32; 3],
     #[serde(default)]
     pub sheen: f32,
+    /// Specular anisotropy in [-1..1] (0 = isotropic; >0 elongates highlight perpendicular to UV tangent: hair, silk, brushed metal)
+    #[serde(default)]
+    pub anisotropy: f32,
+    /// Anisotropy tangent rotation in degrees (0..360)
+    #[serde(default)]
+    pub anisotropy_rotation: f32,
     /// Procedural 3D micro-detail normal/bump map: ""|"none"|"skin_pores"|"fabric_weave"|"leather_grain"|"wood_grain"|"brushed_metal"|"concrete"|"rock"|"carbon_fiber"|"asphalt"|"brick"|"water_ripples"|"scales"
     #[serde(default)]
     pub bump_type: String,
@@ -164,6 +172,7 @@ pub struct Material {
 fn default_mat_preset() -> String { "default".into() }
 fn default_roughness() -> f32 { 0.72 }
 fn default_cc_rough() -> f32 { 0.08 }
+fn default_sss_color() -> [f32; 3] { [0.92, 0.34, 0.22] }
 fn default_bump_scale() -> f32 { 18.0 }
 fn default_opacity() -> f32 { 1.0 }
 fn default_one() -> f32 { 1.0 }
@@ -185,7 +194,10 @@ impl Default for Material {
             clearcoat: 0.0,
             clearcoat_roughness: 0.08,
             subsurface: 0.0,
+            subsurface_color: default_sss_color(),
             sheen: 0.0,
+            anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
             bump_type: String::new(),
             bump_scale: 18.0,
             bump_strength: 0.0,
@@ -209,8 +221,8 @@ impl Material {
             "default" | "matte" | "clay" | "chalk" | "metal" | "iron" | "brushed_metal" | "brushed_steel"
             | "steel" | "silver" | "aluminum" | "chrome" | "mirror" | "gold" | "brass" | "bronze" | "copper"
             | "car_paint" | "metallic_paint" | "carbon_fiber" | "fabric" | "cloth" | "cotton" | "denim" | "canvas"
-            | "fur" | "wool" | "fleece" | "velvet" | "leather" | "skin" | "realistic_skin" | "hair"
-            | "plastic" | "vinyl" | "painted" | "porcelain" | "ceramic" | "rubber" | "tire" | "wood" | "bark"
+            | "fur" | "wool" | "fleece" | "velvet" | "silk" | "satin" | "leather" | "skin" | "realistic_skin" | "hair"
+            | "wax" | "marble" | "jade" | "plastic" | "vinyl" | "painted" | "porcelain" | "ceramic" | "rubber" | "tire" | "wood" | "bark"
             | "stone" | "rock" | "dirt" | "concrete" | "asphalt" | "wet_asphalt" | "brick"
             | "foliage" | "grass" | "leaf" | "glass" | "lens" | "water" | "gem" | "crystal"
             | "eye" | "glossy" | "emissive" | "glow" | "neon"
@@ -237,6 +249,10 @@ impl Material {
             "carbon_fiber" | "carbon" => Some([0.11, 0.12, 0.14]),
             "foliage" | "grass" | "leaf" => Some([0.34, 0.64, 0.26]),
             "skin" | "realistic_skin" => Some([0.92, 0.74, 0.62]),
+            "wax" => Some([0.94, 0.89, 0.78]),
+            "marble" => Some([0.92, 0.91, 0.89]),
+            "jade" => Some([0.26, 0.68, 0.44]),
+            "silk" | "satin" => Some([0.78, 0.74, 0.88]),
             _ => None,
         }
     }
@@ -253,7 +269,7 @@ impl Material {
                 m.metallic = 0.92; m.roughness = 0.28;
             }
             "brushed_metal" | "brushed_steel" => {
-                m.metallic = 0.92; m.roughness = 0.30; m.bump_type = "brushed_metal".into(); m.bump_scale = 36.0; m.bump_strength = 0.22; m.roughness_var = 0.08;
+                m.metallic = 0.92; m.roughness = 0.30; m.anisotropy = 0.62; m.bump_type = "brushed_metal".into(); m.bump_scale = 36.0; m.bump_strength = 0.22; m.roughness_var = 0.08;
             }
             "steel" | "silver" | "aluminum" => {
                 m.metallic = 0.95; m.roughness = 0.22;
@@ -282,21 +298,37 @@ impl Material {
                 m.bump_type = "fabric_weave".into(); m.bump_scale = 48.0; m.bump_strength = 0.24; m.roughness_var = 0.08;
             }
             "fur" | "wool" | "fleece" | "velvet" => {
-                m.metallic = 0.0; m.roughness = 0.94; m.sheen = 0.72; m.subsurface = 0.18;
+                m.metallic = 0.0; m.roughness = 0.94; m.sheen = 0.72; m.subsurface = 0.18; m.subsurface_color = [0.72, 0.72, 0.72];
+            }
+            "silk" | "satin" => {
+                m.metallic = 0.05; m.roughness = 0.36; m.sheen = 0.55; m.anisotropy = 0.55;
             }
             "leather" => {
                 m.metallic = 0.0; m.roughness = 0.52; m.sheen = 0.15; m.clearcoat = 0.12;
                 m.bump_type = "leather_grain".into(); m.bump_scale = 34.0; m.bump_strength = 0.26; m.roughness_var = 0.08;
             }
             "skin" => {
-                m.metallic = 0.0; m.roughness = 0.58; m.subsurface = 0.42;
+                m.metallic = 0.0; m.roughness = 0.54; m.subsurface = 0.55; m.subsurface_color = [0.95, 0.30, 0.18];
             }
             "realistic_skin" => {
-                m.metallic = 0.0; m.roughness = 0.46; m.subsurface = 0.52; m.clearcoat = 0.10; m.clearcoat_roughness = 0.28;
+                m.metallic = 0.0; m.roughness = 0.44; m.subsurface = 0.65; m.subsurface_color = [0.96, 0.28, 0.16];
+                m.clearcoat = 0.12; m.clearcoat_roughness = 0.28;
                 m.bump_type = "skin_pores".into(); m.bump_scale = 65.0; m.bump_strength = 0.14; m.roughness_var = 0.08;
             }
+            "wax" => {
+                m.metallic = 0.0; m.roughness = 0.42; m.subsurface = 0.78; m.subsurface_color = [0.96, 0.58, 0.22];
+                m.clearcoat = 0.15; m.clearcoat_roughness = 0.24;
+            }
+            "marble" => {
+                m.metallic = 0.0; m.roughness = 0.22; m.subsurface = 0.32; m.subsurface_color = [0.85, 0.72, 0.60];
+                m.clearcoat = 0.45; m.clearcoat_roughness = 0.08;
+            }
+            "jade" => {
+                m.metallic = 0.0; m.roughness = 0.18; m.subsurface = 0.68; m.subsurface_color = [0.18, 0.92, 0.45];
+                m.clearcoat = 0.55; m.clearcoat_roughness = 0.06;
+            }
             "hair" => {
-                m.metallic = 0.0; m.roughness = 0.48; m.sheen = 0.28;
+                m.metallic = 0.0; m.roughness = 0.38; m.sheen = 0.32; m.anisotropy = 0.68;
             }
             "plastic" | "vinyl" | "painted" => {
                 m.metallic = 0.0; m.roughness = 0.32; m.clearcoat = 0.28;
@@ -355,9 +387,31 @@ impl Material {
         m
     }
 
+    /// Returns true when this material should use Pre-Integrated Solid SSS (skin, wax, marble, jade,
+    /// porcelain, fur/wool, or explicit solid meshes) rather than thin-walled backlit foliage transmission.
+    pub fn uses_solid_sss(&self) -> bool {
+        if self.subsurface <= 0.01 {
+            return false;
+        }
+        let preset_lc = self.preset.trim().to_ascii_lowercase();
+        let is_foliage_thin = self.alpha_mode == "MASK"
+            || matches!(preset_lc.as_str(), "foliage" | "grass" | "leaf");
+        if is_foliage_thin {
+            return false;
+        }
+        let is_solid_preset = matches!(
+            preset_lc.as_str(),
+            "skin" | "realistic_skin" | "wax" | "marble" | "jade" | "porcelain" | "ceramic" | "fur" | "wool" | "fleece" | "velvet"
+        );
+        let custom_sss_col = (self.subsurface_color[0] - 0.92).abs() > 0.005
+            || (self.subsurface_color[1] - 0.34).abs() > 0.005
+            || (self.subsurface_color[2] - 0.22).abs() > 0.005;
+        is_solid_preset || custom_sss_col || !self.double_sided
+    }
+
     pub fn signature_key(&self) -> String {
         format!(
-            "{}|{:.3}|{:.3}|{:.3},{:.3},{:.3}|{:.3}|{:.3}|{:.3}|{:.2}|{:.2}|{:.2}|{:.2}|{}|{:.2}|{:.2}|{:.2}|{}|{}|{}|{}|{:.2}|{}|{}|{:.3}",
+            "{}|{:.3}|{:.3}|{:.3},{:.3},{:.3}|{:.3}|{:.3}|{:.3}|{:.2}|{:.2}|{:.2}|{:.2},{:.2},{:.2}|{:.2}|{:.2}|{:.1}|{}|{:.2}|{:.2}|{:.2}|{}|{}|{}|{}|{:.2}|{}|{}|{:.3}",
             self.preset,
             self.metallic,
             self.roughness,
@@ -368,7 +422,10 @@ impl Material {
             self.clearcoat,
             self.clearcoat_roughness,
             self.subsurface,
+            self.subsurface_color[0], self.subsurface_color[1], self.subsurface_color[2],
             self.sheen,
+            self.anisotropy,
+            self.anisotropy_rotation,
             self.bump_type,
             self.bump_scale,
             self.bump_strength,

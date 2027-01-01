@@ -4593,6 +4593,488 @@ impl TexCanvas {
         Ok(resp)
     }
 
+    /// Orthographically project a source `TexCanvas` (`decal`) onto `self`'s UV space using target 3D mesh
+    /// positions, normals, and UVs (for eyes, facial makeup, scars, tattoos, guild crests, armor runes, decals).
+    /// Features premultiplied bilinear decal sampling, smooth grazing-angle fade (`max_angle_deg`),
+    /// multi-channel PBR projection (albedo + optional height/rough/metallic/emissive), and UV-gutter BFS padding
+    /// that only dilates into empty gutter texels outside UV islands!
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_decal_from_mesh(
+        &mut self,
+        decal: &mut TexCanvas,
+        scene: &SceneData,
+        target_parts: &[String],
+        origin: crate::math::Vec3,
+        dir: crate::math::Vec3,
+        up_hint: crate::math::Vec3,
+        width: f32,
+        height: f32,
+        max_angle_deg: f32,
+        opacity: f32,
+        blend: ScalarBlend,
+        project_height_opt: Option<bool>,
+        project_rough_opt: Option<bool>,
+        project_metallic_opt: Option<bool>,
+        project_emissive_opt: Option<bool>,
+        padding: u32,
+    ) -> Result<Value, String> {
+        if target_parts.is_empty() {
+            return Err("tex_project requires at least one target part".into());
+        }
+        if !width.is_finite() || width <= 1e-5 || !height.is_finite() || height <= 1e-5 {
+            return Err("tex_project width and height must be finite and > 0".into());
+        }
+        let dir_len = dir.len();
+        if !dir_len.is_finite() || dir_len <= 1e-6 {
+            return Err("tex_project dir must be a non-zero vector".into());
+        }
+        let fwd = dir * (1.0 / dir_len);
+        let up_ref = if up_hint.len() > 1e-5 && up_hint.norm_or(crate::math::Vec3::Y).dot(fwd).abs() < 0.995 {
+            up_hint.norm_or(crate::math::Vec3::Y)
+        } else if fwd.y.abs() < 0.95 {
+            crate::math::Vec3::Y
+        } else {
+            crate::math::Vec3::new(0.0, 0.0, -1.0)
+        };
+        let right = fwd.cross(up_ref).norm_or(crate::math::Vec3::X);
+        let up = right.cross(fwd).norm_or(crate::math::Vec3::Y);
+
+        let mut bounds = crate::math::Aabb::empty();
+        let mut any_hidden_target = false;
+        for pn in target_parts {
+            let p = scene.parts.get(pn).ok_or_else(|| format!("part '{pn}' not found"))?;
+            if !p.visible {
+                any_hidden_target = true;
+            }
+            if p.mesh.is_empty() {
+                continue;
+            }
+            if p.mesh.uvs.len() != p.mesh.positions.len() {
+                return Err(format!("part '{pn}' has no UVs — run uv_unwrap(mode='atlas') or tex_apply before tex_project"));
+            }
+            let pb = p.mesh.bbox();
+            if pb.is_valid() {
+                bounds.expand(pb.min);
+                bounds.expand(pb.max);
+            }
+        }
+        if !bounds.is_valid() {
+            return Err("tex_project target parts have no geometry".into());
+        }
+
+        // Build BVH over target parts for real 3D visibility / occlusion rejection (prevents projecting through hollow shells or layered meshes!)
+        let bvh = if any_hidden_target {
+            let mut tmp_scene = scene.clone();
+            for pn in target_parts {
+                if let Some(p) = tmp_scene.parts.get_mut(pn) {
+                    p.visible = true;
+                }
+            }
+            crate::raytrace::SceneBvh::build(&tmp_scene, None, Some(target_parts))
+        } else {
+            crate::raytrace::SceneBvh::build(scene, None, Some(target_parts))
+        };
+        let diag = bounds.size().len().max(1e-4);
+        let ray_eps = (diag * 0.0008).clamp(1e-5, 0.004);
+        let occ_dist = (diag * 4.0).max(1.0);
+
+        // Flatten any unclosed layers on a temporary clone so decal Albedo + PBR channels stay 100% synchronized!
+        let mut flat_clone;
+        let d_src: &mut TexCanvas = if !decal.layer_stack.is_empty() {
+            flat_clone = decal.clone();
+            while !flat_clone.layer_stack.is_empty() {
+                let _ = flat_clone.layer_end(1.0, BlendMode::SourceOver, 0.0);
+            }
+            &mut flat_clone
+        } else {
+            decal
+        };
+        d_src.ensure_baked();
+        let dw = d_src.width.max(1) as usize;
+        let dh = d_src.height.max(1) as usize;
+        let d_alb = &d_src.baked_albedo;
+        let d_h = &d_src.base.height;
+        let d_r = &d_src.base.rough;
+        let d_m = &d_src.base.metallic;
+        let d_em = &d_src.base.emissive;
+
+        // Variation-based auto-detection: only project PBR channels when the decal actually painted variation (never let flat tex_new defaults bg_height=0.05 / rough=0.78 carve craters or chalk glossy surfaces!)
+        let (mut h_min, mut h_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut r_min, mut r_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut m_max = 0.0f32;
+        let mut e_max = 0.0f32;
+        for i in 0..(dw * dh) {
+            h_min = h_min.min(d_h[i]);
+            h_max = h_max.max(d_h[i]);
+            r_min = r_min.min(d_r[i]);
+            r_max = r_max.max(d_r[i]);
+            if d_alb[i * 4 + 3] > 16 {
+                m_max = m_max.max(d_m[i]);
+                let em = d_em[i];
+                e_max = e_max.max(em[0].max(em[1]).max(em[2]));
+            }
+        }
+        let project_height = project_height_opt.unwrap_or((h_max - h_min) > 0.015);
+        let project_rough = project_rough_opt.unwrap_or((r_max - r_min) > 0.015);
+        let project_metallic = project_metallic_opt.unwrap_or(m_max > 0.015);
+        let project_emissive = project_emissive_opt.unwrap_or(e_max > 0.01);
+
+        // Premultiplied bilinear sampling of decal albedo (eliminates dark halo at alpha borders!)
+        let sample_decal_rgba = |u: f32, v: f32| -> [f32; 4] {
+            let fx = (u * dw as f32 - 0.5).clamp(0.0, (dw - 1) as f32);
+            let fy = (v * dh as f32 - 0.5).clamp(0.0, (dh - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let y0 = fy.floor() as usize;
+            let x1 = (x0 + 1).min(dw - 1);
+            let y1 = (y0 + 1).min(dh - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let ws = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+            let idxs = [y0 * dw + x0, y0 * dw + x1, y1 * dw + x0, y1 * dw + x1];
+            let (mut pr, mut pg, mut pb, mut pa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for k in 0..4 {
+                let o = idxs[k] * 4;
+                let a = d_alb[o + 3] as f32 / 255.0;
+                let wa = ws[k] * a;
+                pr += (d_alb[o] as f32 / 255.0) * wa;
+                pg += (d_alb[o + 1] as f32 / 255.0) * wa;
+                pb += (d_alb[o + 2] as f32 / 255.0) * wa;
+                pa += wa;
+            }
+            if pa > 1e-5 {
+                let inv = 1.0 / pa;
+                [(pr * inv).clamp(0.0, 1.0), (pg * inv).clamp(0.0, 1.0), (pb * inv).clamp(0.0, 1.0), pa.clamp(0.0, 1.0)]
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            }
+        };
+        // Alpha-weighted bilinear sampling for scalar PBR channels (eliminates bg_height / rough trenches at cutout rims!)
+        let sample_decal_f32 = |buf: &[f32], u: f32, v: f32| -> f32 {
+            let fx = (u * dw as f32 - 0.5).clamp(0.0, (dw - 1) as f32);
+            let fy = (v * dh as f32 - 0.5).clamp(0.0, (dh - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let y0 = fy.floor() as usize;
+            let x1 = (x0 + 1).min(dw - 1);
+            let y1 = (y0 + 1).min(dh - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let ws = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+            let idxs = [y0 * dw + x0, y0 * dw + x1, y1 * dw + x0, y1 * dw + x1];
+            let (mut pv, mut pa) = (0.0f32, 0.0f32);
+            for k in 0..4 {
+                let a = d_alb[idxs[k] * 4 + 3] as f32 / 255.0;
+                let wa = ws[k] * a;
+                pv += buf[idxs[k]] * wa;
+                pa += wa;
+            }
+            if pa > 1e-5 { pv / pa } else { buf[idxs[0]] }
+        };
+        let sample_decal_rgb3 = |buf: &[[f32; 3]], u: f32, v: f32| -> [f32; 3] {
+            let fx = (u * dw as f32 - 0.5).clamp(0.0, (dw - 1) as f32);
+            let fy = (v * dh as f32 - 0.5).clamp(0.0, (dh - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let y0 = fy.floor() as usize;
+            let x1 = (x0 + 1).min(dw - 1);
+            let y1 = (y0 + 1).min(dh - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let ws = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+            let idxs = [y0 * dw + x0, y0 * dw + x1, y1 * dw + x0, y1 * dw + x1];
+            let (mut pr, mut pg, mut pb, mut pa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for k in 0..4 {
+                let a = d_alb[idxs[k] * 4 + 3] as f32 / 255.0;
+                let wa = ws[k] * a;
+                let c = buf[idxs[k]];
+                pr += c[0] * wa; pg += c[1] * wa; pb += c[2] * wa;
+                pa += wa;
+            }
+            if pa > 1e-5 {
+                let inv = 1.0 / pa;
+                [pr * inv, pg * inv, pb * inv]
+            } else {
+                buf[idxs[0]]
+            }
+        };
+
+        let max_ang = max_angle_deg.clamp(1.0, 89.5);
+        let fade_span = (max_ang * 0.22).min(12.0);
+        let cos_min = max_ang.to_radians().cos();
+        let cos_full = (max_ang - fade_span).max(0.0).to_radians().cos();
+        let op_c = opacity.clamp(0.0, 1.0);
+        let pad = padding.min(24);
+        let inv_w = 1.0 / width;
+        let inv_h = 1.0 / height;
+
+        let wu = self.width as usize;
+        let hu = self.height as usize;
+        let wf = self.width as f32;
+        let hf = self.height as f32;
+        let n_px = wu * hu;
+
+        let mut uv_covered = vec![false; n_px];
+        let mut proj_hit = vec![false; n_px];
+        let mut proj_depth = vec![f32::INFINITY; n_px];
+        let mut proj_score = vec![0.0f32; n_px];
+        let mut proj_cov = vec![0.0f32; n_px];
+        let mut proj_rgba = vec![[0.0f32; 4]; n_px];
+        let mut proj_h = if project_height { vec![0.5f32; n_px] } else { Vec::new() };
+        let mut proj_r = if project_rough { vec![0.5f32; n_px] } else { Vec::new() };
+        let mut proj_m = if project_metallic { vec![0.0f32; n_px] } else { Vec::new() };
+        let mut proj_em = if project_emissive { vec![[0.0f32; 3]; n_px] } else { Vec::new() };
+
+        let mut parts_projected = 0usize;
+        for pn in target_parts {
+            let Some(p) = scene.parts.get(pn) else { continue };
+            if p.mesh.is_empty() || p.mesh.uvs.len() != p.mesh.positions.len() {
+                continue;
+            }
+            let mut mesh = p.mesh.clone();
+            mesh.resolve_periodic_uvs();
+            if mesh.normals.len() != mesh.positions.len() {
+                mesh.compute_normals();
+            }
+            for &[ia, ib, ic] in &mesh.indices {
+                let ua = mesh.uvs[ia as usize];
+                let ub = mesh.uvs[ib as usize];
+                let uc = mesh.uvs[ic as usize];
+                if !(ua[0].is_finite() && ua[1].is_finite() && ub[0].is_finite() && ub[1].is_finite() && uc[0].is_finite() && uc[1].is_finite()) {
+                    continue;
+                }
+                let pa = mesh.positions[ia as usize];
+                let pb = mesh.positions[ib as usize];
+                let pc = mesh.positions[ic as usize];
+                let tri_n = (pb - pa).cross(pc - pa).norm_or(crate::math::Vec3::Y);
+                let na = mesh.normals[ia as usize].norm_or(tri_n);
+                let nb = mesh.normals[ib as usize].norm_or(tri_n);
+                let nc = mesh.normals[ic as usize].norm_or(tri_n);
+
+                let min_u = ua[0].min(ub[0]).min(uc[0]);
+                let max_u = ua[0].max(ub[0]).max(uc[0]);
+                let min_v = ua[1].min(ub[1]).min(uc[1]);
+                let max_v = ua[1].max(ub[1]).max(uc[1]);
+                let cu0 = min_u.floor() as i32;
+                let cu1 = ((max_u - 1e-6).floor().max(min_u.floor()) as i32).min(cu0.saturating_add(4));
+                let cv0 = min_v.floor() as i32;
+                let cv1 = ((max_v - 1e-6).floor().max(min_v.floor()) as i32).min(cv0.saturating_add(4));
+
+                for cv in cv0..=cv1 {
+                    let sv = cv as f32;
+                    for cu in cu0..=cu1 {
+                        let su = cu as f32;
+                        let ax = (ua[0] - su) * wf;
+                        let ay = (ua[1] - sv) * hf;
+                        let bx = (ub[0] - su) * wf;
+                        let by = (ub[1] - sv) * hf;
+                        let cx = (uc[0] - su) * wf;
+                        let cy = (uc[1] - sv) * hf;
+                        let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+                        if area.abs() < 1e-6 {
+                            continue;
+                        }
+                        let inv_area = 1.0 / area;
+                        let x0 = (ax.min(bx).min(cx).floor() as i32).max(0);
+                        let x1 = (ax.max(bx).max(cx).ceil() as i32).min(wu as i32 - 1);
+                        let y0 = (ay.min(by).min(cy).floor() as i32).max(0);
+                        let y1 = (ay.max(by).max(cy).ceil() as i32).min(hu as i32 - 1);
+                        if x0 > x1 || y0 > y1 {
+                            continue;
+                        }
+                        for py in y0..=y1 {
+                            let sy_p = py as f32 + 0.5;
+                            let row = py as usize * wu;
+                            for px in x0..=x1 {
+                                let sx_p = px as f32 + 0.5;
+                                let w0 = ((bx - sx_p) * (cy - sy_p) - (cx - sx_p) * (by - sy_p)) * inv_area;
+                                let w1 = ((cx - sx_p) * (ay - sy_p) - (ax - sx_p) * (cy - sy_p)) * inv_area;
+                                let w2 = 1.0 - w0 - w1;
+                                if w0 < -1e-3 || w1 < -1e-3 || w2 < -1e-3 {
+                                    continue;
+                                }
+                                let idx = row + px as usize;
+                                uv_covered[idx] = true;
+
+                                let ww0 = w0.max(0.0);
+                                let ww1 = w1.max(0.0);
+                                let ww2 = w2.max(0.0);
+                                let ws = (ww0 + ww1 + ww2).max(1e-6);
+                                let (b0, b1, b2) = (ww0 / ws, ww1 / ws, ww2 / ws);
+                                let wp = pa * b0 + pb * b1 + pc * b2;
+                                let rel = wp - origin;
+                                let du = rel.dot(right) * inv_w + 0.5;
+                                let dv = 0.5 - rel.dot(up) * inv_h;
+                                if du < 0.0 || du > 1.0 || dv < 0.0 || dv > 1.0 {
+                                    continue;
+                                }
+                                // Respect flat_shading & geometric face orientation so side walls of flat meshes never catch corner bleed!
+                                if tri_n.dot(-fwd) <= 1e-4 {
+                                    continue;
+                                }
+                                let wn = if mesh.flat_shading {
+                                    tri_n
+                                } else {
+                                    (na * b0 + nb * b1 + nc * b2).norm_or(tri_n)
+                                };
+                                let facing = wn.dot(-fwd);
+                                if facing <= cos_min {
+                                    continue;
+                                }
+                                // 3D BVH occlusion test toward projector (-fwd): blocks projection onto hidden inner walls / rear layers!
+                                if bvh.occluded(wp + tri_n * ray_eps, -fwd, occ_dist) {
+                                    continue;
+                                }
+                                let angle_w = if cos_full > cos_min + 1e-5 {
+                                    let t = ((facing - cos_min) / (cos_full - cos_min)).clamp(0.0, 1.0);
+                                    t * t * (3.0 - 2.0 * t)
+                                } else {
+                                    1.0
+                                };
+                                let rgba = sample_decal_rgba(du, dv);
+                                let eff_cov = (angle_w * op_c).clamp(0.0, 1.0);
+                                let depth = rel.dot(fwd);
+                                let score = facing * (rgba[3] + 0.01);
+                                if rgba[3] <= 1e-4 || eff_cov <= 1e-4 {
+                                    continue;
+                                }
+                                let closer = depth < proj_depth[idx] - ray_eps * 2.0;
+                                let tied_better = (depth - proj_depth[idx]).abs() <= ray_eps * 2.0 && score > proj_score[idx];
+                                if !proj_hit[idx] || closer || tied_better {
+                                    proj_hit[idx] = true;
+                                    proj_depth[idx] = depth;
+                                    proj_score[idx] = score;
+                                    proj_cov[idx] = eff_cov;
+                                    proj_rgba[idx] = rgba;
+                                    if project_height { proj_h[idx] = sample_decal_f32(d_h, du, dv); }
+                                    if project_rough { proj_r[idx] = sample_decal_f32(d_r, du, dv); }
+                                    if project_metallic { proj_m[idx] = sample_decal_f32(d_m, du, dv); }
+                                    if project_emissive { proj_em[idx] = sample_decal_rgb3(d_em, du, dv); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            parts_projected += 1;
+        }
+
+        let direct_hits = proj_hit.iter().filter(|&&h| h).count();
+
+        // BFS gutter padding ONLY into empty UV gutter (`!uv_covered[ni]`) so decals cross UV seams cleanly without bleeding inside islands!
+        if pad > 0 && direct_hits > 0 {
+            let mut dist = vec![u16::MAX; n_px];
+            let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::with_capacity(direct_hits.min(8192));
+            for i in 0..n_px {
+                if proj_hit[i] {
+                    dist[i] = 0;
+                    queue.push_back(i);
+                }
+            }
+            let max_d = pad as u16;
+            while let Some(idx) = queue.pop_front() {
+                let d = dist[idx];
+                if d >= max_d {
+                    continue;
+                }
+                let x = (idx % wu) as isize;
+                let y = (idx / wu) as isize;
+                let nd = d + 1;
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = if self.tile {
+                        (x + dx).rem_euclid(wu as isize) as usize
+                    } else {
+                        let tx = x + dx;
+                        if tx < 0 || tx >= wu as isize { continue; }
+                        tx as usize
+                    };
+                    let ny = if self.tile {
+                        (y + dy).rem_euclid(hu as isize) as usize
+                    } else {
+                        let ty = y + dy;
+                        if ty < 0 || ty >= hu as isize { continue; }
+                        ty as usize
+                    };
+                    let ni = ny * wu + nx;
+                    if !uv_covered[ni] && dist[ni] == u16::MAX {
+                        dist[ni] = nd;
+                        proj_hit[ni] = true;
+                        proj_cov[ni] = proj_cov[idx];
+                        proj_rgba[ni] = proj_rgba[idx];
+                        if project_height { proj_h[ni] = proj_h[idx]; }
+                        if project_rough { proj_r[ni] = proj_r[idx]; }
+                        if project_metallic { proj_m[ni] = proj_m[idx]; }
+                        if project_emissive { proj_em[ni] = proj_em[idx]; }
+                        queue.push_back(ni);
+                    }
+                }
+            }
+        }
+
+        // Composite onto destination active layer (respecting active clip mask & temp layer masks!)
+        let clip_clone = self.clip_stack.last().cloned();
+        let clip_data = clip_clone.as_ref().map(|m| m.data());
+        let is_temp = !self.layer_stack.is_empty();
+        let dst = if let Some(top) = self.layer_stack.last_mut() { top } else { &mut self.base };
+        let alb_data = dst.albedo.data_mut();
+        let mut written_px = 0usize;
+        for i in 0..n_px {
+            if !proj_hit[i] {
+                continue;
+            }
+            let mut cov = proj_cov[i];
+            if let Some(cd) = clip_data {
+                cov *= cd[i] as f32 / 255.0;
+                if cov <= 1e-4 {
+                    continue;
+                }
+            }
+            let rgba = proj_rgba[i];
+            composite_straight_rgba(alb_data, i * 4, rgba, cov, blend);
+            let sc = (cov * rgba[3]).clamp(0.0, 1.0);
+            if project_height {
+                dst.height[i] = blend.apply(dst.height[i], proj_h[i], sc).clamp(0.0, 1.0);
+                if is_temp { dst.h_mask[i] = dst.h_mask[i].max(sc); }
+            }
+            if project_rough {
+                dst.rough[i] = (dst.rough[i] + (proj_r[i] - dst.rough[i]) * sc).clamp(0.0, 1.0);
+                if is_temp { dst.r_mask[i] = dst.r_mask[i].max(sc); }
+            }
+            if project_metallic {
+                dst.metallic[i] = (dst.metallic[i] + (proj_m[i] - dst.metallic[i]) * sc).clamp(0.0, 1.0);
+                if is_temp { dst.m_mask[i] = dst.m_mask[i].max(sc); }
+            }
+            if project_emissive {
+                dst.emissive[i][0] += (proj_em[i][0] - dst.emissive[i][0]) * sc;
+                dst.emissive[i][1] += (proj_em[i][1] - dst.emissive[i][1]) * sc;
+                dst.emissive[i][2] += (proj_em[i][2] - dst.emissive[i][2]) * sc;
+                if is_temp { dst.e_mask[i] = dst.e_mask[i].max(sc); }
+            }
+            written_px += 1;
+        }
+        if written_px > 0 {
+            if project_height {
+                self.has_external_normal = false;
+            }
+            self.dirty = true;
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "cmd": "tex_project",
+            "name": self.name,
+            "decal": d_src.name,
+            "parts_projected": parts_projected,
+            "projected_px": direct_hits,
+            "written_px": written_px,
+            "covered_pct": ((direct_hits as f64 / n_px.max(1) as f64) * 1000.0).round() / 10.0,
+            "channels_projected": {
+                "albedo": true, "height": project_height, "rough": project_rough,
+                "metallic": project_metallic, "emissive": project_emissive
+            },
+            "origin": origin.to_arr(),
+            "dir": fwd.to_arr(),
+            "size": [width, height],
+            "padding": pad,
+        }))
+    }
+
     /// Render live 3D Blinn-Phong + AO + specular preview (optionally continuous 2x2 tiled!).
     pub fn render_lit_preview(&mut self, preset: &str, light_pos: [f32; 3], spec_mul: f32, tile_2x2: bool) -> Vec<u8> {
         self.ensure_baked();

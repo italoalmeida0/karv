@@ -15,7 +15,7 @@
 //! - AgX-inspired neutral filmic tone mapping + triangular 1-LSB dither (zero dark-gradient Mach banding)
 
 use crate::math::{Aabb, Vec3, basis_from_tangent};
-use crate::raytrace::{RtHit, RtMat, SceneBvh};
+use crate::raytrace::{RtHit, RtMat, SceneBvh, aniso_alphas, build_aniso_frame, eval_solid_sss_irradiance};
 use crate::scene::{RenderEnvironment, SceneData, SceneLight};
 use std::f32::consts::{FRAC_1_PI, PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -364,10 +364,26 @@ fn ggx_lambda(cos_t: f32, a2: f32) -> f32 {
     0.5 * ((1.0 + a2 * (1.0 - c2) / c2).sqrt() - 1.0)
 }
 
-/// Heitz 2018 GGX Visible Normal Distribution Function sampler in local frame (+Z = normal).
+/// Anisotropic GGX NDF & Smith Lambda in local tangent frame (+Z = normal).
 #[inline(always)]
-fn sample_ggx_vndf_local(v: Vec3, alpha: f32, u1: f32, u2: f32) -> Vec3 {
-    let vh = Vec3::new(alpha * v.x, alpha * v.y, v.z.max(1e-5)).norm();
+fn ggx_d_aniso_vec(h: Vec3, ax: f32, ay: f32) -> f32 {
+    let x = h.x / ax;
+    let y = h.y / ay;
+    let d = x * x + y * y + h.z * h.z;
+    1.0 / (PI * ax * ay * d * d).max(1e-10)
+}
+
+#[inline(always)]
+fn ggx_lambda_aniso(v: Vec3, ax: f32, ay: f32) -> f32 {
+    let vz = v.z.max(1e-5);
+    let tx = ax * v.x;
+    let ty = ay * v.y;
+    0.5 * (((tx * tx + ty * ty + vz * vz).sqrt() / vz) - 1.0).max(0.0)
+}
+
+#[inline(always)]
+fn sample_ggx_vndf_aniso_local(v: Vec3, ax: f32, ay: f32, u1: f32, u2: f32) -> Vec3 {
+    let vh = Vec3::new(ax * v.x, ay * v.y, v.z.max(1e-5)).norm();
     let lensq = vh.x * vh.x + vh.y * vh.y;
     let t1 = if lensq > 1e-12 {
         Vec3::new(-vh.y, vh.x, 0.0) * (1.0 / lensq.sqrt())
@@ -382,7 +398,11 @@ fn sample_ggx_vndf_local(v: Vec3, alpha: f32, u1: f32, u2: f32) -> Vec3 {
     let s = 0.5 * (1.0 + vh.z);
     p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * p2;
     let nh = t1 * p1 + t2 * p2 + vh * (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt();
-    Vec3::new(alpha * nh.x, alpha * nh.y, nh.z.max(1e-5)).norm()
+    Vec3::new(ax * nh.x, ay * nh.y, nh.z.max(1e-5)).norm()
+}
+
+fn sample_ggx_vndf_local(v: Vec3, alpha: f32, u1: f32, u2: f32) -> Vec3 {
+    sample_ggx_vndf_aniso_local(v, alpha, alpha, u1, u2)
 }
 
 #[derive(Clone, Copy)]
@@ -395,6 +415,10 @@ struct BsdfSurface {
     clearcoat_roughness: f32,
     sheen: f32,
     subsurface: f32,
+    subsurface_color: [f32; 3],
+    solid_sss: bool,
+    anisotropy: f32,
+    anisotropy_rotation: f32,
     opacity: f32,
     alpha_mode: u8,
     double_sided: bool,
@@ -404,7 +428,9 @@ struct BsdfSurface {
 /// Precomputed view-dependent BSDF lobe constants (computed ONCE per bounce instead of 4x!).
 #[derive(Clone, Copy)]
 struct LobeCache {
-    alpha: f32,
+    ax: f32,
+    ay: f32,
+    is_aniso: bool,
     a2: f32,
     alpha_c: f32,
     ac2: f32,
@@ -427,9 +453,11 @@ struct LobeCache {
 
 impl BsdfSurface {
     #[inline(always)]
-    fn prepare_lobe(&self, ndv: f32) -> LobeCache {
-        let alpha = (self.roughness * self.roughness).clamp(0.0025, 1.0);
-        let a2 = alpha * alpha;
+    fn prepare_lobe(&self, v: Vec3) -> LobeCache {
+        let ndv = v.z.max(1e-5);
+        let (ax, ay) = aniso_alphas(self.roughness, self.anisotropy);
+        let is_aniso = self.anisotropy.abs() > 0.01;
+        let a2 = ax * ay;
         let alpha_c = (self.clearcoat_roughness * self.clearcoat_roughness).clamp(0.0025, 0.64);
         let ac2 = alpha_c * alpha_c;
         let die_f0 = ((self.ior - 1.0) / (self.ior + 1.0)).powi(2).clamp(0.0, 0.25);
@@ -447,7 +475,7 @@ impl BsdfSurface {
 
         // Thin-walled backlit subsurface transmission for double-sided foliage / thin organic surfaces
         // Strictly energy-conserving (zero emission on black albedo, smooth dielectric fade with metallic!)
-        let p_trans = if self.double_sided && self.subsurface > 0.01 && kd > 0.05 {
+        let p_trans = if self.double_sided && !self.solid_sss && self.subsurface > 0.01 && kd > 0.05 {
             (self.subsurface * kd * kd * 0.42).clamp(0.0, 0.42)
         } else {
             0.0
@@ -478,7 +506,7 @@ impl BsdfSurface {
         let p_spec = p_spec0 * refl_scale;
         let p_diff = p_diff0 * refl_scale;
 
-        let lam_v = ggx_lambda(ndv, a2);
+        let lam_v = if is_aniso { ggx_lambda_aniso(v, ax, ay) } else { ggx_lambda(ndv, a2) };
         let g1_v = 1.0 / (1.0 + lam_v);
         let (lam_vc, g1_vc) = if has_coat {
             let lv = ggx_lambda(ndv, ac2);
@@ -487,7 +515,7 @@ impl BsdfSurface {
             (0.0, 1.0)
         };
         LobeCache {
-            alpha, a2, alpha_c, ac2, p_diff, p_spec, p_coat, p_trans, refl_scale, trans_col, f0,
+            ax, ay, is_aniso, a2, alpha_c, ac2, p_diff, p_spec, p_coat, p_trans, refl_scale, trans_col, f0,
             lam_v, g1_v, lam_vc, g1_vc,
             inv_4ndv: 1.0 / (4.0 * ndv).max(1e-7),
             kd,
@@ -506,8 +534,12 @@ impl BsdfSurface {
         let h = (v + l).norm_or(Vec3::Z);
         let vdh = v.dot(h).max(1e-6);
 
-        let d_base = ggx_d_vec(h, lc.a2);
-        let g2_base = 1.0 / (1.0 + lc.lam_v + ggx_lambda(ndl, lc.a2));
+        let (d_base, lam_l) = if lc.is_aniso {
+            (ggx_d_aniso_vec(h, lc.ax, lc.ay), ggx_lambda_aniso(l, lc.ax, lc.ay))
+        } else {
+            (ggx_d_vec(h, lc.a2), ggx_lambda(ndl, lc.a2))
+        };
+        let g2_base = 1.0 / (1.0 + lc.lam_v + lam_l);
         let f_base = fresnel_schlick(vdh, lc.f0);
         let inv_4ndvndl = lc.inv_4ndv / ndl;
         let spec_scalar = d_base * g2_base * inv_4ndvndl;
@@ -530,9 +562,20 @@ impl BsdfSurface {
             0.0
         };
 
+        let sss_scale = if self.solid_sss && self.subsurface > 0.01 && lc.kd > 0.01 {
+            let sss_i = eval_solid_sss_irradiance(ndl, self.subsurface, self.subsurface_color);
+            [
+                (sss_i[0] / ndl).clamp(0.0, 4.0),
+                (sss_i[1] / ndl).clamp(0.0, 4.0),
+                (sss_i[2] / ndl).clamp(0.0, 4.0),
+            ]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+
         let mut f = [0.0f32; 3];
         for c in 0..3 {
-            let diff_c = lc.kd * (1.0 - f_base[c]) * self.albedo[c] * FRAC_1_PI + sheen_add;
+            let diff_c = lc.kd * (1.0 - f_base[c]) * self.albedo[c] * FRAC_1_PI * sss_scale[c] + sheen_add;
             let spec_c = f_base[c] * spec_scalar;
             f[c] = (coat_atten * (diff_c + spec_c) + coat_spec) * lc.refl_scale;
         }
@@ -564,7 +607,7 @@ impl BsdfSurface {
             let h = sample_ggx_vndf_local(v, lc.alpha_c, u1, u2);
             h * (2.0 * v.dot(h)) - v
         } else if ur < lc.p_coat + lc.p_spec {
-            let h = sample_ggx_vndf_local(v, lc.alpha, u1, u2);
+            let h = sample_ggx_vndf_aniso_local(v, lc.ax, lc.ay, u1, u2);
             h * (2.0 * v.dot(h)) - v
         } else {
             sample_cosine_local(u1, u2)
@@ -1011,7 +1054,7 @@ fn eval_one_light_nee(
     };
 
     let l_dot_gn = l_dir.dot(gn);
-    if l_dot_gn < -1e-5 && lc.p_trans > 1e-4 {
+    if l_dot_gn < -1e-5 && lc.p_trans > 1e-4 && !surf.solid_sss {
         // Thin-walled backlit foliage subsurface transmission (light on opposite side of leaf!)
         let ndl_back = (-l_dir).dot(sn);
         if ndl_back <= 1e-5 || light_pdf <= 1e-10 {
@@ -1038,10 +1081,54 @@ fn eval_one_light_nee(
         let w = (ndl_back * mis) / light_pdf;
         return [f[0] * li[0] * w, f[1] * li[1] * w, f[2] * li[2] * w];
     }
+    let ndl_raw = l_dir.dot(sn);
+    // Pre-Integrated Solid SSS terminator wrap (handles both back-side shading ndl_raw <= 0 AND
+    // smooth-vs-geometric transition l_dot_gn <= 0 < ndl_raw with zero black ring, real floor/external
+    // shadows, convex-clearing horizon shadow ray, and Fresnel/clearcoat energy matching!)
+    if surf.solid_sss && surf.subsurface > 0.01 && lc.kd > 0.01 && light_pdf > 1e-10
+        && (ndl_raw <= 1e-5 || l_dot_gn <= 1e-5) && ndl_raw > -0.65
+    {
+        let sss_i = eval_solid_sss_irradiance(ndl_raw, surf.subsurface, surf.subsurface_color);
+        if sss_i[0] + sss_i[1] + sss_i[2] <= 1e-5 {
+            return [0.0; 3];
+        }
+        let shadow_orig = hp + gn * (ray_eps * 2.0);
+        // When l_dir dips slightly below the convex local tangent plane (l_dot_gn <= 0), project the
+        // visibility ray +0.03 above the local tangent plane in the light's azimuth so convex spheres/cheeks
+        // never self-occlude their own wrap band while external occluders & studio floor still cast real shadows!
+        let vis_dir = if l_dot_gn > 1e-5 {
+            l_dir
+        } else {
+            (l_dir - gn * (l_dot_gn - 0.03)).norm_or(l_dir)
+        };
+        let max_shadow = (dist - ray_eps * 3.0).max(ray_eps);
+        if floor.enabled && shadow_orig.y > floor.y + ray_eps && vis_dir.y < -1e-6 {
+            let tf = (floor.y - shadow_orig.y) / vis_dir.y;
+            if tf > ray_eps && tf < max_shadow {
+                return [0.0; 3];
+            }
+        }
+        if !bvh.occluded(shadow_orig, vis_dir, max_shadow) {
+            let ndv = v_local.z.max(1e-5);
+            let f_view = fresnel_schlick(ndv, lc.f0);
+            let coat_atten = if lc.has_coat {
+                1.0 - surf.clearcoat * (0.04 + 0.96 * (1.0 - ndv).powi(5))
+            } else {
+                1.0
+            };
+            let base_atten = coat_atten * lc.kd * FRAC_1_PI * lc.refl_scale / light_pdf;
+            return [
+                surf.albedo[0] * (1.0 - f_view[0]) * sss_i[0] * li[0] * base_atten,
+                surf.albedo[1] * (1.0 - f_view[1]) * sss_i[1] * li[1] * base_atten,
+                surf.albedo[2] * (1.0 - f_view[2]) * sss_i[2] * li[2] * base_atten,
+            ];
+        }
+        return [0.0; 3];
+    }
     if l_dot_gn <= 1e-5 {
         return [0.0; 3];
     }
-    let ndl = l_dir.dot(sn);
+    let ndl = ndl_raw;
     if ndl <= 1e-5 || light_pdf <= 1e-10 {
         return [0.0; 3];
     }
@@ -1649,7 +1736,7 @@ pub fn render_pathtraced_into<'a>(
                                             break None;
                                         };
 
-                                        let (hp, gn, sn, surf, em_col) = match wh {
+                                        let (hp, gn, sn, hit_t, hit_t_sign, hit_has_t, surf, em_col) = match wh {
                                             WorldHit::Mesh(mh) => {
                                                 let mat: &RtMat = bvh.mat(mh.mat_idx);
                                                 let (bn, rough) = if mat.bump_strength <= 1e-4 && mat.roughness_var <= 1e-4 {
@@ -1667,12 +1754,16 @@ pub fn render_pathtraced_into<'a>(
                                                     clearcoat_roughness: mat.clearcoat_roughness,
                                                     sheen: mat.sheen,
                                                     subsurface: mat.subsurface,
+                                                    subsurface_color: mat.subsurface_color,
+                                                    solid_sss: mat.solid_sss,
+                                                    anisotropy: mat.anisotropy,
+                                                    anisotropy_rotation: mat.anisotropy_rotation,
                                                     opacity: mh.opacity,
                                                     alpha_mode: mat.alpha_mode,
                                                     double_sided: mat.double_sided,
                                                     front_face: mh.front_face,
                                                 };
-                                                (mh.hp, mh.gn, bn, s, mh.emissive)
+                                                (mh.hp, mh.gn, bn, mh.tangent, mh.tangent_sign, mh.has_tangent, s, mh.emissive)
                                             }
                                             WorldHit::Floor { dist: _, hp } => {
                                                 let s = BsdfSurface {
@@ -1684,12 +1775,16 @@ pub fn render_pathtraced_into<'a>(
                                                     clearcoat_roughness: 0.1,
                                                     sheen: 0.0,
                                                     subsurface: 0.0,
+                                                    subsurface_color: [0.92, 0.34, 0.22],
+                                                    solid_sss: false,
+                                                    anisotropy: 0.0,
+                                                    anisotropy_rotation: 0.0,
                                                     opacity: 1.0,
                                                     alpha_mode: 0,
                                                     double_sided: false,
                                                     front_face: true,
                                                 };
-                                                (hp, Vec3::Y, Vec3::Y, s, [0.0; 3])
+                                                (hp, Vec3::Y, Vec3::Y, Vec3::X, 1.0, false, s, [0.0; 3])
                                             }
                                         };
 
@@ -1704,9 +1799,9 @@ pub fn render_pathtraced_into<'a>(
                                             alpha_hops += 1;
                                             continue;
                                         }
-                                        break Some((hp, gn, sn, surf, em_col, geom_t, cum_t + geom_t, ray_eps));
+                                        break Some((hp, gn, sn, hit_t, hit_t_sign, hit_has_t, surf, em_col, geom_t, cum_t + geom_t, ray_eps));
                                     };
-                                    let Some((hp, gn, sn, surf, em_col, geom_t, total_t, ray_eps)) = hit_payload else {
+                                    let Some((hp, gn, sn, hit_t, hit_t_sign, hit_has_t, surf, em_col, geom_t, total_t, ray_eps)) = hit_payload else {
                                         break;
                                     };
 
@@ -1803,9 +1898,13 @@ pub fn render_pathtraced_into<'a>(
                                     }
 
                                     let view_d = -rd;
-                                    let (t1, t2) = basis_from_tangent(sn);
+                                    let (t1, t2) = if surf.anisotropy.abs() > 0.01 {
+                                        build_aniso_frame(sn, hit_t, hit_t_sign, hit_has_t, surf.anisotropy_rotation)
+                                    } else {
+                                        basis_from_tangent(sn)
+                                    };
                                     let v_local = Vec3::new(view_d.dot(t1), view_d.dot(t2), view_d.dot(sn).max(1e-5));
-                                    let lc = surf.prepare_lobe(v_local.z);
+                                    let lc = surf.prepare_lobe(v_local);
 
                                     // 1) Next Event Estimation (NEE) with Power-Heuristic MIS!
                                     let direct = if bounce == 0 && all_lights_b0 {

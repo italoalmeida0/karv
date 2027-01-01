@@ -32,8 +32,8 @@ const KARV_CMDS: &[&str] = &[
     "docs", "guide", "schema", "set_prelude", "get_prelude", "new", "exec", "batch",
     "clay_init", "clay_add", "clay_remove", "clay_build",
     "add_part", "loft", "extrude", "lathe", "hollow_frame", "gem", "wrap_band",
-    "tube", "ribbon", "spike", "card", "leaf_card", "foliage_card", "mirror_part",
-    "set_material", "material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array",
+    "tube", "ribbon", "spike", "sweep", "card", "leaf_card", "foliage_card", "mirror_part",
+    "set_material", "material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array", "array_curve",
     "uv_unwrap", "uv_transform", "paint_wear", "displace_detail", "place_on", "scatter_on",
     "tex_new", "tex_load", "tex_list", "tex_delete",
     "tex_transform", "tex_pop_transform", "tex_reset_transform",
@@ -42,7 +42,7 @@ const KARV_CMDS: &[&str] = &[
     "tex_circle", "tex_ellipse", "tex_arc", "tex_line",
     "tex_brush", "tex_blade", "tex_crack", "tex_scatter", "tex_text",
     "tex_noise", "tex_expr", "tex_filter",
-    "tex_bake", "tex_bake_mesh", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
+    "tex_bake", "tex_bake_mesh", "tex_project", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
     "tex_fbm", "tex_voronoi",
     "morph_save", "morph_set", "morph_list",
     "rig_template", "rig_add_bone", "rig_remove_bone", "rig_list", "rig_transform",
@@ -236,6 +236,11 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             if let Some(b) = pos.get(1) { obj.entry("base").or_insert_with(|| b.clone()); }
             if let Some(t) = pos.get(2) { obj.entry("tip").or_insert_with(|| t.clone()); }
             if let Some(r) = pos.get(3) { obj.entry("r_base").or_insert_with(|| r.clone()); }
+        }
+        "sweep" => {
+            obj.insert("cmd".into(), json!("sweep"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(p) = pos.get(1) { obj.entry("path").or_insert_with(|| p.clone()); }
         }
         "card" | "leaf_card" | "foliage_card" => {
             obj.insert("cmd".into(), json!("card"));
@@ -460,6 +465,12 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             if let Some(c) = pos.get(1) { obj.entry("count").or_insert_with(|| c.clone()); }
             if let Some(o) = pos.get(2) { obj.entry("offset").or_insert_with(|| o.clone()); }
         }
+        "array_curve" => {
+            obj.insert("cmd".into(), json!("array_curve"));
+            if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
+            if let Some(pt) = pos.get(1) { obj.entry("path").or_insert_with(|| pt.clone()); }
+            if let Some(c) = pos.get(2) { obj.entry("count").or_insert_with(|| c.clone()); }
+        }
         "uv_unwrap" => {
             obj.insert("cmd".into(), json!("uv_unwrap"));
             if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
@@ -601,6 +612,12 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             obj.insert("cmd".into(), json!("tex_bake_mesh"));
             if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
             if let Some(p) = pos.get(1) { obj.entry("part").or_insert_with(|| p.clone()); }
+        }
+        "tex_project" => {
+            obj.insert("cmd".into(), json!("tex_project"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(d) = pos.get(1) { obj.entry("decal").or_insert_with(|| d.clone()); }
+            if let Some(p) = pos.get(2) { obj.entry("part").or_insert_with(|| p.clone()); }
         }
         "make_lods" => {
             obj.insert("cmd".into(), json!("make_lods"));

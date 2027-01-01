@@ -1278,16 +1278,19 @@ fn render_view(
                                     ]
                                 };
                                 let sss = pmat.subsurface.clamp(0.0, 1.0);
-                                let diff_term = if sss > 0.01 {
-                                    ((ndl_raw + sss * 0.55) / (1.0 + sss * 0.55)).max(0.0)
+                                let diff_rgb = if pmat.uses_solid_sss() {
+                                    crate::raytrace::eval_solid_sss_irradiance(ndl_raw, sss, pmat.subsurface_color)
+                                } else if sss > 0.01 {
+                                    let wrap = ((ndl_raw + sss * 0.55) / (1.0 + sss * 0.55)).max(0.0);
+                                    [wrap, wrap, wrap]
                                 } else {
-                                    ndl
+                                    [ndl, ndl, ndl]
                                 };
                                 let bounce = (1.0 - hemi).powi(2) * 0.20;
                                 let kd = 1.0 - metal * 0.82;
-                                let lr = (0.48 + 0.16 * hemi) * amb_tint[0] + 0.56 * diff_term * shadow * key_tint[0] + 0.18 * fill * fill_tint[0] + rim * key_tint[0] + bounce * 1.15 * amb_tint[0];
-                                let lg = (0.49 + 0.17 * hemi) * amb_tint[1] + 0.53 * diff_term * shadow * key_tint[1] + 0.19 * fill * fill_tint[1] + rim * key_tint[1] + bounce * 0.96 * amb_tint[1];
-                                let lb = (0.52 + 0.20 * hemi) * amb_tint[2] + 0.49 * diff_term * shadow * key_tint[2] + 0.22 * fill * fill_tint[2] + rim * 1.08 * key_tint[2] + bounce * 0.80 * amb_tint[2];
+                                let lr = (0.48 + 0.16 * hemi) * amb_tint[0] + 0.56 * diff_rgb[0] * shadow * key_tint[0] + 0.18 * fill * fill_tint[0] + rim * key_tint[0] + bounce * 1.15 * amb_tint[0];
+                                let lg = (0.49 + 0.17 * hemi) * amb_tint[1] + 0.53 * diff_rgb[1] * shadow * key_tint[1] + 0.19 * fill * fill_tint[1] + rim * key_tint[1] + bounce * 0.96 * amb_tint[1];
+                                let lb = (0.52 + 0.20 * hemi) * amb_tint[2] + 0.49 * diff_rgb[2] * shadow * key_tint[2] + 0.22 * fill * fill_tint[2] + rim * 1.08 * key_tint[2] + bounce * 0.80 * amb_tint[2];
 
                                 // Specular highlight + metallic Fresnel sky reflection + clearcoat + sheen + emissive
                                 let half_v = (light_dir + view_dir).norm_or(n);

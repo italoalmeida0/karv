@@ -186,9 +186,9 @@ fn allowed_actions_for_tool(tool: &str) -> Option<&'static [&'static str]> {
         ]),
         "karv_clay" => Some(&["clay_init", "clay_add", "clay_remove", "clay_list", "clay_build"]),
         "karv_part" => Some(&[
-            "add_part", "create", "loft", "extrude", "lathe", "hollow_frame", "gem", "card", "leaf_card", "foliage_card", "tube", "ribbon", "spike",
+            "add_part", "create", "loft", "extrude", "lathe", "hollow_frame", "gem", "card", "leaf_card", "foliage_card", "tube", "ribbon", "spike", "sweep",
             "mirror_part", "set_material", "material", "mat", "boolean", "bevel", "shell", "solidify", "cut_mesh", "tailor_cut",
-            "inset_extrude", "inset", "array", "uv_unwrap", "paint_fill", "paint_faces", "paint_region",
+            "inset_extrude", "inset", "array", "array_curve", "curve_array", "uv_unwrap", "paint_fill", "paint_faces", "paint_region",
             "paint_wear", "displace_detail", "place_on", "scatter_on", "duplicate", "dup", "merge", "join",
             "mirror", "symmetrize", "conform", "shrinkwrap", "wrap", "conform_group", "measure_gap",
             "contact", "wrap_band", "band", "group_transform", "group_visible", "solo_group",
@@ -199,7 +199,7 @@ fn allowed_actions_for_tool(tool: &str) -> Option<&'static [&'static str]> {
         ]),
         "karv_texture" => Some(&[
             "tex_new", "tex_load", "tex_list", "tex_delete",
-            "tex_bake", "tex_bake_mesh", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
+            "tex_bake", "tex_bake_mesh", "tex_project", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
         ]),
         "karv_lattice" => Some(&["lattice_init", "lattice_move", "lattice_bake", "lattice_clear"]),
         "karv_handles" => Some(&["handles_init", "handle_move", "handles_list", "morph_save", "morph_set", "morph_list"]),
@@ -351,10 +351,10 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["add_part", "import_mesh", "mesh_diagnose", "mesh_repair", "split_islands", "bake_textures", "loft", "extrude", "lathe", "hollow_frame", "gem", "card", "tube", "ribbon", "spike", "mirror_part", "set_material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array", "uv_unwrap", "uv_transform", "paint_fill", "paint_wear", "displace_detail", "place_on", "scatter_on", "duplicate", "merge", "mirror", "symmetrize", "conform", "conform_group", "measure_gap", "contact", "wrap_band", "group_transform", "group_visible", "solo_group", "move_verts", "transform", "delete", "rename", "visible", "shade", "recolor", "subdivide", "decimate", "make_lods", "bake_ao"] },
+                    "action": { "type": "string", "enum": ["add_part", "import_mesh", "mesh_diagnose", "mesh_repair", "split_islands", "bake_textures", "loft", "extrude", "lathe", "hollow_frame", "gem", "card", "tube", "ribbon", "spike", "sweep", "mirror_part", "set_material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array", "array_curve", "uv_unwrap", "uv_transform", "paint_fill", "paint_wear", "displace_detail", "place_on", "scatter_on", "duplicate", "merge", "mirror", "symmetrize", "conform", "conform_group", "measure_gap", "contact", "wrap_band", "group_transform", "group_visible", "solo_group", "move_verts", "transform", "delete", "rename", "visible", "shade", "recolor", "subdivide", "decimate", "make_lods", "bake_ao"] },
                     "part": { "type": "string" },
                     "name": { "type": "string" },
-                    "path": { "type": "string" },
+                    "path": { "oneOf": [{ "type": "string" }, { "type": "array" }] },
                     "target": { "type": "string" },
                     "preset": { "type": "string" },
                     "color": { "type": "string" },
@@ -543,11 +543,11 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["tex_new", "tex_load", "tex_list", "tex_delete", "tex_bake", "tex_bake_mesh", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide"] },
+                    "action": { "type": "string", "enum": ["tex_new", "tex_load", "tex_list", "tex_delete", "tex_bake", "tex_bake_mesh", "tex_project", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide"] },
                     "name": { "type": "string" },
                     "part": { "type": "string" },
                     "path": { "type": "string" },
-                    "dir": { "type": "string" },
+                    "dir": { "oneOf": [{ "type": "string" }, { "type": "array" }] },
                     "out": { "type": "string" }
                 },
                 "required": ["action"]
