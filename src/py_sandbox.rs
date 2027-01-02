@@ -32,9 +32,9 @@ const KARV_CMDS: &[&str] = &[
     "docs", "guide", "schema", "set_prelude", "get_prelude", "new", "exec", "batch",
     "clay_init", "clay_add", "clay_remove", "clay_build",
     "add_part", "loft", "extrude", "lathe", "hollow_frame", "gem", "wrap_band",
-    "tube", "ribbon", "spike", "sweep", "card", "leaf_card", "foliage_card", "mirror_part",
+    "tube", "ribbon", "spike", "sweep", "body", "body_hull", "card", "leaf_card", "foliage_card", "mirror_part",
     "set_material", "material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array", "array_curve",
-    "uv_unwrap", "uv_transform", "paint_wear", "displace_detail", "place_on", "scatter_on",
+    "uv_unwrap", "uv_transform", "paint_wear", "displace_detail", "place_on", "align_part", "align", "scatter_on",
     "tex_new", "tex_load", "tex_list", "tex_delete",
     "tex_transform", "tex_pop_transform", "tex_reset_transform",
     "tex_layer_begin", "tex_layer_end", "tex_clip", "tex_unclip",
@@ -45,10 +45,10 @@ const KARV_CMDS: &[&str] = &[
     "tex_bake", "tex_bake_mesh", "tex_project", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
     "tex_fbm", "tex_voronoi",
     "morph_save", "morph_set", "morph_list",
-    "rig_template", "rig_add_bone", "rig_remove_bone", "rig_list", "rig_transform",
+    "rig_template", "rig_add_bone", "rig_remove_bone", "rig_add_socket", "rig_remove_socket", "rig_list", "rig_transform",
     "rig_bind_part", "rig_auto_bind", "rig_skin_part", "rig_transfer_weights", "rig_set_weights",
     "pose_set", "pose_reset",
-    "anim_create", "anim_keyframe", "anim_preset", "anim_list", "anim_delete", "anim_diagnose", "anim_sheet", "anim_video", "turntable",
+    "anim_create", "anim_keyframe", "anim_ik", "anim_preset", "anim_list", "anim_delete", "anim_diagnose", "anim_sheet", "anim_video", "turntable",
     "conform", "conform_group", "measure_gap", "contact", "sculpt", "paint_fill", "group_transform", "group_visible",
     "solo_group", "move_verts", "duplicate", "merge", "transform", "rename", "visible",
     "shade", "recolor", "mirror", "delete", "list_parts", "subdivide", "decimate", "make_lods", "game_budget",
@@ -241,6 +241,13 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             obj.insert("cmd".into(), json!("sweep"));
             if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
             if let Some(p) = pos.get(1) { obj.entry("path").or_insert_with(|| p.clone()); }
+        }
+        "body" | "body_hull" => {
+            obj.insert("cmd".into(), json!("body"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(pl) = pos.get(1) { obj.entry("plan").or_insert_with(|| pl.clone()); }
+            if let Some(tp) = pos.get(2) { obj.entry("top").or_insert_with(|| tp.clone()); }
+            if let Some(bt) = pos.get(3) { obj.entry("bottom").or_insert_with(|| bt.clone()); }
         }
         "card" | "leaf_card" | "foliage_card" => {
             obj.insert("cmd".into(), json!("card"));
@@ -643,6 +650,11 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             if let Some(t) = pos.get(1) { obj.entry("target").or_insert_with(|| t.clone()); }
             if let Some(pt) = pos.get(2) { obj.entry("point").or_insert_with(|| pt.clone()); }
         }
+        "align_part" | "align" => {
+            obj.insert("cmd".into(), json!("align_part"));
+            if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
+            if let Some(t) = pos.get(1) { obj.entry("target").or_insert_with(|| t.clone()); }
+        }
         "scatter_on" => {
             obj.insert("cmd".into(), json!("scatter_on"));
             if let Some(p) = pos.first() { obj.entry("part").or_insert_with(|| p.clone()); }
@@ -676,6 +688,16 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
         }
         "rig_remove_bone" => {
             obj.insert("cmd".into(), json!("rig_remove_bone"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+        }
+        "rig_add_socket" => {
+            obj.insert("cmd".into(), json!("rig_add_socket"));
+            if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
+            if let Some(b) = pos.get(1) { obj.entry("bone").or_insert_with(|| b.clone()); }
+            if let Some(p) = pos.get(2) { obj.entry("pos").or_insert_with(|| p.clone()); }
+        }
+        "rig_remove_socket" => {
+            obj.insert("cmd".into(), json!("rig_remove_socket"));
             if let Some(n) = pos.first() { obj.entry("name").or_insert_with(|| n.clone()); }
         }
         "rig_list" | "pose_reset" | "anim_list" => {
@@ -747,6 +769,12 @@ fn build_cmd_payload(method: &str, pos: &[Json], kw: &Map<String, Json>) -> Json
             if let Some(t) = pos.get(1) { obj.entry("time").or_insert_with(|| t.clone()); }
             if let Some(b) = pos.get(2) { obj.entry("bone").or_insert_with(|| b.clone()); }
             if let Some(r) = pos.get(3) { obj.entry("rot_deg").or_insert_with(|| r.clone()); }
+        }
+        "anim_ik" => {
+            obj.insert("cmd".into(), json!("anim_ik"));
+            if let Some(c) = pos.first() { obj.entry("clip").or_insert_with(|| c.clone()); }
+            if let Some(t) = pos.get(1) { obj.entry("target").or_insert_with(|| t.clone()); }
+            if let Some(k) = pos.get(2) { obj.entry("keys").or_insert_with(|| k.clone()); }
         }
         "anim_preset" => {
             obj.insert("cmd".into(), json!("anim_preset"));

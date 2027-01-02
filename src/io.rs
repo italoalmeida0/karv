@@ -665,6 +665,7 @@ pub fn export_glb_ex(path: &Path, scene: &SceneData, max_tex_dim: Option<u32>) -
             for i in 0..rig.bones.len() {
                 bone_node_indices.push(base_node + i);
             }
+            let mut used_node_names: std::collections::HashSet<String> = mesh_names.iter().map(|s| (*s).to_string()).collect();
             for (i, b) in rig.bones.iter().enumerate() {
                 let local_t = if let Some(ref pn) = b.parent {
                     if let Some(&pi) = bone_name_to_idx.get(pn.as_str()) {
@@ -676,11 +677,12 @@ pub fn export_glb_ex(path: &Path, scene: &SceneData, max_tex_dim: Option<u32>) -
                 } else {
                     b.head
                 };
-                let node_name = if mesh_names.contains(b.name.as_str()) {
+                let node_name = if used_node_names.contains(&b.name) {
                     format!("bone_{}", b.name)
                 } else {
                     b.name.clone()
                 };
+                used_node_names.insert(node_name.clone());
                 let mut node = serde_json::json!({
                     "name": node_name,
                     "translation": local_t,
@@ -692,6 +694,36 @@ pub fn export_glb_ex(path: &Path, scene: &SceneData, max_tex_dim: Option<u32>) -
                     node["children"] = serde_json::json!(ch_nodes);
                 }
                 nodes_json.push(node);
+            }
+            // Emit named attachment sockets as empty child nodes under their parent bone nodes!
+            for sock in &rig.sockets {
+                if let Some(&pi) = bone_name_to_idx.get(sock.bone.as_str()) {
+                    let s_node_idx = nodes_json.len();
+                    let mut sock_node_name = sock.name.clone();
+                    if used_node_names.contains(&sock_node_name) {
+                        sock_node_name = format!("socket_{}", sock.name);
+                        let mut k = 2usize;
+                        while used_node_names.contains(&sock_node_name) {
+                            sock_node_name = format!("socket_{}_{}", sock.name, k);
+                            k += 1;
+                        }
+                    }
+                    used_node_names.insert(sock_node_name.clone());
+                    let q = crate::rig::Quat::from_euler_xyz_deg(sock.rot_deg).0;
+                    nodes_json.push(serde_json::json!({
+                        "name": sock_node_name,
+                        "translation": sock.offset,
+                        "rotation": q,
+                        "scale": [1.0, 1.0, 1.0],
+                        "extras": { "karvSocket": true },
+                    }));
+                    let parent_node_idx = bone_node_indices[pi];
+                    if let Some(ch) = nodes_json[parent_node_idx].get_mut("children").and_then(|v| v.as_array_mut()) {
+                        ch.push(serde_json::json!(s_node_idx));
+                    } else {
+                        nodes_json[parent_node_idx]["children"] = serde_json::json!([s_node_idx]);
+                    }
+                }
             }
             for &ri in &root_bones {
                 let rn = bone_node_indices[ri];

@@ -4486,3 +4486,198 @@ pub fn build_array_curve_instances(
     }
     Ok(out)
 }
+
+/// Evaluate monotone-cubic (Fritsch-Carlson) or linear 1D silhouette curve `[(s, val), ...]` without overshoot!
+fn eval_silhouette_1d(pts: &[[f32; 2]], s: f32, smooth: bool) -> f32 {
+    let n = pts.len();
+    if n == 0 { return 0.0; }
+    if n == 1 || s <= pts[0][0] { return pts[0][1]; }
+    if s >= pts[n - 1][0] { return pts[n - 1][1]; }
+    // Locate segment [i, i+1]
+    let mut i = 0usize;
+    while i + 2 < n && pts[i + 1][0] < s {
+        i += 1;
+    }
+    let dx = (pts[i + 1][0] - pts[i][0]).max(1e-6);
+    let t = ((s - pts[i][0]) / dx).clamp(0.0, 1.0);
+    if !smooth || n == 2 {
+        return pts[i][1] + (pts[i + 1][1] - pts[i][1]) * t;
+    }
+    // Secant slopes & Fritsch-Carlson monotone tangents (guaranteed never to dip below 0 or invert top/bottom!)
+    let secant = |k: usize| -> f32 {
+        let d = (pts[k + 1][0] - pts[k][0]).max(1e-6);
+        (pts[k + 1][1] - pts[k][1]) / d
+    };
+    let tangent = |k: usize| -> f32 {
+        if k == 0 {
+            secant(0)
+        } else if k + 1 == n {
+            secant(n - 2)
+        } else {
+            let d0 = secant(k - 1);
+            let d1 = secant(k);
+            if d0 * d1 <= 0.0 {
+                0.0
+            } else {
+                2.0 / (1.0 / d0 + 1.0 / d1)
+            }
+        }
+    };
+    let mut m0 = tangent(i);
+    let mut m1 = tangent(i + 1);
+    let dk = secant(i);
+    if dk.abs() < 1e-7 {
+        m0 = 0.0;
+        m1 = 0.0;
+    } else {
+        let a = m0 / dk;
+        let b = m1 / dk;
+        let sq = a * a + b * b;
+        if sq > 9.0 {
+            let tau = 3.0 / sq.sqrt();
+            m0 = tau * a * dk;
+            m1 = tau * b * dk;
+        }
+    }
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    h00 * pts[i][1] + h10 * dx * m0 + h01 * pts[i + 1][1] + h11 * dx * m1
+}
+
+/// Build a smooth watertight 3D solid from 3 orthogonal 2D silhouettes (`plan` width, `top` contour, `bottom` contour)
+/// with superellipse cross-sections (`power=2` organic round, `power=4..8` chamfered hull) and continuous parametric UVs!
+#[allow(clippy::too_many_arguments)]
+pub fn build_body_hull(
+    plan_in: &[[f32; 2]],
+    top_in: &[[f32; 2]],
+    bottom_in: &[[f32; 2]],
+    powers_in: &[[f32; 2]],
+    axis: char,
+    samples: usize,
+    sides: usize,
+    smooth: bool,
+    cap: bool,
+    color: [f32; 3],
+    flat: bool,
+) -> Result<Mesh, String> {
+    let prep = |raw: &[[f32; 2]], label: &str| -> Result<Vec<[f32; 2]>, String> {
+        if raw.is_empty() {
+            return Err(format!("body '{label}' silhouette cannot be empty"));
+        }
+        let mut v = raw.to_vec();
+        v.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+        let mut dedup: Vec<[f32; 2]> = Vec::with_capacity(v.len());
+        for p in v {
+            if let Some(last) = dedup.last_mut() {
+                if (p[0] - last[0]).abs() < 1e-6 {
+                    *last = p;
+                    continue;
+                }
+            }
+            dedup.push(p);
+        }
+        Ok(dedup)
+    };
+    let plan = prep(plan_in, "plan")?;
+    let top = prep(top_in, "top")?;
+    let bottom = prep(bottom_in, "bottom")?;
+    let powers = if powers_in.is_empty() { vec![[0.0, 2.0]] } else { prep(powers_in, "powers")? };
+    if plan.len() < 2 {
+        return Err("body 'plan' requires at least 2 distinct stations along axis".into());
+    }
+    let s_min = plan.first().unwrap()[0];
+    let s_max = plan.last().unwrap()[0];
+    if s_max - s_min < 1e-5 {
+        return Err("body 'plan' stations span zero length".into());
+    }
+
+    let nr = samples.clamp(3, 128);
+    let ns = sides.clamp(4, 64);
+
+    let map_point = |s: f32, u: f32, v: f32| -> Vec3 {
+        // Right-handed mapping so CCW (u, v) ring around +s ALWAYS yields outward positive volume!
+        match axis {
+            'x' | 'X' => Vec3::new(s, v, -u),
+            'y' | 'Y' => Vec3::new(u, s, -v),
+            _ => Vec3::new(u, v, s),
+        }
+    };
+
+    let mut mesh = Mesh::new();
+    mesh.flat_shading = flat;
+    mesh.uv_periodic_u = true;
+    mesh.uv_periodic_v = false;
+
+    let mut ring_radii: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(nr);
+    for r in 0..nr {
+        let t = r as f32 / (nr - 1) as f32;
+        let s = s_min + (s_max - s_min) * t;
+        let hw = (eval_silhouette_1d(&plan, s, smooth) * 0.5).max(0.0);
+        let yt = eval_silhouette_1d(&top, s, smooth);
+        let yb = eval_silhouette_1d(&bottom, s, smooth);
+        let (lo, hi) = if yt >= yb { (yb, yt) } else { (yt, yb) };
+        let cy = (lo + hi) * 0.5;
+        let hh = ((hi - lo) * 0.5).max(0.0);
+        ring_radii.push((s, hw, hh, cy));
+
+        // Keep tiny non-zero ring floor at pointed tips so every quad stays non-degenerate & watertight!
+        let hw_eff = hw.max(1e-4);
+        let hh_eff = hh.max(1e-4);
+        let p = eval_silhouette_1d(&powers, s, smooth).clamp(0.4, 16.0);
+        let exp = 2.0 / p;
+        for c in 0..ns {
+            let theta = (c as f32 / ns as f32) * std::f32::consts::TAU;
+            let (st, ct) = theta.sin_cos();
+            let u = ct.signum() * ct.abs().powf(exp) * hw_eff;
+            let v = st.signum() * st.abs().powf(exp) * hh_eff + cy;
+            mesh.positions.push(map_point(s, u, v));
+            mesh.colors.push(color);
+            mesh.uvs.push([c as f32 / ns as f32, t]);
+        }
+    }
+
+    for r in 0..(nr - 1) {
+        let r0 = r * ns;
+        let r1 = (r + 1) * ns;
+        for c in 0..ns {
+            let c1 = (c + 1) % ns;
+            let a = (r0 + c) as u32;
+            let b = (r0 + c1) as u32;
+            let d = (r1 + c1) as u32;
+            let e = (r1 + c) as u32;
+            mesh.indices.push([a, b, d]);
+            mesh.indices.push([a, d, e]);
+        }
+    }
+
+    if cap {
+        // Start cap (-axis)
+        let (s0, _, _, cy0) = ring_radii[0];
+        let cs = mesh.positions.len() as u32;
+        mesh.positions.push(map_point(s0, 0.0, cy0));
+        mesh.colors.push(color);
+        mesh.uvs.push([0.5, 0.0]);
+        for c in 0..ns {
+            let c1 = (c + 1) % ns;
+            mesh.indices.push([cs, c1 as u32, c as u32]);
+        }
+        // End cap (+axis)
+        let (s1, _, _, cy1) = ring_radii[nr - 1];
+        let base_last = (nr - 1) * ns;
+        let ce = mesh.positions.len() as u32;
+        mesh.positions.push(map_point(s1, 0.0, cy1));
+        mesh.colors.push(color);
+        mesh.uvs.push([0.5, 1.0]);
+        for c in 0..ns {
+            let c1 = (c + 1) % ns;
+            mesh.indices.push([ce, (base_last + c) as u32, (base_last + c1) as u32]);
+        }
+    }
+
+    mesh.compute_normals();
+    Ok(mesh)
+}

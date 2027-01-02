@@ -40,6 +40,54 @@ impl Quat {
         }
     }
 
+    #[inline]
+    pub fn conj(self) -> Self {
+        Self([-self.0[0], -self.0[1], -self.0[2], self.0[3]])
+    }
+
+    pub fn from_axis_angle(axis: Vec3, rad: f32) -> Self {
+        let a = axis.norm_or(Vec3::Y);
+        let (s, c) = (rad * 0.5).sin_cos();
+        Self([a.x * s, a.y * s, a.z * s, c]).norm()
+    }
+
+    pub fn from_to_rotation(from: Vec3, to: Vec3) -> Self {
+        let f = from.norm_or(Vec3::Y);
+        let t = to.norm_or(Vec3::Y);
+        let d = f.dot(t).clamp(-1.0, 1.0);
+        if d > 0.999999 {
+            return Self::IDENTITY;
+        }
+        if d < -0.999999 {
+            let ortho = if f.x.abs() < 0.8 { Vec3::X } else { Vec3::Z };
+            let ax = f.cross(ortho).norm_or(Vec3::Y);
+            return Self([ax.x, ax.y, ax.z, 0.0]);
+        }
+        let c = f.cross(t);
+        Self([c.x, c.y, c.z, 1.0 + d]).norm()
+    }
+
+    /// Exact inverse of `from_euler_xyz_deg` (`q = qz * qy * qx`).
+    pub fn to_euler_xyz_deg(self) -> [f32; 3] {
+        let [qx, qy, qz, qw] = self.norm().0;
+        let r00 = 1.0 - 2.0 * (qy * qy + qz * qz);
+        let r10 = 2.0 * (qx * qy + qw * qz);
+        let r20 = 2.0 * (qx * qz - qw * qy);
+        let r21 = 2.0 * (qy * qz + qw * qx);
+        let r22 = 1.0 - 2.0 * (qx * qx + qy * qy);
+        let sin_y = (-r20).clamp(-1.0, 1.0);
+        let y = sin_y.asin();
+        let cos_y = (1.0 - sin_y * sin_y).max(0.0).sqrt();
+        let (x, z) = if cos_y > 1e-5 {
+            (r21.atan2(r22), r10.atan2(r00))
+        } else {
+            let r01 = 2.0 * (qx * qy - qw * qz);
+            let r11 = 1.0 - 2.0 * (qx * qx + qz * qz);
+            (0.0, (-r01).atan2(r11))
+        };
+        [x.to_degrees(), y.to_degrees(), z.to_degrees()]
+    }
+
     pub fn mul(self, r: Self) -> Self {
         let [ax, ay, az, aw] = self.0;
         let [bx, by, bz, bw] = r.0;
@@ -957,6 +1005,7 @@ pub fn build_rig_template(
         bones,
         part_bindings: BTreeMap::new(),
         floating_parts: disconnected_parts,
+        sockets: Vec::new(),
     }
 }
 
@@ -1070,11 +1119,23 @@ pub fn detect_orientation_warning(scene: &SceneData, rig: &RigData) -> Option<St
 
 /// Apply a rigid/scale/rotation transform to every bone in `rig` around `pivot` (matching `group_transform`!).
 pub fn transform_rig(rig: &mut RigData, pivot: Vec3, translate: Vec3, rotate_deg: Vec3, scale: Vec3) {
+    let old_heads: HashMap<String, Vec3> = rig.bones.iter().map(|b| (b.name.clone(), Vec3::from_arr(b.head))).collect();
     for b in &mut rig.bones {
         let h = (Vec3::from_arr(b.head) - pivot).mul_comp(scale).rotate_euler_deg(rotate_deg) + pivot + translate;
         let t = (Vec3::from_arr(b.tail) - pivot).mul_comp(scale).rotate_euler_deg(rotate_deg) + pivot + translate;
         b.head = h.to_arr();
         b.tail = t.to_arr();
+    }
+    let new_heads: HashMap<String, Vec3> = rig.bones.iter().map(|b| (b.name.clone(), Vec3::from_arr(b.head))).collect();
+    let dq = Quat::from_euler_xyz_deg(rotate_deg.to_arr());
+    for s in &mut rig.sockets {
+        if let (Some(&oh), Some(&nh)) = (old_heads.get(&s.bone), new_heads.get(&s.bone)) {
+            let old_w = oh + Vec3::from_arr(s.offset);
+            let new_w = (old_w - pivot).mul_comp(scale).rotate_euler_deg(rotate_deg) + pivot + translate;
+            s.offset = (new_w - nh).to_arr();
+        }
+        let sq = Quat::from_euler_xyz_deg(s.rot_deg);
+        s.rot_deg = dq.mul(sq).norm().to_euler_xyz_deg();
     }
 }
 
@@ -2588,11 +2649,19 @@ pub fn evaluate_posed_scene(scene: &SceneData, pose: &BTreeMap<String, BonePose>
             }
         }
     }
-    // Sync posed bone world endpoints so skeleton overlays track animated limbs accurately without double-deforming!
+    // Sync posed bone world endpoints & sockets so skeleton overlays track animated limbs accurately without double-deforming!
     if let Some(ref mut prig) = posed.rig {
         for (i, b) in prig.bones.iter_mut().enumerate() {
             b.head = xforms[i].world_head.to_arr();
             b.tail = xforms[i].world_tail.to_arr();
+        }
+        for s in &mut prig.sockets {
+            if let Some(&bi) = idx_map.get(s.bone.as_str()) {
+                let xf = xforms[bi];
+                let off = Vec3::from_arr(s.offset).mul_comp(xf.world_scale);
+                s.offset = xf.delta_rot.rot_vec(off).to_arr();
+                s.rot_deg = xf.delta_rot.mul(Quat::from_euler_xyz_deg(s.rot_deg)).norm().to_euler_xyz_deg();
+            }
         }
     }
     posed.active_pose.clear();
@@ -3870,4 +3939,430 @@ pub fn render_anim_sheet(
         "diagnostics": diags,
     });
     Ok((png, meta))
+}
+
+/// Target keyframe for analytic 2-bone Inverse Kinematics (`anim_ik`).
+#[derive(Clone, Debug)]
+pub struct IkTargetKey {
+    pub time: f32,
+    pub target: Vec3,
+    pub weight: f32,
+    pub end_rot_deg: Option<[f32; 3]>,
+}
+
+/// Resolved 2-bone IK chain (`upper -> lower -> optional end_bone + local offset`).
+struct IkChain {
+    upper_idx: usize,
+    lower_idx: usize,
+    end_idx: Option<usize>,
+    eff_local_offset: Vec3,
+    default_pole_rest: Vec3,
+}
+
+fn resolve_ik_chain(rig: &RigData, target_name: &str, use_tail: bool) -> Result<IkChain, String> {
+    let idx_map: HashMap<&str, usize> = rig.bones.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let infer_pole = |lower_name: &str, v1: Vec3, v2: Vec3| -> Vec3 {
+        let total = v1 + v2;
+        let tl2 = total.len_sq();
+        if tl2 > 1e-6 {
+            let proj = total * (v1.dot(total) / tl2);
+            let bend = v1 - proj;
+            if bend.len() > 0.015 * (v1.len() + v2.len()) {
+                return bend.norm();
+            }
+        }
+        let toks = extract_word_tokens(lower_name);
+        if toks.iter().any(|t| matches!(t.as_str(), "forearm" | "elbow" | "arm" | "wrist" | "hand")) {
+            // Down-and-back natural elbow pole: avoids the anti-parallel singularity when reaching straight forward (+Z)!
+            Vec3::new(0.0, -0.35, -0.94).norm()
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        }
+    };
+
+    // 1) Check sockets first (allows targeting e.g. "socket_hand_R" directly!)
+    if let Some(sock) = rig.sockets.iter().find(|s| s.name == target_name) {
+        let host_idx = *idx_map.get(sock.bone.as_str()).ok_or_else(|| format!("socket '{}' references missing bone '{}'", sock.name, sock.bone))?;
+        let host_p = rig.bones[host_idx].parent.as_deref().and_then(|pn| idx_map.get(pn).copied());
+        let host_gp = host_p.and_then(|pi| rig.bones[pi].parent.as_deref().and_then(|pn| idx_map.get(pn).copied()));
+        if let (Some(lower_idx), Some(upper_idx)) = (host_p, host_gp) {
+            let v1 = Vec3::from_arr(rig.bones[lower_idx].head) - Vec3::from_arr(rig.bones[upper_idx].head);
+            let v2 = Vec3::from_arr(rig.bones[host_idx].head) - Vec3::from_arr(rig.bones[lower_idx].head);
+            let pole = infer_pole(&rig.bones[lower_idx].name, v1, v2);
+            return Ok(IkChain {
+                upper_idx,
+                lower_idx,
+                end_idx: Some(host_idx),
+                eff_local_offset: Vec3::from_arr(sock.offset),
+                default_pole_rest: pole,
+            });
+        } else if let Some(upper_idx) = host_p {
+            let lower_idx = host_idx;
+            let v1 = Vec3::from_arr(rig.bones[lower_idx].head) - Vec3::from_arr(rig.bones[upper_idx].head);
+            let v2 = Vec3::from_arr(sock.offset);
+            let pole = infer_pole(&rig.bones[lower_idx].name, v1, v2);
+            return Ok(IkChain {
+                upper_idx,
+                lower_idx,
+                end_idx: None,
+                eff_local_offset: Vec3::from_arr(sock.offset),
+                default_pole_rest: pole,
+            });
+        }
+        return Err(format!("socket '{}' bone '{}' needs at least 1 parent bone for 2-bone IK", sock.name, sock.bone));
+    }
+
+    // 2) Otherwise resolve as a bone name
+    let bi = *idx_map.get(target_name).ok_or_else(|| format!("IK target bone or socket '{target_name}' not found in rig"))?;
+    let par = rig.bones[bi].parent.as_deref().and_then(|pn| idx_map.get(pn).copied());
+    let gpar = par.and_then(|pi| rig.bones[pi].parent.as_deref().and_then(|pn| idx_map.get(pn).copied()));
+    if !use_tail {
+        if let (Some(lower_idx), Some(upper_idx)) = (par, gpar) {
+            let v1 = Vec3::from_arr(rig.bones[lower_idx].head) - Vec3::from_arr(rig.bones[upper_idx].head);
+            let v2 = Vec3::from_arr(rig.bones[bi].head) - Vec3::from_arr(rig.bones[lower_idx].head);
+            let pole = infer_pole(&rig.bones[lower_idx].name, v1, v2);
+            return Ok(IkChain {
+                upper_idx,
+                lower_idx,
+                end_idx: Some(bi),
+                eff_local_offset: Vec3::ZERO,
+                default_pole_rest: pole,
+            });
+        }
+    }
+    if let Some(upper_idx) = par {
+        let lower_idx = bi;
+        let v1 = Vec3::from_arr(rig.bones[lower_idx].head) - Vec3::from_arr(rig.bones[upper_idx].head);
+        let v2 = Vec3::from_arr(rig.bones[lower_idx].tail) - Vec3::from_arr(rig.bones[lower_idx].head);
+        let pole = infer_pole(&rig.bones[lower_idx].name, v1, v2);
+        return Ok(IkChain {
+            upper_idx,
+            lower_idx,
+            end_idx: None,
+            eff_local_offset: v2,
+            default_pole_rest: pole,
+        });
+    }
+    Err(format!("bone '{target_name}' has no parent chain for 2-bone IK (pass a hand, foot, forearm, shin, or socket)"))
+}
+
+/// Solve exact analytic 2-bone Law-of-Cosines IK for a single pose, returning local Euler `rot_deg`
+/// updates for `(upper, lower, optional end_bone)` and the residual reach error in meters.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_two_bone_ik_single(
+    rig: &RigData,
+    base_pose: &BTreeMap<String, BonePose>,
+    target_name: &str,
+    target_world: Vec3,
+    pole_world: Option<Vec3>,
+    keep_end_orient: bool,
+    end_rot_deg: Option<[f32; 3]>,
+    weight: f32,
+    use_tail: bool,
+) -> Result<(Vec<(String, [f32; 3])>, f32), String> {
+    let chain = resolve_ik_chain(rig, target_name, use_tail)?;
+    let idx_map: HashMap<&str, usize> = rig.bones.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let b_upper = &rig.bones[chain.upper_idx];
+    let b_lower = &rig.bones[chain.lower_idx];
+
+    // Evaluate parent chain pose cleanly (ignoring previous upper/lower rotations so parent hips/spine motion stays exact!)
+    let mut parent_pose = base_pose.clone();
+    parent_pose.remove(&b_upper.name);
+    parent_pose.remove(&b_lower.name);
+    if let Some(ei) = chain.end_idx {
+        parent_pose.remove(&rig.bones[ei].name);
+    }
+    let xforms = compute_bone_transforms(rig, &parent_pose);
+    let par_idx = b_upper.parent.as_deref().and_then(|pn| idx_map.get(pn).copied());
+    let q_par = par_idx.map(|pi| xforms[pi].delta_rot).unwrap_or(Quat::IDENTITY);
+    let par_scale = par_idx.map(|pi| xforms[pi].world_scale).unwrap_or(Vec3::ONE);
+
+    // Respect local translation & scale on upper, lower, and optional end bone if already keyed
+    let upper_bp = base_pose.get(&b_upper.name);
+    let upper_local_pos = upper_bp.map(|p| Vec3::from_arr(p.pos)).unwrap_or(Vec3::ZERO);
+    let upper_local_scale = upper_bp.map(|p| Vec3::from_arr(p.scale)).unwrap_or(Vec3::ONE);
+    let upper_scale = par_scale.mul_comp(upper_local_scale);
+    let a_world = xforms[chain.upper_idx].world_head
+        + q_par.rot_vec(upper_local_pos.mul_comp(par_scale));
+
+    let lower_bp = base_pose.get(&b_lower.name);
+    let lower_local_pos = lower_bp.map(|p| Vec3::from_arr(p.pos)).unwrap_or(Vec3::ZERO);
+    let lower_local_scale = lower_bp.map(|p| Vec3::from_arr(p.scale)).unwrap_or(Vec3::ONE);
+    let lower_scale = upper_scale.mul_comp(lower_local_scale);
+
+    let v1_sc = (Vec3::from_arr(b_lower.head) - Vec3::from_arr(b_upper.head) + lower_local_pos).mul_comp(upper_scale);
+    let lock_end = chain.end_idx.is_some() && (keep_end_orient || end_rot_deg.is_some());
+    let q_end_world_target = if lock_end {
+        Quat::from_euler_xyz_deg(end_rot_deg.unwrap_or([0.0, 0.0, 0.0]))
+    } else {
+        Quat::IDENTITY
+    };
+    let (v2_sc, eff_target) = if let Some(ei) = chain.end_idx {
+        let end_bp = base_pose.get(&rig.bones[ei].name);
+        let end_local_pos = end_bp.map(|p| Vec3::from_arr(p.pos)).unwrap_or(Vec3::ZERO);
+        let end_local_scale = end_bp.map(|p| Vec3::from_arr(p.scale)).unwrap_or(Vec3::ONE);
+        let end_scale = lower_scale.mul_comp(end_local_scale);
+        let end_head_rel = (Vec3::from_arr(rig.bones[ei].head) - Vec3::from_arr(b_lower.head) + end_local_pos).mul_comp(lower_scale);
+        let eff_off_sc = chain.eff_local_offset.mul_comp(end_scale);
+        if lock_end {
+            let off_w = q_end_world_target.rot_vec(eff_off_sc);
+            (end_head_rel, target_world - off_w)
+        } else {
+            let q_e_fk = end_bp
+                .map(|p| p.rot_quat.map(Quat).unwrap_or_else(|| Quat::from_euler_xyz_deg(p.rot_deg)))
+                .unwrap_or(Quat::IDENTITY);
+            (end_head_rel + q_e_fk.rot_vec(eff_off_sc), target_world)
+        }
+    } else {
+        (chain.eff_local_offset.mul_comp(lower_scale), target_world)
+    };
+
+    let l1 = v1_sc.len();
+    let l2 = v2_sc.len();
+    if l1 < 1e-5 || l2 < 1e-5 {
+        return Err(format!("degenerate zero-length IK bone segment ({:.4}m, {:.4}m)", l1, l2));
+    }
+
+    let to_t = eff_target - a_world;
+    let d_raw = to_t.len();
+    let d_min = (l1 - l2).abs() + 1e-4;
+    let d_max = (l1 + l2) - 1e-4;
+    let d = d_raw.clamp(d_min, d_max.max(d_min));
+    let reach_err = (d_raw - d).abs();
+    let dir = if d_raw > 1e-6 { to_t * (1.0 / d_raw) } else { q_par.rot_vec(v1_sc).norm_or(Vec3::new(0.0, -1.0, 0.0)) };
+
+    // Law of Cosines for angle at upper joint A
+    let cos_a = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
+    let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+
+    let pole_dir = if let Some(pw) = pole_world {
+        pw - a_world
+    } else {
+        q_par.rot_vec(chain.default_pole_rest)
+    };
+    let pole_perp = pole_dir - dir * pole_dir.dot(dir);
+    let bend_dir = if pole_perp.len_sq() > 1e-6 {
+        pole_perp.norm()
+    } else {
+        let fb = if dir.z.abs() < 0.85 { Vec3::Z } else { Vec3::X };
+        (fb - dir * fb.dot(dir)).norm_or(Vec3::Z)
+    };
+
+    let b_world = a_world + dir * (l1 * cos_a) + bend_dir * (l1 * sin_a);
+    let c_world = a_world + dir * d;
+
+    // 1) Upper bone world rotation (swing + pole-plane twist alignment so knees/elbows never twist sideways!)
+    let u_cur = q_par.rot_vec(v1_sc).norm_or(Vec3::Y);
+    let u_des = (b_world - a_world).norm_or(u_cur);
+    let q_u_prelim = Quat::from_to_rotation(u_cur, u_des).mul(q_par).norm();
+
+    let v1_dir = v1_sc.norm_or(Vec3::Y);
+    let mut ref_bend_rest = chain.default_pole_rest - v1_dir * chain.default_pole_rest.dot(v1_dir);
+    if ref_bend_rest.len_sq() < 1e-6 {
+        let fb = if v1_dir.z.abs() < 0.85 { Vec3::Z } else { Vec3::X };
+        ref_bend_rest = fb - v1_dir * fb.dot(v1_dir);
+    }
+    ref_bend_rest = ref_bend_rest.norm_or(Vec3::Z);
+    let cur_bend = q_u_prelim.rot_vec(ref_bend_rest);
+    let p_cur = cur_bend - u_des * cur_bend.dot(u_des);
+    // Exact unit vector in the IK plane perpendicular to u_des, continuous across cos_a == 0 (no 180° flip when l2 > l1!)
+    let p_des = bend_dir * cos_a - dir * sin_a;
+    let q_u_world = if p_cur.len_sq() > 1e-6 && p_des.len_sq() > 1e-6 {
+        let pc = p_cur.norm();
+        let pd = p_des.norm();
+        let tw = u_des.dot(pc.cross(pd)).atan2(pc.dot(pd).clamp(-1.0, 1.0));
+        Quat::from_axis_angle(u_des, tw).mul(q_u_prelim).norm()
+    } else {
+        q_u_prelim
+    };
+    let mut q_u_local = q_par.conj().mul(q_u_world).norm();
+
+    // 2) Lower bone world rotation
+    let l_cur = q_u_world.rot_vec(v2_sc).norm_or(Vec3::Y);
+    let l_des = (c_world - b_world).norm_or(l_cur);
+    let q_l_world = Quat::from_to_rotation(l_cur, l_des).mul(q_u_world).norm();
+    let mut q_l_local = q_u_world.conj().mul(q_l_world).norm();
+
+    // Optional blend weight toward existing FK pose
+    let w = weight.clamp(0.0, 1.0);
+    if w < 0.9999 {
+        let fk_u = base_pose.get(&b_upper.name)
+            .map(|p| p.rot_quat.map(Quat).unwrap_or_else(|| Quat::from_euler_xyz_deg(p.rot_deg)))
+            .unwrap_or(Quat::IDENTITY);
+        let fk_l = base_pose.get(&b_lower.name)
+            .map(|p| p.rot_quat.map(Quat).unwrap_or_else(|| Quat::from_euler_xyz_deg(p.rot_deg)))
+            .unwrap_or(Quat::IDENTITY);
+        q_u_local = fk_u.slerp(q_u_local, w);
+        q_l_local = fk_l.slerp(q_l_local, w);
+    }
+
+    let mut updates = vec![
+        (b_upper.name.clone(), q_u_local.to_euler_xyz_deg()),
+        (b_lower.name.clone(), q_l_local.to_euler_xyz_deg()),
+    ];
+
+    if let Some(ei) = chain.end_idx {
+        if lock_end {
+            let eff_l_world = q_par.mul(q_u_local).mul(q_l_local).norm();
+            let mut q_e_local = eff_l_world.conj().mul(q_end_world_target).norm();
+            if w < 0.9999 {
+                let fk_e = base_pose.get(&rig.bones[ei].name)
+                    .map(|p| p.rot_quat.map(Quat).unwrap_or_else(|| Quat::from_euler_xyz_deg(p.rot_deg)))
+                    .unwrap_or(Quat::IDENTITY);
+                q_e_local = fk_e.slerp(q_e_local, w);
+            }
+            updates.push((rig.bones[ei].name.clone(), q_e_local.to_euler_xyz_deg()));
+        }
+    }
+
+    Ok((updates, reach_err))
+}
+
+/// Bake a trajectory of 2-bone IK target keys (`[[t, x, y, z], ...]`) directly into `clip.keyframes`!
+#[allow(clippy::too_many_arguments)]
+pub fn bake_anim_ik_clip(
+    rig: &RigData,
+    clip: &mut AnimClip,
+    target_name: &str,
+    keys: &[IkTargetKey],
+    pole_world: Option<Vec3>,
+    keep_end_orient: bool,
+    ease_smooth: bool,
+    samples_opt: Option<usize>,
+    use_tail: bool,
+) -> Result<Value, String> {
+    if keys.is_empty() {
+        return Err("anim_ik requires at least 1 target key".into());
+    }
+    // Validate chain & sort keys by time upfront
+    let chain = resolve_ik_chain(rig, target_name, use_tail)?;
+    let mut skeys = keys.to_vec();
+    skeys.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+
+    let t0 = skeys.first().unwrap().time;
+    let t1 = skeys.last().unwrap().time;
+    let mut sample_times: Vec<f32> = Vec::new();
+    if (t1 - t0).abs() < 1e-5 {
+        sample_times.push(t0);
+    } else {
+        let fps = clip.fps.clamp(4.0, 60.0);
+        let default_n = (((t1 - t0) * fps).ceil() as usize + 1).clamp(2, 240);
+        let n = samples_opt.unwrap_or(default_n).clamp(2, 240);
+        for i in 0..n {
+            sample_times.push(t0 + (t1 - t0) * (i as f32 / (n - 1) as f32));
+        }
+        // Always include exact authored key times so peaks/contacts never get skipped
+        for k in &skeys {
+            if !sample_times.iter().any(|&st| (st - k.time).abs() < 1e-4) {
+                sample_times.push(k.time);
+            }
+        }
+        sample_times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    let eval_key = |t: f32| -> (Vec3, f32, Option<[f32; 3]>) {
+        if skeys.len() == 1 || t <= skeys[0].time {
+            let k = &skeys[0];
+            return (k.target, k.weight, k.end_rot_deg);
+        }
+        let last = skeys.last().unwrap();
+        if t >= last.time {
+            return (last.target, last.weight, last.end_rot_deg);
+        }
+        for i in 0..(skeys.len() - 1) {
+            let a = &skeys[i];
+            let b = &skeys[i + 1];
+            if t >= a.time && t <= b.time {
+                let dt = (b.time - a.time).max(1e-6);
+                let mut u = ((t - a.time) / dt).clamp(0.0, 1.0);
+                if ease_smooth {
+                    u = u * u * (3.0 - 2.0 * u);
+                }
+                let p = a.target + (b.target - a.target) * u;
+                let w = a.weight + (b.weight - a.weight) * u;
+                let er = match (a.end_rot_deg, b.end_rot_deg) {
+                    (Some(ra), Some(rb)) => Some(Quat::from_euler_xyz_deg(ra).slerp(Quat::from_euler_xyz_deg(rb), u).to_euler_xyz_deg()),
+                    (Some(ra), None) => Some(ra),
+                    (None, Some(rb)) => Some(rb),
+                    (None, None) => None,
+                };
+                return (p, w, er);
+            }
+        }
+        (last.target, last.weight, last.end_rot_deg)
+    };
+
+    // Determine affected IK bones upfront so optional end_bone FK tracks are preserved on unlocked spans
+    let mut affected_bones = vec![rig.bones[chain.upper_idx].name.clone(), rig.bones[chain.lower_idx].name.clone()];
+    let end_bone_tracked = chain.end_idx.and_then(|ei| {
+        if keep_end_orient || skeys.iter().any(|k| k.end_rot_deg.is_some()) {
+            Some(rig.bones[ei].name.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(ref ebn) = end_bone_tracked {
+        affected_bones.push(ebn.clone());
+    }
+
+    // Snapshot original clip keyframes before baking so parent chain samples remain completely deterministic
+    let orig_clip = clip.clone();
+    let mut new_kfs: Vec<Keyframe> = Vec::with_capacity(sample_times.len() * 3);
+    let mut max_reach_err = 0.0f32;
+
+    for &t in &sample_times {
+        // For looping clips, evaluate the left-hand limit at t == duration instead of wrapping back to t == 0
+        let sample_t = if orig_clip.looping && orig_clip.duration > 1e-4 && (t - orig_clip.duration).abs() < 1e-4 {
+            (orig_clip.duration - 1e-5).max(0.0)
+        } else {
+            t
+        };
+        let base_pose = sample_clip_pose(&orig_clip, sample_t);
+        let (target_p, w, end_rot) = eval_key(t);
+        let (updates, reach_err) = solve_two_bone_ik_single(
+            rig, &base_pose, target_name, target_p, pole_world, keep_end_orient, end_rot, w, use_tail,
+        )?;
+        max_reach_err = max_reach_err.max(reach_err);
+        let mut wrote_end = false;
+        for (bname, rot_deg) in updates {
+            if end_bone_tracked.as_deref() == Some(bname.as_str()) {
+                wrote_end = true;
+            }
+            let orig_bp = base_pose.get(&bname);
+            let pos = orig_bp.and_then(|p| if p.pos.iter().any(|&v| v.abs() > 1e-6) { Some(p.pos) } else { None });
+            let scale = orig_bp.and_then(|p| if p.scale.iter().any(|&v| (v - 1.0).abs() > 1e-5) { Some(p.scale) } else { None });
+            new_kfs.push(Keyframe { time: t, bone: bname, rot_deg, pos, scale });
+        }
+        // Preserve pre-existing FK pose for end_bone at samples where IK did not override end_bone
+        if let Some(ref ebn) = end_bone_tracked {
+            if !wrote_end {
+                if let Some(orig_bp) = base_pose.get(ebn) {
+                    let rot_deg = orig_bp.rot_quat.map(|q| Quat(q).to_euler_xyz_deg()).unwrap_or(orig_bp.rot_deg);
+                    let pos = if orig_bp.pos.iter().any(|&v| v.abs() > 1e-6) { Some(orig_bp.pos) } else { None };
+                    let scale = if orig_bp.scale.iter().any(|&v| (v - 1.0).abs() > 1e-5) { Some(orig_bp.scale) } else { None };
+                    new_kfs.push(Keyframe { time: t, bone: ebn.clone(), rot_deg, pos, scale });
+                } else {
+                    new_kfs.push(Keyframe { time: t, bone: ebn.clone(), rot_deg: [0.0; 3], pos: None, scale: None });
+                }
+            }
+        }
+    }
+
+    // Clear old keyframes on affected IK bones inside [t0..t1] and insert clean solved track
+    clip.keyframes.retain(|kf| {
+        !(affected_bones.contains(&kf.bone) && kf.time >= t0 - 1e-4 && kf.time <= t1 + 1e-4)
+    });
+    let added = new_kfs.len();
+    clip.keyframes.extend(new_kfs);
+
+    Ok(json!({
+        "ok": true,
+        "cmd": "anim_ik",
+        "clip": clip.name,
+        "target": target_name,
+        "bones": affected_bones,
+        "samples": sample_times.len(),
+        "keyframes_written": added,
+        "max_reach_error_m": (max_reach_err * 10000.0).round() / 10000.0,
+    }))
 }

@@ -2223,4 +2223,276 @@ mod tests {
         assert!((imp_part.material.anisotropy - 0.72).abs() < 0.02, "KHR_materials_anisotropy strength must round-trip (got {})", imp_part.material.anisotropy);
         assert!((imp_part.material.anisotropy_rotation - 35.0).abs() < 1.0, "KHR_materials_anisotropy rotation must round-trip (got {})", imp_part.material.anisotropy_rotation);
     }
+
+    #[test]
+    fn test_sockets_anim_ik_body_hull_and_align_part() {
+        let mut st = test_state("clay_inspired_suite");
+
+        // 0) Quat <-> Euler exact inverse check (including arbitrary angles & gimbal lock +-90 deg Y)
+        for deg in [
+            [35.0f32, -22.0, 64.0],
+            [-110.0, 48.0, -75.0],
+            [0.0, 90.0, 35.0],
+            [20.0, -90.0, -40.0],
+        ] {
+            let q0 = rig::Quat::from_euler_xyz_deg(deg);
+            let e = q0.to_euler_xyz_deg();
+            let q1 = rig::Quat::from_euler_xyz_deg(e);
+            for tv in [math::Vec3::X, math::Vec3::Y, math::Vec3::Z] {
+                assert!(q0.rot_vec(tv).dist(q1.rot_vec(tv)) < 1e-4, "Euler round-trip mismatch for {deg:?} -> {e:?}");
+            }
+        }
+
+        // 1) `body`: 3-silhouette watertight superellipse hulls along Z, X, and Y axes!
+        for (bname, ax) in [("boat_z", "z"), ("hull_x", "x"), ("torso_y", "y")] {
+            let r = engine::execute(&mut st, &json!({
+                "cmd": "body", "name": bname, "axis": ax,
+                "plan": [[-1.0, 0.0], [-0.5, 0.72], [0.2, 0.86], [0.8, 0.44], [1.0, 0.0]],
+                "top": [[-1.0, 0.42], [0.0, 0.34], [1.0, 0.50]],
+                "bottom": [[-1.0, 0.16], [0.0, 0.0], [1.0, 0.22]],
+                "power": 3.4, "samples": 20, "sides": 16, "color": "#8b5e3c"
+            })).unwrap();
+            assert_eq!(r.json["ok"], json!(true));
+            let diag = engine::execute(&mut st, &json!({ "cmd": "mesh_diagnose", "part": bname })).unwrap();
+            assert_eq!(diag.json["boundary_edges"].as_u64().unwrap(), 0, "body '{bname}' must be watertight (0 boundary edges)");
+            assert!(diag.json["signed_volume"].as_f64().unwrap() > 0.05, "body '{bname}' must have positive outward volume (got {})", diag.json["signed_volume"]);
+            assert_eq!(st.scene.parts[bname].mesh.uvs.len(), st.scene.parts[bname].mesh.positions.len());
+        }
+
+        // 2) `align_part`: exact face snapping, match_center, offset, grounding & lock guard!
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "align_test" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "table", "shape": "box", "size": [1.6, 0.82, 0.9], "pos": [0.5, 0.41, -0.3]
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "barrel", "shape": "cylinder", "r_bot": 0.2, "r_top": 0.2, "height": 0.6, "pos": [0.2, 2.5, 0.1]
+        })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "align_part", "part": "barrel", "target": "table", "my": "bottom", "to": "top"
+        })).unwrap();
+        let bb_b = st.scene.parts["barrel"].mesh.bbox();
+        assert!((bb_b.min.y - 0.82).abs() < 1e-4, "barrel bottom must sit flush on table top 0.82 (got {})", bb_b.min.y);
+        assert!((bb_b.center().x - 0.2).abs() < 1e-4, "without match_center, barrel X must stay at 0.2");
+
+        engine::execute(&mut st, &json!({
+            "cmd": "align_part", "part": "barrel", "target": "table", "my": "bottom", "match_center": true, "offset": 0.02
+        })).unwrap();
+        let bb_b2 = st.scene.parts["barrel"].mesh.bbox();
+        assert!((bb_b2.min.y - 0.84).abs() < 1e-4, "offset=0.02 must lift barrel to 0.84 (got {})", bb_b2.min.y);
+        assert!((bb_b2.center().x - 0.5).abs() < 1e-4 && (bb_b2.center().z + 0.3).abs() < 1e-4, "match_center must center X/Z onto table");
+
+        engine::execute(&mut st, &json!({ "cmd": "align_part", "part": "barrel", "target": "ground" })).unwrap();
+        assert!(st.scene.parts["barrel"].mesh.bbox().min.y.abs() < 1e-4, "ground alignment must put min.y == 0.0");
+        engine::execute(&mut st, &json!({ "cmd": "lock_part", "part": "barrel", "locked": true })).unwrap();
+        assert!(engine::execute(&mut st, &json!({ "cmd": "align_part", "part": "barrel", "target": "table" })).is_err());
+
+        // 3) `rig_add_socket` + GLB export/import round-trip + skeleton overlay + `anim_ik` (foot lock + socket reach)!
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "ik_socket_test" })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "add_part", "name": "body", "shape": "cylinder", "r_bot": 0.2, "r_top": 0.2, "height": 1.75, "pos": [0.0, 0.875, 0.0]
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_template", "preset": "humanoid", "auto_fit": false })).unwrap();
+        let sock_res = engine::execute(&mut st, &json!({
+            "cmd": "rig_add_socket", "name": "socket_hand_R", "bone": "hand_R",
+            "offset": [0.0, -0.06, 0.03], "rot_deg": [0.0, 0.0, -90.0]
+        })).unwrap();
+        assert_eq!(sock_res.json["ok"], json!(true));
+        let rl = engine::execute(&mut st, &json!({ "cmd": "rig_list" })).unwrap();
+        assert_eq!(rl.json["sockets"].as_array().unwrap().len(), 1);
+        // Verify skeleton overlay renders with sockets without panicking
+        let sk_img = engine::execute(&mut st, &json!({
+            "cmd": "inspect", "mode": "shaded", "skeleton": true, "labels": true, "width": 320, "height": 320
+        })).unwrap();
+        assert!(sk_img.png_bytes.is_some());
+
+        // Build a squat clip dropping hips -0.22m at t=0.5, then pin BOTH feet to their rest world coords with `anim_ik`!
+        engine::execute(&mut st, &json!({ "cmd": "anim_create", "name": "squat", "duration": 1.0, "fps": 24.0 })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "anim_keyframe", "clip": "squat", "keyframes": [
+                { "time": 0.0, "bone": "hips", "rot_deg": [0.0, 0.0, 0.0], "pos": [0.0, 0.0, 0.0] },
+                { "time": 0.5, "bone": "hips", "rot_deg": [8.0, 0.0, 0.0], "pos": [0.0, -0.22, -0.04] },
+                { "time": 1.0, "bone": "hips", "rot_deg": [0.0, 0.0, 0.0], "pos": [0.0, 0.0, 0.0] }
+            ]
+        })).unwrap();
+        let foot_l_rest = st.scene.rig.as_ref().unwrap().bones.iter().find(|b| b.name == "foot_L").unwrap().head;
+        let ik_foot = engine::execute(&mut st, &json!({
+            "cmd": "anim_ik", "clip": "squat", "target": "foot_L",
+            "keys": [
+                [0.0, foot_l_rest[0], foot_l_rest[1], foot_l_rest[2]],
+                [0.5, foot_l_rest[0], foot_l_rest[1], foot_l_rest[2]],
+                [1.0, foot_l_rest[0], foot_l_rest[1], foot_l_rest[2]]
+            ],
+            "keep_end_orient": true
+        })).unwrap();
+        assert_eq!(ik_foot.json["ok"], json!(true));
+        assert!(ik_foot.json["max_reach_error_m"].as_f64().unwrap() < 0.005);
+
+        // Evaluate squat at t=0.5 (deepest crouch!) and verify foot_L stayed pinned within 2mm & knee bent forward (+Z)!
+        let rig_ref = st.scene.rig.as_ref().unwrap();
+        let clip_ref = st.scene.animations.get("squat").unwrap();
+        let pose_mid = rig::sample_clip_pose(clip_ref, 0.5);
+        let xfs_mid = rig::compute_bone_transforms(rig_ref, &pose_mid);
+        let foot_idx = rig_ref.bones.iter().position(|b| b.name == "foot_L").unwrap();
+        let shin_idx = rig_ref.bones.iter().position(|b| b.name == "lower_leg_L").unwrap();
+        let thigh_idx = rig_ref.bones.iter().position(|b| b.name == "upper_leg_L").unwrap();
+        let foot_err = xfs_mid[foot_idx].world_head.dist(math::Vec3::from_arr(foot_l_rest));
+        assert!(foot_err < 0.002, "IK-locked foot_L must stay within 2mm at deepest squat (err={foot_err:.4}m)");
+        let knee_z = xfs_mid[shin_idx].world_head.z;
+        let hip_z = xfs_mid[thigh_idx].world_head.z;
+        assert!(knee_z > hip_z + 0.05, "knee must bend forward (+Z) during squat (knee_z={knee_z:.3}, hip_z={hip_z:.3})");
+
+        // Live pose IK targeting socket_hand_R directly!
+        let hand_r_head = rig_ref.bones.iter().find(|b| b.name == "hand_R").unwrap().head;
+        let reach_target = [hand_r_head[0] * 0.5, hand_r_head[1] + 0.12, hand_r_head[2] + 0.25];
+        let ik_sock = engine::execute(&mut st, &json!({
+            "cmd": "anim_ik", "target": "socket_hand_R", "pos": reach_target,
+            "keep_end_orient": true, "apply_pose": true
+        })).unwrap();
+        assert_eq!(ik_sock.json["ok"], json!(true));
+        let xfs_live = rig::compute_bone_transforms(st.scene.rig.as_ref().unwrap(), &st.scene.active_pose);
+        let hand_idx = st.scene.rig.as_ref().unwrap().bones.iter().position(|b| b.name == "hand_R").unwrap();
+        let sock_def = &st.scene.rig.as_ref().unwrap().sockets[0];
+        let sock_world = xfs_live[hand_idx].transform_point(xfs_live[hand_idx].rest_head + math::Vec3::from_arr(sock_def.offset));
+        let sock_err = sock_world.dist(math::Vec3::from_arr(reach_target));
+        assert!(sock_err < 0.003, "live socket_hand_R IK must reach target within 3mm (err={sock_err:.4}m)");
+
+        // Export to GLB & re-import -> verify socket_hand_R round-trips cleanly!
+        engine::execute(&mut st, &json!({ "cmd": "pose_reset" })).unwrap();
+        let glb_p = st.projects_dir.join("socket_rt.glb");
+        engine::execute(&mut st, &json!({ "cmd": "export", "path": glb_p.to_string_lossy() })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "import_mesh", "path": glb_p.to_string_lossy(), "replace": true })).unwrap();
+        let imp_rig = st.scene.rig.as_ref().expect("imported rig must exist");
+        let imp_sock = imp_rig.sockets.iter().find(|s| s.name == "socket_hand_R").expect("socket_hand_R must round-trip via GLB!");
+        assert_eq!(imp_sock.bone, "hand_R");
+        assert!((imp_sock.offset[1] - (-0.06)).abs() < 1e-3 && (imp_sock.offset[2] - 0.03).abs() < 1e-3);
+        assert!((imp_sock.rot_deg[2] - (-90.0)).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_clay4_audit_p1_p2_regressions() {
+        let mut st = test_state("clay4_audit");
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "audit_p1_p2" })).unwrap();
+
+        // P2 #13: body(axis='z', mirror_x=true) must reject duplicate X-mirroring
+        let dup_body = engine::execute(&mut st, &json!({
+            "cmd": "body", "name": "bad_hull",
+            "plan": [[0.0, 0.2], [1.0, 0.2]], "top": [[0.0, 0.2], [1.0, 0.2]],
+            "axis": "z", "mirror_x": true
+        }));
+        assert!(dup_body.is_err(), "body(axis='z', mirror_x=true) must error");
+
+        // P1 #6 (min_y / max_y), P1 #7 (lattice & handles move with align_part), P2 #12 (reject self-align)
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "table", "shape": "box", "size": [1.0, 0.5, 1.0], "pos": [0.0, 0.25, 0.0] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "mug", "shape": "box", "size": [0.2, 0.2, 0.2], "pos": [0.0, 2.0, 0.0] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "lattice_init", "part": "mug", "nx": 2, "ny": 2, "nz": 2 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "handles_init", "part": "mug", "count": 4 })).unwrap();
+        let h0_y_before = st.scene.parts["mug"].handles[0].pos.y;
+
+        assert!(engine::execute(&mut st, &json!({ "cmd": "align_part", "part": "mug", "target": "mug" })).is_err(), "self-align must error");
+        let al = engine::execute(&mut st, &json!({
+            "cmd": "align_part", "part": "mug", "target": "table", "my": "min_y", "to": "max_y"
+        })).unwrap();
+        assert_eq!(al.json["ok"], json!(true));
+        let mug_bb = st.scene.parts["mug"].mesh.bbox();
+        assert!((mug_bb.min.y - 0.5).abs() < 1e-4, "min_y->max_y align failed (got {})", mug_bb.min.y);
+        let h0_y_after = st.scene.parts["mug"].handles[0].pos.y;
+        assert!(((h0_y_after - h0_y_before) - (-1.4)).abs() < 1e-3, "handles must translate with align_part");
+        // Verify subsequent lattice_move does NOT teleport mug back to y=2.0!
+        engine::execute(&mut st, &json!({ "cmd": "lattice_move", "part": "mug", "ijk": [0, 1, 0], "delta": [0.0, 0.05, 0.0] })).unwrap();
+        assert!(st.scene.parts["mug"].mesh.bbox().min.y < 0.65, "lattice must stay synced after align_part");
+
+        // Setup humanoid rig for socket & IK regressions
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "audit_ik" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_template", "preset": "humanoid", "auto_fit": false })).unwrap();
+
+        // P2 #11: bone/socket name collision rejected both ways; P2 #15: null primary alias falls through to secondary
+        assert!(engine::execute(&mut st, &json!({ "cmd": "rig_add_socket", "name": "hand_R", "bone": "hand_R" })).is_err());
+        let s_ok = engine::execute(&mut st, &json!({
+            "cmd": "rig_add_socket", "name": "grip_R", "bone": "hand_R",
+            "offset": [0.0, -0.08, 0.04], "rot_deg": null, "rot": [0.0, 0.0, -90.0]
+        })).unwrap();
+        assert!((s_ok.json["socket"]["rot_deg"][2].as_f64().unwrap() - (-90.0)).abs() < 1e-3);
+        assert!(engine::execute(&mut st, &json!({ "cmd": "rig_add_bone", "name": "grip_R", "parent": "hand_R", "head": [0.0, 0.0, 0.0], "tail": [0.0, 0.1, 0.0] })).is_err());
+
+        // P1 #1: evaluate_posed_scene transforms sockets into posed world space
+        let mut pose_rot = std::collections::BTreeMap::new();
+        pose_rot.insert("hand_R".to_string(), scene::BonePose { rot_deg: [0.0, 90.0, 0.0], rot_quat: None, pos: [0.0; 3], scale: [2.0, 2.0, 2.0] });
+        let posed_sc = rig::evaluate_posed_scene(&st.scene, &pose_rot);
+        let posed_sock = &posed_sc.rig.as_ref().unwrap().sockets[0];
+        // offset [0, -0.08, 0.04] scaled by 2 -> [0, -0.16, 0.08], rotated +90 deg around Y -> [0.08, -0.16, 0.0]
+        assert!((posed_sock.offset[0] - 0.08).abs() < 1e-3 && (posed_sock.offset[1] - (-0.16)).abs() < 1e-3 && posed_sock.offset[2].abs() < 1e-3,
+            "evaluate_posed_scene must transform socket offset (got {:?})", posed_sock.offset);
+
+        // P1 #3: socket IK with !keep_end_orient and pre-rotated hand_R still hits target < 2mm!
+        st.scene.active_pose.insert("hand_R".to_string(), scene::BonePose { rot_deg: [25.0, 45.0, -30.0], rot_quat: None, pos: [0.0; 3], scale: [1.0; 3] });
+        let h_head = st.scene.rig.as_ref().unwrap().bones.iter().find(|b| b.name == "hand_R").unwrap().head;
+        let sock_tgt = [h_head[0] * 0.6, h_head[1] + 0.10, h_head[2] + 0.22];
+        engine::execute(&mut st, &json!({
+            "cmd": "anim_ik", "target": "grip_R", "pos": sock_tgt, "keep_end_orient": false, "apply_pose": true
+        })).unwrap();
+        let xfs_fk_end = rig::compute_bone_transforms(st.scene.rig.as_ref().unwrap(), &st.scene.active_pose);
+        let hi = st.scene.rig.as_ref().unwrap().bones.iter().position(|b| b.name == "hand_R").unwrap();
+        let sdef = &st.scene.rig.as_ref().unwrap().sockets[0];
+        let s_world = xfs_fk_end[hi].transform_point(xfs_fk_end[hi].rest_head + math::Vec3::from_arr(sdef.offset));
+        let s_err = s_world.dist(math::Vec3::from_arr(sock_tgt));
+        assert!(s_err < 0.002, "socket IK with rotated end_bone (!lock_end) must hit < 2mm (err={s_err:.4}m)");
+
+        // P1 #5: IK with scaled upper_leg_L and translated lower_leg_L still lands foot_L < 2mm!
+        engine::execute(&mut st, &json!({ "cmd": "pose_reset" })).unwrap();
+        st.scene.active_pose.insert("upper_leg_L".to_string(), scene::BonePose { rot_deg: [0.0; 3], rot_quat: None, pos: [0.0; 3], scale: [1.15, 1.15, 1.15] });
+        st.scene.active_pose.insert("lower_leg_L".to_string(), scene::BonePose { rot_deg: [0.0; 3], rot_quat: None, pos: [0.0, -0.04, 0.0], scale: [1.0; 3] });
+        let f_head = st.scene.rig.as_ref().unwrap().bones.iter().find(|b| b.name == "foot_L").unwrap().head;
+        let scaled_tgt = [f_head[0], f_head[1] + 0.12, f_head[2] + 0.10];
+        engine::execute(&mut st, &json!({
+            "cmd": "anim_ik", "target": "foot_L", "pos": scaled_tgt, "keep_end_orient": true, "apply_pose": true
+        })).unwrap();
+        let xfs_sc = rig::compute_bone_transforms(st.scene.rig.as_ref().unwrap(), &st.scene.active_pose);
+        let fi = st.scene.rig.as_ref().unwrap().bones.iter().position(|b| b.name == "foot_L").unwrap();
+        let sc_err = xfs_sc[fi].world_head.dist(math::Vec3::from_arr(scaled_tgt));
+        assert!(sc_err < 0.002, "IK with bone local scale/pos must hit < 2mm (err={sc_err:.4}m)");
+
+        // P1 #8: missing pos in apply_pose=true or object key must error (not silently target [0,0,0])
+        assert!(engine::execute(&mut st, &json!({ "cmd": "anim_ik", "target": "foot_L", "apply_pose": true })).is_err());
+
+        // P1 #4: l2 > l1 chain crossing cos_a == 0 has smooth continuous upper-bone quaternion (no 180 deg twist flip!)
+        let mut asym_rig = scene::RigData::default();
+        asym_rig.bones.push(scene::Bone { name: "root".into(), parent: None, head: [0.0, 1.0, 0.0], tail: [0.0, 0.7, 0.0], roll_deg: 0.0 });
+        asym_rig.bones.push(scene::Bone { name: "lower".into(), parent: Some("root".into()), head: [0.0, 0.7, 0.0], tail: [0.0, 0.1, 0.0], roll_deg: 0.0 });
+        // l1 = 0.3, l2 = 0.6 -> cos_a == 0 at d = sqrt(0.36 - 0.09) = 0.5196m
+        let empty_p = std::collections::BTreeMap::new();
+        let (u_before, _) = rig::solve_two_bone_ik_single(&asym_rig, &empty_p, "lower", math::Vec3::new(0.0, 1.0 - 0.54, 0.0), Some(math::Vec3::new(0.0, 0.7, 1.0)), false, None, 1.0, true).unwrap();
+        let (u_after, _) = rig::solve_two_bone_ik_single(&asym_rig, &empty_p, "lower", math::Vec3::new(0.0, 1.0 - 0.50, 0.0), Some(math::Vec3::new(0.0, 0.7, 1.0)), false, None, 1.0, true).unwrap();
+        let q1 = rig::Quat::from_euler_xyz_deg(u_before[0].1);
+        let q2 = rig::Quat::from_euler_xyz_deg(u_after[0].1);
+        let qdot = (q1.0[0] * q2.0[0] + q1.0[1] * q2.0[1] + q1.0[2] * q2.0[2] + q1.0[3] * q2.0[3]).abs();
+        assert!(qdot > 0.98, "crossing cos_a==0 must not flip upper-bone twist by 180 deg (qdot={qdot:.4})");
+
+        // P1 #9 (looping clip t == duration left-hand limit) & P1 #10 (preserve end_bone FK on None spans)
+        engine::execute(&mut st, &json!({ "cmd": "anim_create", "name": "loop_asym", "duration": 1.0, "fps": 24.0, "looping": true })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "anim_keyframe", "clip": "loop_asym", "keyframes": [
+                { "time": 0.0, "bone": "hips", "rot_deg": [0.0, 0.0, 0.0], "pos": [0.0, 0.0, 0.0] },
+                { "time": 1.0, "bone": "hips", "rot_deg": [0.0, 0.0, 0.0], "pos": [0.0, -0.20, 0.0] },
+                { "time": 0.0, "bone": "foot_L", "rot_deg": [25.0, 0.0, 0.0] },
+                { "time": 1.0, "bone": "foot_L", "rot_deg": [25.0, 0.0, 0.0] }
+            ]
+        })).unwrap();
+        assert!(engine::execute(&mut st, &json!({ "cmd": "anim_ik", "clip": "loop_asym", "target": "foot_L", "keys": [{ "time": 0.0 }] })).is_err());
+        engine::execute(&mut st, &json!({
+            "cmd": "anim_ik", "clip": "loop_asym", "target": "foot_L",
+            "keys": [
+                { "time": 0.0, "pos": f_head, "end_rot_deg": [0.0, 0.0, 0.0] },
+                { "time": 0.5, "pos": f_head },
+                { "time": 1.0, "pos": f_head }
+            ]
+        })).unwrap();
+        let lclip = st.scene.animations.get("loop_asym").unwrap();
+        let lrig = st.scene.rig.as_ref().unwrap();
+        let pose_near_end = rig::sample_clip_pose(lclip, 0.98);
+        let xfs_near_end = rig::compute_bone_transforms(lrig, &pose_near_end);
+        let near_end_err = xfs_near_end[fi].world_head.dist(math::Vec3::from_arr(f_head));
+        assert!(near_end_err < 0.008, "looping clip near t=duration must stay locked without wrap pop (err={near_end_err:.4}m)");
+        let foot_rot_end = pose_near_end.get("foot_L").map(|p| p.rot_deg[0]).unwrap_or(0.0);
+        assert!((foot_rot_end - 25.0).abs() < 2.0, "unlocked span must preserve pre-existing end_bone FK rotation (got {foot_rot_end:.1})");
+    }
 }

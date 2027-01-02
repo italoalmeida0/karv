@@ -475,7 +475,7 @@ pub struct Bone {
     pub roll_deg: f32,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BonePose {
     #[serde(default)]
     pub rot_deg: [f32; 3],
@@ -488,7 +488,30 @@ pub struct BonePose {
     pub scale: [f32; 3],
 }
 
+impl Default for BonePose {
+    fn default() -> Self {
+        Self {
+            rot_deg: [0.0; 3],
+            rot_quat: None,
+            pos: [0.0; 3],
+            scale: [1.0; 3],
+        }
+    }
+}
+
 fn default_one3() -> [f32; 3] { [1.0, 1.0, 1.0] }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RigSocket {
+    pub name: String,
+    pub bone: String,
+    /// Local offset from `bone.head` in rest-pose meters (exported directly as glTF child node `translation`)
+    #[serde(default)]
+    pub offset: [f32; 3],
+    /// Local XYZ Euler rotation in degrees relative to `bone` (exported as glTF child node `rotation`)
+    #[serde(default)]
+    pub rot_deg: [f32; 3],
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RigData {
@@ -499,6 +522,9 @@ pub struct RigData {
     /// Optional metadata: parts that are intentionally floating (e.g. floating aviator hat)
     #[serde(default)]
     pub floating_parts: Vec<String>,
+    /// Named attachment sockets parented to bones (weapons, shields, hats, torches — exported as glTF child nodes!)
+    #[serde(default)]
+    pub sockets: Vec<RigSocket>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

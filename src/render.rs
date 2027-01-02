@@ -1905,9 +1905,63 @@ fn draw_skeleton_overlay(fb: &mut Framebuffer, scene: &SceneData, cam: &Camera, 
         fb.draw_circle(b.x0, b.y0, if b.is_root { 5 } else { 4 }, [255, 196, 48], Some([15, 20, 28]));
         fb.draw_circle(b.x1, b.y1, 2, [140, 245, 255], Some([15, 20, 28]));
     }
-    // Pass 3: Bone labels ON TOP of all lines and dots (with collision avoidance!)
+    // Pass 2b: Named attachment sockets (diamond + local RGB XYZ orientation triad!)
+    let mut sock_labels: Vec<(&str, i32, i32)> = Vec::new();
+    if !rig.sockets.is_empty() {
+        let bmap: std::collections::HashMap<&str, usize> = rig.bones.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+        let axis_len = {
+            let mut bb = Aabb::empty();
+            for xf in &xforms { bb.expand(xf.world_head); bb.expand(xf.world_tail); }
+            (bb.size().len() * 0.045).clamp(0.025, 0.14)
+        };
+        for sock in &rig.sockets {
+            let Some(&bi) = bmap.get(sock.bone.as_str()) else { continue };
+            let xf = xforms[bi];
+            let s_pos = xf.transform_point(xf.rest_head + Vec3::from_arr(sock.offset));
+            let s_rot = xf.delta_rot.mul(crate::rig::Quat::from_euler_xyz_deg(sock.rot_deg)).norm();
+            let Some(sp) = cam.project(s_pos, w, h) else { continue };
+            let sx = sp.0.round() as i32;
+            let sy = sp.1.round() as i32;
+            for (dir_v, col) in [
+                (s_rot.rot_vec(Vec3::X), [255, 72, 72]),
+                (s_rot.rot_vec(Vec3::Y), [72, 245, 110]),
+                (s_rot.rot_vec(Vec3::Z), [80, 165, 255]),
+            ] {
+                if let Some(ep) = cam.project(s_pos + dir_v * axis_len, w, h) {
+                    fb.draw_line(sx, sy, ep.0.round() as i32, ep.1.round() as i32, col, 0.95);
+                }
+            }
+            fb.draw_circle(sx, sy, 4, [255, 90, 220], Some([18, 22, 32]));
+            sock_labels.push((sock.name.as_str(), sx, sy));
+        }
+    }
+    // Pass 3: Bone & socket labels ON TOP of all lines and dots (with collision avoidance!)
     if show_labels && w >= 280 {
         let mut placed_labels: Vec<(i32, i32, i32)> = Vec::new();
+        for (sname, sx, sy) in sock_labels {
+            let lbl_w = sname.len() as i32 * 6 + 12;
+            let margin_x = lbl_w.min(w as i32 / 2);
+            if sx >= 4 && sx < (w as i32 - margin_x).max(4) && sy >= 18 && sy < (h as i32 - 14).max(18) {
+                let mut ly = sy;
+                let mut placed = false;
+                for dy in [0, -16, 16, -32, 32] {
+                    let cand_y = sy + dy;
+                    if cand_y < 18 || cand_y >= (h as i32 - 14).max(18) { continue; }
+                    let collides = placed_labels.iter().any(|&(px, py, pw)| {
+                        sx < px + pw + 4 && sx + lbl_w + 4 > px && (cand_y - py).abs() < 15
+                    });
+                    if !collides {
+                        ly = cand_y;
+                        placed = true;
+                        break;
+                    }
+                }
+                if placed {
+                    placed_labels.push((sx, ly, lbl_w));
+                    fb.draw_pill_label(sx + 5, ly - 6, sname, [255, 210, 250], [32, 16, 36], 1);
+                }
+            }
+        }
         for b in &proj {
             let mx = (b.x0 + b.x1) / 2;
             let my = (b.y0 + b.y1) / 2;

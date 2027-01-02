@@ -776,9 +776,18 @@ pub fn cmd_import_mesh(state: &mut ProjectState, cmd: &Value) -> Result<Value, S
         if report.bones_imported > 0 {
             if let Some(ref mut rig) = state.scene.rig {
                 let start_b = rig.bones.len().saturating_sub(report.bones_imported);
+                let mut moved_bones: HashSet<String> = HashSet::new();
                 for b in &mut rig.bones[start_b..] {
+                    moved_bones.insert(b.name.clone());
                     b.head = (pivot + rot_q.rot_vec(Vec3::from_arr(b.head) - pivot)).to_arr();
                     b.tail = (pivot + rot_q.rot_vec(Vec3::from_arr(b.tail) - pivot)).to_arr();
+                }
+                for s in &mut rig.sockets {
+                    if moved_bones.contains(&s.bone) {
+                        s.offset = rot_q.rot_vec(Vec3::from_arr(s.offset)).to_arr();
+                        let sq = Quat::from_euler_xyz_deg(s.rot_deg);
+                        s.rot_deg = quat_to_euler_xyz_deg(rot_q.mul(sq));
+                    }
                 }
             }
             for aname in &report.animations_imported {
@@ -843,9 +852,16 @@ pub fn cmd_import_mesh(state: &mut ProjectState, cmd: &Value) -> Result<Value, S
         if report.bones_imported > 0 {
             if let Some(ref mut rig) = state.scene.rig {
                 let start_b = rig.bones.len().saturating_sub(report.bones_imported);
+                let mut scaled_bones: HashSet<String> = HashSet::new();
                 for b in &mut rig.bones[start_b..] {
+                    scaled_bones.insert(b.name.clone());
                     b.head = (Vec3::from_arr(b.head) * eff_scale + shift).to_arr();
                     b.tail = (Vec3::from_arr(b.tail) * eff_scale + shift).to_arr();
+                }
+                for s in &mut rig.sockets {
+                    if scaled_bones.contains(&s.bone) {
+                        s.offset = (Vec3::from_arr(s.offset) * eff_scale).to_arr();
+                    }
                 }
             }
             for aname in &report.animations_imported {
@@ -1469,13 +1485,45 @@ fn import_gltf_or_glb(
                 };
 
                 rig.bones.push(Bone {
-                    name: bname,
+                    name: bname.clone(),
                     parent: parent_name,
                     head: head.to_arr(),
                     tail: tail.to_arr(),
                     roll_deg: 0.0,
                 });
                 bones_imported += 1;
+
+                // Import attachment sockets parented to this bone (empty non-bone child nodes marked karvSocket or named socket_*/grip)
+                for &ci in &node_children[ni] {
+                    if bone_node_set.contains(&ci) || nodes[ci].get("mesh").is_some() {
+                        continue;
+                    }
+                    let is_tagged = nodes[ci].get("extras").and_then(|e| e.get("karvSocket")).and_then(|v| v.as_bool()) == Some(true);
+                    let cname_raw = nodes[ci].get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let clc = cname_raw.to_ascii_lowercase();
+                    let is_named_sock = !cname_raw.is_empty() && (clc.starts_with("socket") || clc.ends_with("_socket") || clc.ends_with("_grip") || clc == "grip");
+                    if is_tagged || is_named_sock {
+                        let base_sname = sanitize_ident(if cname_raw.is_empty() { "socket" } else { cname_raw });
+                        let mut sname = base_sname.clone();
+                        if rig.sockets.iter().any(|s| s.name == sname) || rig.bones.iter().any(|b| b.name == sname) {
+                            sname = format!("{bname}_{base_sname}");
+                            let mut k = 2usize;
+                            while rig.sockets.iter().any(|s| s.name == sname) || rig.bones.iter().any(|b| b.name == sname) {
+                                sname = format!("{bname}_{base_sname}_{k}");
+                                k += 1;
+                            }
+                        }
+                        let s_world = mat4_transform_pos(&node_world[ci], Vec3::ZERO);
+                        let s_off = (s_world - head).to_arr();
+                        let s_rot = quat_to_euler_xyz_deg(mat4_extract_rotation_quat(&node_world[ci]));
+                        rig.sockets.push(crate::scene::RigSocket {
+                            name: sname,
+                            bone: bname.clone(),
+                            offset: s_off,
+                            rot_deg: s_rot,
+                        });
+                    }
+                }
             }
         }
 

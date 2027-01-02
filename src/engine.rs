@@ -309,6 +309,14 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
             "scale_range", "jitter_deg", "tint_colors", "colors", "color_jitter",
             "merge", "prefix", "to", "group", "seed",
         ]),
+        "body" | "body_hull" | "silhouette_body" => Some(&[
+            "name", "part", "plan", "top", "bottom", "power", "powers", "axis",
+            "samples", "sides", "smooth", "cap", "color", "flat", "group", "mirror_x", "overwrite",
+        ]),
+        "align_part" | "align" | "snap_align" => Some(&[
+            "part", "parts", "group", "target", "my", "anchor", "to", "target_anchor",
+            "axes", "match_center", "offset", "move_rig",
+        ]),
         "transform" | "move" => Some(&[
             "part", "translate", "delta", "offset", "rotate_deg", "rot", "scale", "local", "move_rig",
         ]),
@@ -373,6 +381,8 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "rig_template" | "rig_init" => Some(&["preset", "kind", "auto_fit", "floor_y", "fingers", "hands"]),
         "rig_add_bone" => Some(&["name", "parent", "head", "tail", "roll_deg"]),
         "rig_remove_bone" => Some(&["bone", "name"]),
+        "rig_add_socket" => Some(&["name", "socket", "bone", "pos", "offset", "rot_deg", "rot"]),
+        "rig_remove_socket" => Some(&["name", "socket"]),
         "rig_transform" => Some(&["translate", "offset", "rotate_deg", "rot", "scale", "pivot"]),
         "rig_auto_bind" => Some(&["mode", "joint_blend", "joint_radius", "include_base", "overwrite", "only_unbound", "floating_parts"]),
         "rig_bind_part" => Some(&["part", "parts", "group", "bone"]),
@@ -384,6 +394,10 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "anim_delete" => Some(&["clip", "name"]),
         "anim_preset" => Some(&["preset", "kind", "name", "duration", "stride", "arm_swing", "bounce", "height", "lean", "fps"]),
         "anim_keyframe" => Some(&["clip", "name", "keyframes", "bone", "time", "rot_deg", "rot", "pos", "scale", "extend"]),
+        "anim_ik" => Some(&[
+            "clip", "name", "target", "bone", "socket", "keys", "pos", "pole",
+            "keep_end_orient", "end_rot_deg", "ease", "samples", "weight", "use_tail", "extend", "apply_pose",
+        ]),
         "anim_sheet" => Some(&["clip", "name", "frames", "floor_y"]),
         "anim_video" | "turntable" => Some(&["clip", "name", "turntable", "frames", "fps", "speed", "qp", "path"]),
         "light_add" => Some(&["name", "kind", "type", "pos", "target", "color", "intensity", "size", "width", "height", "visible"]),
@@ -2714,6 +2728,274 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 "ok": true, "cmd": "sweep", "part": name,
                 "verts": nv, "tris": nt, "samples": samples,
                 "closed_path": closed_path, "closed_profile": closed_profile, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "body" | "body_hull" | "silhouette_body" => {
+            let name = match cmd.get("name").or_else(|| cmd.get("part")) {
+                Some(v) => {
+                    let s = v.as_str().ok_or("body 'name' must be a string")?;
+                    if s.trim().is_empty() { return Err("body part name cannot be empty".into()); }
+                    s.to_string()
+                }
+                None => "body".to_string(),
+            };
+            if let Some(existing) = state.scene.parts.get(&name) {
+                if existing.locked { return Err(format!("part '{name}' is locked")); }
+                if !b1(cmd.get("overwrite"), true) {
+                    return Err(format!("part '{name}' already exists"));
+                }
+            }
+            let parse_sil = |key: &str, allow_scalar: bool, default_val: Option<f32>| -> Result<Vec<[f32; 2]>, String> {
+                match cmd.get(key) {
+                    None | Some(Value::Null) => {
+                        if let Some(dv) = default_val {
+                            Ok(vec![[0.0, dv]])
+                        } else {
+                            Err(format!("body requires '{key}' silhouette [[s, val], ...]"))
+                        }
+                    }
+                    Some(v) if allow_scalar && v.is_number() => {
+                        let c = v.as_f64().unwrap() as f32;
+                        if !c.is_finite() { return Err(format!("body '{key}' must be finite")); }
+                        Ok(vec![[0.0, c]])
+                    }
+                    Some(v) => {
+                        let arr = v.as_array().ok_or_else(|| format!("body '{key}' must be [[s, val], ...]"))?;
+                        let mut out = Vec::with_capacity(arr.len());
+                        for (idx, it) in arr.iter().enumerate() {
+                            let a = it.as_array().ok_or_else(|| format!("body {key}[{idx}] must be [s, val]"))?;
+                            if a.len() < 2 { return Err(format!("body {key}[{idx}] requires [s, val]")); }
+                            let s = a[0].as_f64().ok_or_else(|| format!("body {key}[{idx}][0] must be number"))? as f32;
+                            let val = a[1].as_f64().ok_or_else(|| format!("body {key}[{idx}][1] must be number"))? as f32;
+                            if !s.is_finite() || !val.is_finite() {
+                                return Err(format!("body {key}[{idx}] contains non-finite value"));
+                            }
+                            out.push([s, val]);
+                        }
+                        Ok(out)
+                    }
+                }
+            };
+            let plan = parse_sil("plan", false, None)?;
+            let top = parse_sil("top", true, None)?;
+            let bottom = parse_sil("bottom", true, Some(0.0))?;
+            let powers = if cmd.get("powers").filter(|v| !v.is_null()).is_some() {
+                parse_sil("powers", true, Some(2.0))?
+            } else {
+                let p = finite_f1(cmd.get("power"), 2.0, "power")?;
+                vec![[0.0, p]]
+            };
+            let axis = parse_axis_strict(cmd.get("axis"), 'z', "axis")?;
+            let samples = pos_usize_arg(cmd.get("samples"), 24, "samples")?.clamp(3, 128);
+            let sides = pos_usize_arg(cmd.get("sides"), 20, "sides")?.clamp(4, 64);
+            let smooth = b1(cmd.get("smooth"), true);
+            let cap = b1(cmd.get("cap"), true);
+            let color = color_arg_strict(cmd.get("color"), [0.78, 0.78, 0.80], "color")?;
+            let flat = b1(cmd.get("flat"), false);
+            let group = s1(cmd.get("group"), "").to_string();
+            let mirror_x = b1(cmd.get("mirror_x"), false);
+            if mirror_x && axis != 'x' {
+                return Err(format!("body mirror_x=true is only valid when axis='x' (axis='{axis}' hulls are already X-symmetric; shift off-center and use mirror_part for left/right pairs)"));
+            }
+
+            let mut m = crate::modeling::build_body_hull(
+                &plan, &top, &bottom, &powers, axis, samples, sides, smooth, cap, color, flat,
+            )?;
+            if mirror_x {
+                m.mirror_copy('x');
+                m.compute_normals();
+            }
+            let skin_snap = snapshot_part_skin(state, &name);
+            restore_part_skin(&mut m, skin_snap);
+            let (nv, nt) = (m.positions.len(), m.indices.len());
+            state.push_undo(&format!("body:{name}"));
+            let mut p = Part::new(&name, m, "body");
+            p.group = group;
+            state.scene.parts.insert(name.clone(), p);
+            let resp = json!({
+                "ok": true, "cmd": "body", "part": name,
+                "verts": nv, "tris": nt, "axis": axis.to_string(),
+                "samples": samples, "sides": sides, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "align_part" | "align" | "snap_align" => {
+            let target_str = s1(cmd.get("target"), "ground").trim().to_string();
+            let target_lc = target_str.to_ascii_lowercase();
+            let is_ground = target_lc == "ground" || target_lc == "floor" || target_lc == "y0";
+            let is_origin = target_lc == "origin";
+
+            let mut targets = resolve_target_parts(state, cmd)?;
+            if !is_ground && !is_origin {
+                if targets.len() == 1 && targets[0] == target_str {
+                    return Err(format!("align_part cannot align '{target_str}' to itself"));
+                }
+                targets.retain(|t| t != &target_str);
+                if targets.is_empty() {
+                    return Err(format!("align_part has no source parts left after excluding target '{target_str}'"));
+                }
+            }
+            let mut src_bb = crate::math::Aabb::empty();
+            for tn in &targets {
+                if let Some(p) = state.scene.parts.get(tn) {
+                    let pb = p.mesh.bbox();
+                    if pb.is_valid() {
+                        src_bb.expand(pb.min);
+                        src_bb.expand(pb.max);
+                    }
+                }
+            }
+            if !src_bb.is_valid() {
+                return Err("align_part source parts contain no geometry".into());
+            }
+            let parse_anchor = |raw: &str, label: &str| -> Result<(Option<i8>, Option<i8>, Option<i8>, bool), String> {
+                let s = raw.trim().to_ascii_lowercase()
+                    .replace("min_x", "minx").replace("max_x", "maxx")
+                    .replace("min_y", "miny").replace("max_y", "maxy")
+                    .replace("min_z", "minz").replace("max_z", "maxz");
+                if s.is_empty() {
+                    return Err(format!("align_part '{label}' anchor cannot be empty"));
+                }
+                let mut ax: Option<i8> = None;
+                let mut ay: Option<i8> = None;
+                let mut az: Option<i8> = None;
+                let mut is_center = false;
+                // Tokenize while keeping signed axes like "-y+z" or "bottom_front"
+                let mut toks: Vec<String> = Vec::new();
+                let mut cur = String::new();
+                for ch in s.chars() {
+                    if ch == '_' || ch == ' ' || ch == ',' {
+                        if !cur.is_empty() { toks.push(cur.clone()); cur.clear(); }
+                    } else if (ch == '+' || ch == '-') && !cur.is_empty() {
+                        toks.push(cur.clone());
+                        cur.clear();
+                        cur.push(ch);
+                    } else {
+                        cur.push(ch);
+                    }
+                }
+                if !cur.is_empty() { toks.push(cur); }
+                for tok in &toks {
+                    match tok.as_str() {
+                        "bottom" | "bot" | "min_y" | "miny" | "-y" => ay = Some(-1),
+                        "top" | "max_y" | "maxy" | "+y" => ay = Some(1),
+                        "left" | "min_x" | "minx" | "-x" => ax = Some(-1),
+                        "right" | "max_x" | "maxx" | "+x" => ax = Some(1),
+                        "back" | "rear" | "min_z" | "minz" | "-z" => az = Some(-1),
+                        "front" | "max_z" | "maxz" | "+z" => az = Some(1),
+                        "center" | "mid" | "middle" => is_center = true,
+                        other => return Err(format!("unknown {label} anchor '{other}'; valid: bottom, top, left, right, front, back, center, -x/+x/-y/+y/-z/+z")),
+                    }
+                }
+                Ok((ax, ay, az, is_center))
+            };
+
+            let my_raw = s1(cmd.get("my").filter(|v| !v.is_null()).or_else(|| cmd.get("anchor")), if is_origin { "center" } else { "bottom" });
+            let (mx, my, mz, m_cen) = parse_anchor(my_raw, "my")?;
+            let (tx, ty, tz, t_cen) = if let Some(to_v) = cmd.get("to").filter(|v| !v.is_null()).or_else(|| cmd.get("target_anchor")).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                parse_anchor(to_v, "to")?
+            } else if is_ground {
+                (None, Some(1), None, false)
+            } else if is_origin {
+                (None, None, None, true)
+            } else {
+                // Natural opposite face: bottom->top, left->right, front->back!
+                (mx.map(|v| -v), my.map(|v| -v), mz.map(|v| -v), m_cen)
+            };
+
+            let dst_bb = if is_ground || is_origin {
+                crate::math::Aabb { min: Vec3::ZERO, max: Vec3::ZERO }
+            } else {
+                let tp = state.scene.parts.get(&target_str)
+                    .ok_or_else(|| format!("align_part target '{target_str}' not found"))?;
+                let pb = tp.mesh.bbox();
+                if !pb.is_valid() {
+                    return Err(format!("align_part target '{target_str}' has no geometry"));
+                }
+                pb
+            };
+
+            let match_center = b1(cmd.get("match_center"), false);
+            let (mut use_x, mut use_y, mut use_z) = if let Some(ax_s) = cmd.get("axes").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                let al = ax_s.to_ascii_lowercase();
+                if !al.chars().all(|c| matches!(c, 'x' | 'y' | 'z')) {
+                    return Err(format!("invalid align_part axes '{ax_s}'; use subset of 'xyz'"));
+                }
+                (al.contains('x'), al.contains('y'), al.contains('z'))
+            } else if is_ground {
+                (mx.is_some() || match_center, true, mz.is_some() || match_center)
+            } else if is_origin || m_cen || t_cen || match_center {
+                (true, true, true)
+            } else {
+                (mx.is_some() || tx.is_some(), my.is_some() || ty.is_some(), mz.is_some() || tz.is_some())
+            };
+            if !(use_x || use_y || use_z) {
+                use_x = true; use_y = true; use_z = true;
+            }
+
+            let pick_coord = |bb: &crate::math::Aabb, axis_idx: usize, side: Option<i8>| -> f32 {
+                let (lo, hi) = match axis_idx {
+                    0 => (bb.min.x, bb.max.x),
+                    1 => (bb.min.y, bb.max.y),
+                    _ => (bb.min.z, bb.max.z),
+                };
+                match side {
+                    Some(-1) => lo,
+                    Some(1) => hi,
+                    _ => (lo + hi) * 0.5,
+                }
+            };
+            let src_pt = Vec3::new(pick_coord(&src_bb, 0, mx), pick_coord(&src_bb, 1, my), pick_coord(&src_bb, 2, mz));
+            let dst_pt = Vec3::new(pick_coord(&dst_bb, 0, tx), pick_coord(&dst_bb, 1, ty), pick_coord(&dst_bb, 2, tz));
+
+            let offset_vec = match cmd.get("offset") {
+                None | Some(Value::Null) => Vec3::ZERO,
+                Some(v) if v.is_number() => {
+                    let s = v.as_f64().unwrap() as f32;
+                    if !s.is_finite() { return Err("align_part offset must be finite".into()); }
+                    let nrm = Vec3::new(tx.unwrap_or(0) as f32, ty.unwrap_or(0) as f32, tz.unwrap_or(0) as f32);
+                    if nrm.len_sq() > 1e-6 { nrm.norm() * s } else { Vec3::new(0.0, s, 0.0) }
+                }
+                Some(v) => Vec3::from_arr(f3_strict(Some(v), [0.0; 3], "offset", false)?),
+            };
+            let delta = Vec3::new(
+                if use_x { dst_pt.x - src_pt.x } else { 0.0 } + offset_vec.x,
+                if use_y { dst_pt.y - src_pt.y } else { 0.0 } + offset_vec.y,
+                if use_z { dst_pt.z - src_pt.z } else { 0.0 } + offset_vec.z,
+            );
+            let move_rig = b1(cmd.get("move_rig"), false);
+            state.push_undo(&format!("align_part:{}", targets.len()));
+            let mut new_bb = crate::math::Aabb::empty();
+            for tn in &targets {
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                for v in &mut p.mesh.positions {
+                    *v = *v + delta;
+                }
+                if let Some(ref mut lat) = p.lattice {
+                    lat.bounds.min = lat.bounds.min + delta;
+                    lat.bounds.max = lat.bounds.max + delta;
+                    for pt in &mut lat.points { *pt = *pt + delta; }
+                    for rp in &mut lat.rest_positions { *rp = *rp + delta; }
+                }
+                for hh in &mut p.handles {
+                    hh.pos = hh.pos + delta;
+                }
+                let pb = p.mesh.bbox();
+                if pb.is_valid() {
+                    new_bb.expand(pb.min);
+                    new_bb.expand(pb.max);
+                }
+            }
+            if move_rig {
+                if let Some(ref mut rig) = state.scene.rig {
+                    crate::rig::transform_rig(rig, Vec3::ZERO, delta, Vec3::ZERO, Vec3::ONE);
+                }
+            }
+            let resp = json!({
+                "ok": true, "cmd": "align_part", "parts": targets, "target": target_str,
+                "delta": delta.to_arr(), "new_min": new_bb.min.to_arr(), "new_max": new_bb.max.to_arr(),
+                "op_ms": ms(t0)
             });
             attach_optional_render(state, cmd, resp, false, true)
         }
@@ -6295,6 +6577,9 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let head = f3(cmd.get("head"), [0.0, 0.0, 0.0]);
             let tail = f3(cmd.get("tail"), [head[0], head[1] + 0.2, head[2]]);
             let roll_deg = f1(cmd.get("roll_deg"), 0.0);
+            if state.scene.rig.as_ref().map(|r| r.sockets.iter().any(|s| s.name == name)).unwrap_or(false) {
+                return Err(format!("name '{name}' is already used by a socket; bone and socket names must be unique"));
+            }
             // Validate parent existence AND reject self/cyclic parenting BEFORE mutating scene or undo stack!
             if let Some(ref pn) = parent {
                 if pn == &name {
@@ -6341,6 +6626,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             {
                 let rig = state.scene.rig.as_mut().unwrap();
                 let removed_parent = rig.bones[rem_idx].parent.clone();
+                let removed_head = Vec3::from_arr(rig.bones[rem_idx].head);
                 for (pn, bn) in &rig.part_bindings {
                     if bn == name { rigidly_unbound.insert(pn.clone()); }
                 }
@@ -6349,6 +6635,22 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     if b.parent.as_deref() == Some(name) {
                         b.parent = removed_parent.clone();
                     }
+                }
+                if let Some(ref rp) = removed_parent {
+                    if let Some(pb) = rig.bones.iter().find(|b| &b.name == rp) {
+                        let p_head = Vec3::from_arr(pb.head);
+                        let shift = removed_head - p_head;
+                        for s in &mut rig.sockets {
+                            if s.bone == name {
+                                s.bone = rp.clone();
+                                s.offset = (Vec3::from_arr(s.offset) + shift).to_arr();
+                            }
+                        }
+                    } else {
+                        rig.sockets.retain(|s| s.bone != name);
+                    }
+                } else {
+                    rig.sockets.retain(|s| s.bone != name);
                 }
                 rig.part_bindings.retain(|_, bn| bn != name);
                 fallback_idx = removed_parent.as_deref()
@@ -6415,13 +6717,60 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 png_bytes: None,
             })
         }
+        "rig_add_socket" => {
+            let name = s1(cmd.get("name").filter(|v| !v.is_null()).or_else(|| cmd.get("socket")), "").trim().to_string();
+            if name.is_empty() { return Err("rig_add_socket requires non-empty 'name'".into()); }
+            let bone_name = s1(cmd.get("bone"), "").trim().to_string();
+            if bone_name.is_empty() { return Err("rig_add_socket requires parent 'bone'".into()); }
+            if state.scene.rig.as_ref().map(|r| r.bones.iter().any(|b| b.name == name)).unwrap_or(false) {
+                return Err(format!("name '{name}' is already used by a bone; bone and socket names must be unique"));
+            }
+            let bone_ref = state.scene.rig.as_ref()
+                .and_then(|r| r.bones.iter().find(|b| b.name == bone_name))
+                .ok_or_else(|| format!("parent bone '{bone_name}' not found in rig"))?
+                .clone();
+            let offset = if let Some(ov) = cmd.get("offset").filter(|v| !v.is_null()) {
+                f3_strict(Some(ov), [0.0; 3], "offset", false)?
+            } else if let Some(pv) = cmd.get("pos").filter(|v| !v.is_null()) {
+                let wp = Vec3::from_arr(f3_strict(Some(pv), bone_ref.tail, "pos", false)?);
+                (wp - Vec3::from_arr(bone_ref.head)).to_arr()
+            } else {
+                // Default to bone's tail (e.g. hand palm tip, foot sole, head crown)!
+                (Vec3::from_arr(bone_ref.tail) - Vec3::from_arr(bone_ref.head)).to_arr()
+            };
+            let rot_deg = f3_strict(cmd.get("rot_deg").filter(|v| !v.is_null()).or_else(|| cmd.get("rot")), [0.0; 3], "rot_deg", false)?;
+            state.push_undo(&format!("rig_add_socket:{name}"));
+            let rig = state.scene.rig.as_mut().unwrap();
+            rig.sockets.retain(|s| s.name != name);
+            let sock = crate::scene::RigSocket { name: name.clone(), bone: bone_name.clone(), offset, rot_deg };
+            rig.sockets.push(sock.clone());
+            let world_pos = (Vec3::from_arr(bone_ref.head) + Vec3::from_arr(offset)).to_arr();
+            let resp = json!({
+                "ok": true, "cmd": "rig_add_socket", "socket": sock,
+                "world_pos": world_pos, "socket_count": rig.sockets.len(), "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, false)
+        }
+        "rig_remove_socket" => {
+            let name = s1(cmd.get("name").filter(|v| !v.is_null()).or_else(|| cmd.get("socket")), "").trim().to_string();
+            if name.is_empty() { return Err("rig_remove_socket requires 'name'".into()); }
+            let exists = state.scene.rig.as_ref().map(|r| r.sockets.iter().any(|s| s.name == name)).unwrap_or(false);
+            if !exists { return Err(format!("socket '{name}' not found in rig")); }
+            state.push_undo(&format!("rig_remove_socket:{name}"));
+            let rig = state.scene.rig.as_mut().unwrap();
+            rig.sockets.retain(|s| s.name != name);
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "rig_remove_socket", "removed": name, "remaining_sockets": rig.sockets.len(), "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
         "rig_list" => {
             let clips: Vec<String> = state.scene.animations.keys().cloned().collect();
             let Some(ref rig) = state.scene.rig else {
                 return Ok(ExecResult {
                     json: json!({
                         "ok": true, "cmd": "rig_list", "has_rig": false,
-                        "bone_count": 0, "bones": [],
+                        "bone_count": 0, "bones": [], "sockets": [],
                         "part_bindings": {}, "floating_parts": [],
                         "skinned_parts": [], "active_pose_bones": 0,
                         "animations": clips, "op_ms": ms(t0)
@@ -6441,6 +6790,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 json: json!({
                     "ok": true, "cmd": "rig_list", "has_rig": true,
                     "bone_count": rig.bones.len(), "bones": rig.bones,
+                    "sockets": rig.sockets,
                     "part_bindings": rig.part_bindings,
                     "floating_parts": rig.floating_parts,
                     "skinned_parts": skinned,
@@ -6764,6 +7114,128 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 json: json!({ "ok": true, "cmd": "anim_keyframe", "clip": clip_name, "added": added, "total_keyframes": total_kf, "op_ms": ms(t0) }),
                 png_bytes: None,
             })
+        }
+        "anim_ik" => {
+            let rig = state.scene.rig.clone().ok_or("no rig in scene; call rig_template or rig_add_bone first")?;
+            let target_name = s1(
+                cmd.get("target").filter(|v| !v.is_null())
+                    .or_else(|| cmd.get("socket").filter(|v| !v.is_null()))
+                    .or_else(|| cmd.get("bone")),
+                "",
+            ).trim().to_string();
+            if target_name.is_empty() {
+                return Err("anim_ik requires 'target' (bone or socket name, e.g. 'foot_L', 'hand_R', or 'socket_hand_R')".into());
+            }
+            let pole = if let Some(pv) = cmd.get("pole").filter(|v| !v.is_null()) {
+                Some(Vec3::from_arr(f3_strict(Some(pv), [0.0; 3], "pole", false)?))
+            } else {
+                None
+            };
+            let keep_end_orient = b1(cmd.get("keep_end_orient"), false);
+            let use_tail = b1(cmd.get("use_tail"), false);
+            let default_weight = finite_f1(cmd.get("weight"), 1.0, "weight")?.clamp(0.0, 1.0);
+            let default_end_rot = if let Some(ev) = cmd.get("end_rot_deg").filter(|v| !v.is_null()) {
+                Some(f3_strict(Some(ev), [0.0; 3], "end_rot_deg", false)?)
+            } else {
+                None
+            };
+            let clip_name = s1(cmd.get("clip").filter(|v| !v.is_null()).or_else(|| cmd.get("name")), "").trim().to_string();
+            let apply_pose = b1(cmd.get("apply_pose"), clip_name.is_empty() && cmd.get("pos").filter(|v| !v.is_null()).is_some());
+
+            if apply_pose {
+                let pos_v = cmd.get("pos").filter(|v| !v.is_null())
+                    .ok_or("anim_ik with apply_pose=true requires 'pos': [x, y, z]")?;
+                let target_p = Vec3::from_arr(f3_strict(Some(pos_v), [0.0; 3], "pos", false)?);
+                let (updates, reach_err) = crate::rig::solve_two_bone_ik_single(
+                    &rig, &state.scene.active_pose, &target_name, target_p, pole,
+                    keep_end_orient, default_end_rot, default_weight, use_tail,
+                )?;
+                state.push_undo(&format!("anim_ik:pose:{target_name}"));
+                let mut bones_hit = Vec::with_capacity(updates.len());
+                for (bn, rot_deg) in updates {
+                    let entry = state.scene.active_pose.entry(bn.clone()).or_default();
+                    entry.rot_deg = rot_deg;
+                    entry.rot_quat = None;
+                    bones_hit.push(bn);
+                }
+                let resp = json!({
+                    "ok": true, "cmd": "anim_ik", "applied_to_pose": true,
+                    "target": target_name, "bones": bones_hit,
+                    "max_reach_error_m": (reach_err * 10000.0).round() / 10000.0,
+                    "op_ms": ms(t0)
+                });
+                return attach_optional_render(state, cmd, resp, false, false);
+            }
+
+            if clip_name.is_empty() {
+                return Err("anim_ik requires 'clip' (or pass pos=[x,y,z] with apply_pose=true for live posing)".into());
+            }
+            let orig_clip = state.scene.animations.get(&clip_name)
+                .ok_or_else(|| format!("animation clip '{clip_name}' not found"))?.clone();
+            let extend = b1(cmd.get("extend"), false);
+            let ease_s = s1(cmd.get("ease"), "smooth").trim().to_ascii_lowercase();
+            let ease_smooth = match ease_s.as_str() {
+                "smooth" | "smoothstep" => true,
+                "linear" => false,
+                other => return Err(format!("unknown anim_ik ease '{other}'; valid: smooth, linear")),
+            };
+            let samples_opt = if let Some(sv) = cmd.get("samples").filter(|v| !v.is_null()) {
+                Some(pos_usize_arg(Some(sv), 24, "samples")?)
+            } else {
+                None
+            };
+            let keys_arr = cmd.get("keys").and_then(|v| v.as_array())
+                .ok_or("anim_ik requires 'keys': [[time, x, y, z], ...] or [{time, pos, weight?, end_rot_deg?}, ...]")?;
+            let mut ik_keys: Vec<crate::rig::IkTargetKey> = Vec::with_capacity(keys_arr.len());
+            let mut max_key_t = orig_clip.duration;
+            for (idx, item) in keys_arr.iter().enumerate() {
+                let (t, target, w, er) = if let Some(a) = item.as_array() {
+                    if a.len() < 4 {
+                        return Err(format!("anim_ik keys[{idx}] array requires [time, x, y, z] (optional 5th element weight)"));
+                    }
+                    let t = a[0].as_f64().ok_or_else(|| format!("anim_ik keys[{idx}][0] time must be number"))? as f32;
+                    let x = a[1].as_f64().ok_or_else(|| format!("anim_ik keys[{idx}][1] x must be number"))? as f32;
+                    let y = a[2].as_f64().ok_or_else(|| format!("anim_ik keys[{idx}][2] y must be number"))? as f32;
+                    let z = a[3].as_f64().ok_or_else(|| format!("anim_ik keys[{idx}][3] z must be number"))? as f32;
+                    let w = a.get(4).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(default_weight);
+                    if !(t.is_finite() && x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite()) {
+                        return Err(format!("anim_ik keys[{idx}] contains non-finite values"));
+                    }
+                    (t, Vec3::new(x, y, z), w.clamp(0.0, 1.0), default_end_rot)
+                } else if let Some(obj) = item.as_object() {
+                    let t = finite_f1(obj.get("time"), 0.0, "time")?;
+                    let p_v = obj.get("pos").filter(|v| !v.is_null())
+                        .or_else(|| obj.get("target").filter(|v| !v.is_null()))
+                        .ok_or_else(|| format!("anim_ik keys[{idx}] object requires 'pos': [x, y, z]"))?;
+                    let p = Vec3::from_arr(f3_strict(Some(p_v), [0.0; 3], "pos", false)?);
+                    let w = finite_f1(obj.get("weight"), default_weight, "weight")?.clamp(0.0, 1.0);
+                    let er = if let Some(ev) = obj.get("end_rot_deg").filter(|v| !v.is_null()) {
+                        Some(f3_strict(Some(ev), [0.0; 3], "end_rot_deg", false)?)
+                    } else {
+                        default_end_rot
+                    };
+                    (t, p, w, er)
+                } else {
+                    return Err(format!("anim_ik keys[{idx}] must be [time, x, y, z] or {{time, pos}}"));
+                };
+                if t < 0.0 {
+                    return Err(format!("anim_ik keys[{idx}] time {t} must be >= 0.0"));
+                }
+                if !extend && t > orig_clip.duration + 1e-4 {
+                    return Err(format!("anim_ik keys[{idx}] time {t} exceeds clip '{clip_name}' duration {} (pass extend=true)", orig_clip.duration));
+                }
+                if extend && t > max_key_t { max_key_t = t; }
+                ik_keys.push(crate::rig::IkTargetKey { time: t, target, weight: w, end_rot_deg: er });
+            }
+            let mut work_clip = orig_clip;
+            work_clip.duration = max_key_t;
+            let mut report = crate::rig::bake_anim_ik_clip(
+                &rig, &mut work_clip, &target_name, &ik_keys, pole, keep_end_orient, ease_smooth, samples_opt, use_tail,
+            )?;
+            state.push_undo(&format!("anim_ik:{clip_name}:{target_name}"));
+            state.scene.animations.insert(clip_name, work_clip);
+            report["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: report, png_bytes: None })
         }
         "anim_preset" => {
             let preset = s1(cmd.get("preset").or_else(|| cmd.get("kind")), "walk");
