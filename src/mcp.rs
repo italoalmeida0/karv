@@ -183,11 +183,16 @@ fn allowed_actions_for_tool(tool: &str) -> Option<&'static [&'static str]> {
             "guide", "schema", "docs", "set_prelude", "get_prelude", "new", "open", "save",
             "list_projects", "list_parts", "stats", "game_budget", "undo", "redo", "snapshot", "restore",
             "snapshots", "ref_set", "plan_set", "approve_part", "lock_part", "stage_status",
+            "stage", "stage_end", "module_begin", "module_end", "set_var", "get_var", "vars", "bbox", "part_info",
         ]),
         "karv_clay" => Some(&["clay_init", "clay_add", "clay_remove", "clay_list", "clay_build"]),
         "karv_part" => Some(&[
             "add_part", "create", "loft", "extrude", "lathe", "hollow_frame", "gem", "card", "leaf_card", "foliage_card", "tube", "ribbon", "spike", "sweep", "body", "body_hull", "silhouette_body",
-            "mirror_part", "set_material", "material", "mat", "boolean", "bevel", "shell", "solidify", "cut_mesh", "tailor_cut",
+            "mirror_part", "define_material", "set_material", "material", "mat", "set_group", "bbox", "part_info", "surface_point", "attach_to_socket",
+            "boolean", "bevel", "shell", "solidify", "cut_mesh", "tailor_cut",
+            "zone_set", "zone_from_bones", "zone_list",
+            "sculpt_curve", "deform_arap", "subdivide_zone", "fit_2d", "tex_displace", "inflate_2d_shape",
+            "hair_groom", "fur_groom", "cloth_fit", "cloth_drape",
             "inset_extrude", "inset", "array", "array_curve", "curve_array", "uv_unwrap", "paint_fill", "paint_faces", "paint_region",
             "paint_wear", "displace_detail", "place_on", "align_part", "align", "snap_align", "scatter_on", "duplicate", "dup", "merge", "join",
             "mirror", "symmetrize", "conform", "shrinkwrap", "wrap", "conform_group", "measure_gap",
@@ -198,22 +203,23 @@ fn allowed_actions_for_tool(tool: &str) -> Option<&'static [&'static str]> {
             "mesh_diagnose", "mesh_repair", "split_islands", "bake_textures",
         ]),
         "karv_texture" => Some(&[
-            "tex_new", "tex_load", "tex_list", "tex_delete",
-            "tex_bake", "tex_bake_mesh", "tex_project", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
+            "tex_new", "tex_load", "tex_from_part", "tex_list", "tex_delete",
+            "tex_bake", "tex_bake_mesh", "tex_project", "tex_project_multiview", "tex_zone_mask", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide",
         ]),
         "karv_lattice" => Some(&["lattice_init", "lattice_move", "lattice_bake", "lattice_clear"]),
         "karv_handles" => Some(&["handles_init", "handle_move", "handles_list", "morph_save", "morph_set", "morph_list"]),
         "karv_rig" => Some(&[
             "rig_template", "rig_transform", "rig_add_bone", "rig_remove_bone", "rig_add_socket", "rig_remove_socket", "rig_list",
-            "rig_bind_part", "rig_auto_bind", "rig_skin_part", "rig_transfer_weights", "rig_set_weights", "pose_set", "pose_reset",
+            "bone_pos", "socket_pos", "attach_to_socket",
+            "rig_bind_part", "rig_auto_bind", "rig_skin_part", "rig_transfer_weights", "rig_set_weights", "rig_apply_pose_as_rest", "pose_to_rest", "rig_inspect", "rig_xray", "pose_set", "pose_reset",
             "morph_save", "morph_set", "morph_list",
         ]),
         "karv_anim" => Some(&[
-            "anim_create", "anim_keyframe", "anim_ik", "anim_preset", "anim_list", "anim_delete",
+            "anim_create", "anim_keyframe", "anim_get", "anim_delete_keyframe", "anim_ik", "anim_preset", "anim_list", "anim_delete",
             "anim_diagnose", "anim_sheet", "anim_video", "turntable",
         ]),
         "karv_inspect" => Some(&[
-            "inspect", "render", "diff", "ref_compare", "part_compare",
+            "inspect", "render", "diff", "ref_compare", "part_compare", "rig_inspect", "rig_xray",
             "light_add", "light_list", "light_delete", "light_clear", "set_environment",
         ]),
         "karv_ref" => Some(&[
@@ -236,7 +242,7 @@ fn map_tool_to_cmd(tool: &str, args: &mut Value) -> Result<Value, String> {
         "karv_sculpt" => {
             // Allow sculpt brushes passed directly as `brush` (default cmd="sculpt")
             if let Some(act) = obj.get("action").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                if !matches!(act, "sculpt" | "grab" | "inflate" | "deflate" | "smooth" | "flatten" | "pinch" | "crease" | "stroke" | "noise" | "paint" | "paint_fill" | "paint_faces" | "paint_region" | "deform") {
+                if !matches!(act, "sculpt" | "sculpt_curve" | "deform_arap" | "grab" | "inflate" | "deflate" | "smooth" | "flatten" | "pinch" | "crease" | "stroke" | "noise" | "paint" | "paint_fill" | "paint_faces" | "paint_region" | "deform") {
                     return Err(format!("invalid action '{act}' for tool '{tool}'"));
                 }
                 act.to_string()
@@ -278,7 +284,7 @@ fn map_tool_to_cmd(tool: &str, args: &mut Value) -> Result<Value, String> {
         obj.insert("cmd".into(), json!("schema"));
     } else if cmd_str == "docs" {
         if let Some(prev) = obj.get("cmd").cloned() {
-            if prev.as_str() != Some("docs") {
+            if tool == "karv_docs" || prev.as_str() != Some("docs") {
                 obj.entry("command").or_insert(prev);
             }
         }
@@ -296,14 +302,20 @@ fn tool_schemas() -> Value {
     json!([
         {
             "name": "karv_docs",
-            "description": "Search or read focused karv docs & exact command schemas on demand (topics: index, workflow, modeling, hardsurface, sculpt, materials, textures, lighting, reference, rigging, animation, morphs, export, script).",
+            "description": "Wiki-style smart docs & batch schema lookup in 1 call: combine topics[], cmds[] (globs like 'rig_*' supported), and ranked OR/regex/synonym queries[] (e.g. 'cloth | hair | /^tex_bake/'), returning related commands & workflow tips automatically.",
             "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "topic": { "type": "string" },
-                    "query": { "type": "string" },
-                    "cmd": { "type": "string" }
+                    "topic": { "type": "string", "description": "Single topic or comma/pipe list (index, workflow, modeling, hardsurface, sculpt, materials, textures, lighting, reference, rigging, animation, morphs, export, script)" },
+                    "topics": { "type": "array", "items": { "type": "string" }, "description": "Batch fetch multiple topic guides in 1 call" },
+                    "cmd": { "type": "string", "description": "Single command, glob ('rig_*'), or comma/pipe list" },
+                    "cmds": { "type": "array", "items": { "type": "string" }, "description": "Batch fetch multiple command schemas + related suggestions in 1 call" },
+                    "query": { "type": "string", "description": "Ranked search supporting OR ('a | b'), /regex/, globs, domain synonyms & fuzzy matching" },
+                    "queries": { "type": "array", "items": { "type": "string" }, "description": "Run multiple smart searches in 1 call" },
+                    "regex": { "type": "boolean", "description": "Treat query/queries as case-insensitive regular expressions" },
+                    "limit": { "type": "integer", "description": "Max commands returned per query (default 15, max 60)" },
+                    "include_related_schemas": { "type": "boolean", "description": "Inline 1-line schemas for suggested related_commands" }
                 }
             }
         },
@@ -315,7 +327,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["guide", "schema", "docs", "set_prelude", "get_prelude", "new", "open", "save", "list_projects", "list_parts", "stats", "game_budget", "undo", "redo", "snapshot", "restore", "snapshots", "ref_set", "plan_set", "approve_part", "lock_part", "stage_status"] },
+                    "action": { "type": "string", "enum": ["guide", "schema", "docs", "set_prelude", "get_prelude", "new", "open", "save", "list_projects", "list_parts", "stats", "game_budget", "undo", "redo", "snapshot", "restore", "snapshots", "ref_set", "plan_set", "approve_part", "lock_part", "stage_status", "stage", "stage_end", "module_begin", "module_end", "set_var", "get_var", "vars", "bbox", "part_info"] },
                     "name": { "type": "string" },
                     "part": { "type": "string" },
                     "path": { "type": "string" },
@@ -333,7 +345,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["clay_init", "clay_add", "clay_remove", "clay_build"] },
+                    "action": { "type": "string", "enum": ["clay_init", "clay_add", "clay_remove", "clay_list", "clay_build"] },
                     "part": { "type": "string" },
                     "id": { "type": "string" },
                     "shape": { "type": "string" },
@@ -351,7 +363,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["add_part", "import_mesh", "mesh_diagnose", "mesh_repair", "split_islands", "bake_textures", "loft", "extrude", "lathe", "hollow_frame", "gem", "card", "tube", "ribbon", "spike", "sweep", "body", "mirror_part", "set_material", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array", "array_curve", "uv_unwrap", "uv_transform", "paint_fill", "paint_wear", "displace_detail", "place_on", "align_part", "scatter_on", "duplicate", "merge", "mirror", "symmetrize", "conform", "conform_group", "measure_gap", "contact", "wrap_band", "group_transform", "group_visible", "solo_group", "move_verts", "transform", "delete", "rename", "visible", "shade", "recolor", "subdivide", "decimate", "make_lods", "bake_ao"] },
+                    "action": { "type": "string", "enum": ["add_part", "import_mesh", "mesh_diagnose", "mesh_repair", "split_islands", "bake_textures", "loft", "extrude", "lathe", "hollow_frame", "gem", "card", "tube", "ribbon", "spike", "sweep", "body", "mirror_part", "define_material", "set_material", "set_group", "bbox", "part_info", "surface_point", "attach_to_socket", "zone_set", "zone_from_bones", "zone_list", "sculpt_curve", "deform_arap", "subdivide_zone", "fit_2d", "tex_displace", "inflate_2d_shape", "hair_groom", "fur_groom", "cloth_fit", "cloth_drape", "boolean", "bevel", "shell", "cut_mesh", "inset_extrude", "array", "array_curve", "uv_unwrap", "uv_transform", "paint_fill", "paint_wear", "displace_detail", "place_on", "align_part", "scatter_on", "duplicate", "merge", "mirror", "symmetrize", "conform", "conform_group", "measure_gap", "contact", "wrap_band", "group_transform", "group_visible", "solo_group", "move_verts", "transform", "delete", "rename", "visible", "shade", "recolor", "subdivide", "decimate", "make_lods", "bake_ao"] },
                     "part": { "type": "string" },
                     "name": { "type": "string" },
                     "path": { "oneOf": [{ "type": "string" }, { "type": "array" }] },
@@ -390,7 +402,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["lattice_init", "lattice_move", "lattice_bake"] },
+                    "action": { "type": "string", "enum": ["lattice_init", "lattice_move", "lattice_bake", "lattice_clear"] },
                     "part": { "type": "string" }
                 },
                 "required": ["action", "part"]
@@ -404,7 +416,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["handles_init", "handles_list", "handle_move"] },
+                    "action": { "type": "string", "enum": ["handles_init", "handles_list", "handle_move", "morph_save", "morph_set", "morph_list"] },
                     "part": { "type": "string" }
                 },
                 "required": ["action", "part"]
@@ -418,7 +430,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["rig_template", "rig_add_bone", "rig_remove_bone", "rig_add_socket", "rig_remove_socket", "rig_list", "rig_transform", "rig_bind_part", "rig_auto_bind", "rig_skin_part", "rig_transfer_weights", "rig_set_weights", "pose_set", "pose_reset", "morph_save", "morph_set", "morph_list"] },
+                    "action": { "type": "string", "enum": ["rig_template", "rig_add_bone", "rig_remove_bone", "rig_add_socket", "rig_remove_socket", "rig_list", "bone_pos", "socket_pos", "attach_to_socket", "rig_transform", "rig_bind_part", "rig_auto_bind", "rig_skin_part", "rig_transfer_weights", "rig_set_weights", "rig_apply_pose_as_rest", "pose_to_rest", "rig_inspect", "rig_xray", "pose_set", "pose_reset", "morph_save", "morph_set", "morph_list"] },
                     "preset": { "type": "string" },
                     "part": { "type": "string" },
                     "bone": { "type": "string" },
@@ -435,7 +447,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["anim_create", "anim_keyframe", "anim_ik", "anim_preset", "anim_list", "anim_delete", "anim_diagnose", "anim_sheet", "anim_video", "turntable"] },
+                    "action": { "type": "string", "enum": ["anim_create", "anim_keyframe", "anim_get", "anim_delete_keyframe", "anim_ik", "anim_preset", "anim_list", "anim_delete", "anim_diagnose", "anim_sheet", "anim_video", "turntable"] },
                     "clip": { "type": "string" },
                     "preset": { "type": "string" },
                     "mode": { "type": "string", "enum": ["shaded", "toon", "studio", "pathtrace"] },
@@ -461,8 +473,8 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["inspect", "diff", "ref_compare", "part_compare", "light_add", "light_list", "light_delete", "light_clear", "set_environment"] },
-                    "mode": { "type": "string", "enum": ["shaded", "toon", "studio", "pathtrace", "clay", "flat", "wire", "normal", "uv", "depth", "zones", "diff"] },
+                    "action": { "type": "string", "enum": ["inspect", "diff", "ref_compare", "part_compare", "rig_inspect", "rig_xray", "light_add", "light_list", "light_delete", "light_clear", "set_environment"] },
+                    "mode": { "type": "string", "enum": ["shaded", "toon", "studio", "pathtrace", "clay", "flat", "unlit", "lookdev_strip", "rig_xray", "wire", "normal", "uv", "depth", "zones", "diff"] },
                     "lighting": { "type": "string", "enum": ["studio", "daylight", "miami", "sunset", "night_neon", "dramatic"] },
                     "samples": { "type": "integer" },
                     "bounces": { "type": "integer" },
@@ -496,7 +508,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["ref_set", "ref_calibrate", "ref_solve_camera", "ref_unproject", "ref_point", "ref_ruler", "ref_measure_feature", "ref_analyze", "ref_trace_seed", "ref_trace_set", "ref_trace_edit", "ref_trace_view", "ref_trace_to_3d", "fit_to_ref", "ref_grid", "ref_crop", "ref_pick", "ref_palette", "ref_measure", "ref_contour", "ref_compare", "part_compare"] },
+                    "action": { "type": "string", "enum": ["ref_set", "ref_calibrate", "ref_solve_camera", "ref_unproject", "ref_point", "ref_ruler", "ref_measure_feature", "ref_analyze", "ref_trace_seed", "ref_trace_set", "ref_trace_edit", "ref_trace_clear", "ref_trace_view", "ref_trace_to_3d", "fit_to_ref", "ref_grid", "ref_crop", "ref_pick", "ref_palette", "ref_measure", "ref_contour", "ref_compare", "part_compare"] },
                     "path": { "type": "string" },
                     "name": { "type": "string" },
                     "part": { "type": "string" },
@@ -507,17 +519,21 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "karv_script",
-            "description": "Run isolated Python 3 script (`import karv`) in-process — fastest way to batch 10..500 modeling/rigging/material calls (512MB, 250k calls, 120s; atomic rollback on error; call karv.docs(...) inside scripts).",
+            "description": "Run isolated Python 3 script(s) (`import karv`) in-process from inline `code`, a disk `.py` `path`, or ordered `paths[]` — supports local sibling `import`, `karv.include()`, `karv.stage()` caching, `karv.module_begin/end()`, `params` dict, and inline render return (512MB, 250k calls, 120s).",
             "annotations": rw,
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": true,
                 "properties": {
                     "code": { "type": "string" },
+                    "path": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "params": { "type": "object" },
                     "no_prelude": { "type": "boolean" },
+                    "rollback": { "type": "boolean" },
                     "render": { "type": "boolean" },
                     "out": { "type": "string" }
-                },
-                "required": ["code"]
+                }
             }
         },
         {
@@ -543,7 +559,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "properties": {
-                    "action": { "type": "string", "enum": ["tex_new", "tex_load", "tex_list", "tex_delete", "tex_bake", "tex_bake_mesh", "tex_project", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide"] },
+                    "action": { "type": "string", "enum": ["tex_new", "tex_load", "tex_from_part", "tex_list", "tex_delete", "tex_bake", "tex_bake_mesh", "tex_project", "tex_project_multiview", "tex_zone_mask", "tex_inspect", "tex_apply", "tex_export", "tex_uv_guide"] },
                     "name": { "type": "string" },
                     "part": { "type": "string" },
                     "path": { "type": "string" },

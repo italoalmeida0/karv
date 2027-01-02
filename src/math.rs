@@ -478,8 +478,37 @@ pub fn parse_color_strict(s: &str) -> Result<[f32; 3], String> {
             ]);
         }
     }
+    if h.is_ascii() && h.len() == 8 {
+        if let (Ok(r), Ok(g), Ok(b), Ok(_a)) = (
+            u8::from_str_radix(&h[0..2], 16),
+            u8::from_str_radix(&h[2..4], 16),
+            u8::from_str_radix(&h[4..6], 16),
+            u8::from_str_radix(&h[6..8], 16),
+        ) {
+            return Ok([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]);
+        }
+    }
+    if h.is_ascii() && h.len() == 4 {
+        if let (Ok(r), Ok(g), Ok(b), Ok(_a)) = (
+            u8::from_str_radix(&h[0..1], 16),
+            u8::from_str_radix(&h[1..2], 16),
+            u8::from_str_radix(&h[2..3], 16),
+            u8::from_str_radix(&h[3..4], 16),
+        ) {
+            return Ok([
+                (r * 17) as f32 / 255.0,
+                (g * 17) as f32 / 255.0,
+                (b * 17) as f32 / 255.0,
+            ]);
+        }
+    }
+    if low.starts_with("rgb(") || low.starts_with("rgba(") || low.starts_with("hsl(") || low.starts_with("hsla(") {
+        if let Some([r, g, b, _]) = crate::tex2d::parse_color_str(&low) {
+            return Ok([r, g, b]);
+        }
+    }
     Err(format!(
-        "invalid color '{s}'; use #RRGGBB (e.g. #e04f4f), #RGB, [r,g,b], or an English color name (red, green, blue, white, black, gray, orange, yellow, brown, skin, cyan, gold, silver, navy, cream, pink, purple, olive)"
+        "invalid color '{s}'; use #RRGGBB (e.g. #e04f4f), #RGB, #RRGGBBAA, rgb(...), hsl(...), [r,g,b], or an English color name (red, green, blue, white, black, gray, orange, yellow, brown, skin, cyan, gold, silver, navy, cream, pink, purple, olive)"
     ))
 }
 

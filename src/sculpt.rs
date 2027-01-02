@@ -54,6 +54,9 @@ pub struct BrushMask {
     pub z_range: Option<[f32; 2]>,
     /// Optional axis symmetry mirror ('x', 'y', 'z')
     pub sym: Option<char>,
+    /// Optional per-vertex semantic zone weight mask in `[0.0, 1.0]` (feathered at zone boundaries)
+    #[serde(skip)]
+    pub vert_weights: Option<Vec<f32>>,
 }
 
 impl BrushMask {
@@ -75,6 +78,17 @@ impl BrushMask {
         }
         true
     }
+    #[inline]
+    pub fn vert_weight(&self, vi: usize, p: Vec3) -> f32 {
+        if !self.allowed(p) {
+            return 0.0;
+        }
+        if let Some(ref vw) = self.vert_weights {
+            vw.get(vi).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
     fn sym_centers(&self, pos: Vec3) -> Vec<Vec3> {
         if let Some(ax) = self.sym {
             let m = pos.mirror_axis(ax);
@@ -95,8 +109,9 @@ pub fn brush_grab(mesh: &mut Mesh, pos: Vec3, radius: f32, delta: Vec3, falloff:
         .enumerate()
         .map(|(i, _)| if i == 1 { delta.mirror_axis(mask.sym.unwrap_or('x')) } else { delta })
         .collect();
-    for p in &mut mesh.positions {
-        if !mask.allowed(*p) {
+    for (vi, p) in mesh.positions.iter_mut().enumerate() {
+        let zw = mask.vert_weight(vi, *p);
+        if zw <= 1e-5 {
             continue;
         }
         let mut total_d = Vec3::ZERO;
@@ -105,10 +120,10 @@ pub fn brush_grab(mesh: &mut Mesh, pos: Vec3, radius: f32, delta: Vec3, falloff:
             let w = falloff.eval(p.dist(c), radius);
             if w > max_w {
                 max_w = w;
-                total_d = deltas[i] * w;
+                total_d = deltas[i] * (w * zw);
             }
         }
-        if max_w > 1e-5 {
+        if max_w * zw > 1e-5 {
             *p += total_d;
             changed += 1;
         }
@@ -124,13 +139,15 @@ pub fn brush_inflate(mesh: &mut Mesh, pos: Vec3, radius: f32, amount: f32, fallo
     let centers = mask.sym_centers(pos);
     let normals = mesh.normals.clone();
     for (i, p) in mesh.positions.iter_mut().enumerate() {
-        if !mask.allowed(*p) {
+        let zw = mask.vert_weight(i, *p);
+        if zw <= 1e-5 {
             continue;
         }
         let mut w = 0.0f32;
         for &c in &centers {
             w = w.max(falloff.eval(p.dist(c), radius));
         }
+        w *= zw;
         if w > 1e-5 {
             *p += normals[i] * (amount * w);
             changed += 1;
@@ -201,17 +218,25 @@ pub fn brush_smooth(
     let global = radius <= 0.0;
     let centers = mask.sym_centers(pos);
     let mut gweights = vec![0.0f32; ng];
+    let mut g_zw = vec![0.0f32; ng];
+    if let Some(ref vw) = mask.vert_weights {
+        for (vi, &gid) in vert_gid.iter().enumerate() {
+            g_zw[gid] = g_zw[gid].max(vw.get(vi).copied().unwrap_or(0.0).clamp(0.0, 1.0));
+        }
+    } else {
+        g_zw.fill(1.0);
+    }
     for g in 0..ng {
         let p = gid_pos[g];
-        if !mask.allowed(p) { continue; }
+        if !mask.allowed(p) || g_zw[g] <= 1e-5 { continue; }
         gweights[g] = if global {
-            1.0
+            g_zw[g]
         } else {
             let mut mw = 0.0f32;
             for &c in &centers {
                 mw = mw.max(falloff.eval(p.dist(c), radius));
             }
-            mw
+            mw * g_zw[g]
         };
     }
     let affected = (0..nv).filter(|&i| gweights[vert_gid[i]] > 1e-5).count();
@@ -273,7 +298,7 @@ pub fn brush_flatten(
         let mut avg_n = Vec3::ZERO;
         let mut w_sum = 0.0f32;
         for (i, &p) in mesh.positions.iter().enumerate() {
-            let w = falloff.eval(p.dist(c), radius);
+            let w = falloff.eval(p.dist(c), radius) * mask.vert_weight(i, p);
             if w > 1e-5 {
                 avg_p += p * w;
                 avg_n += mesh.normals[i] * w;
@@ -290,11 +315,12 @@ pub fn brush_flatten(
         } else {
             avg_n.norm_or(Vec3::Y)
         };
-        for p in &mut mesh.positions {
-            if !mask.allowed(*p) {
+        for (vi, p) in mesh.positions.iter_mut().enumerate() {
+            let zw = mask.vert_weight(vi, *p);
+            if zw <= 1e-5 {
                 continue;
             }
-            let w = falloff.eval(p.dist(c), radius) * strength.clamp(0.0, 1.0);
+            let w = falloff.eval(p.dist(c), radius) * strength.clamp(0.0, 1.0) * zw;
             if w > 1e-5 {
                 let d = (*p - plane_p).dot(plane_n);
                 *p -= plane_n * (d * w);
@@ -317,8 +343,9 @@ pub fn brush_pinch(
 ) -> usize {
     let centers = mask.sym_centers(pos);
     let mut changed = 0;
-    for p in &mut mesh.positions {
-        if !mask.allowed(*p) {
+    for (vi, p) in mesh.positions.iter_mut().enumerate() {
+        let zw = mask.vert_weight(vi, *p);
+        if zw <= 1e-5 {
             continue;
         }
         let mut best_w = 0.0f32;
@@ -330,8 +357,9 @@ pub fn brush_pinch(
                 best_c = c;
             }
         }
-        if best_w > 1e-5 {
-            *p += (best_c - *p) * (strength.clamp(-1.0, 0.95) * best_w);
+        let bw = best_w * zw;
+        if bw > 1e-5 {
+            *p += (best_c - *p) * (strength.clamp(-1.0, 0.95) * bw);
             changed += 1;
         }
     }
@@ -357,7 +385,8 @@ pub fn brush_crease_stroke(
     let sym_ax = mask.sym;
 
     for (i, p) in mesh.positions.iter_mut().enumerate() {
-        if !mask.allowed(*p) {
+        let zw = mask.vert_weight(i, *p);
+        if zw <= 1e-5 {
             continue;
         }
         let mut best_d = f32::INFINITY;
@@ -391,8 +420,8 @@ pub fn brush_crease_stroke(
         }
         if best_d < radius {
             let u = best_d / radius;
-            let w_groove = (1.0 - u).powi(3);
-            let w_pinch = (1.0 - u * u).max(0.0);
+            let w_groove = (1.0 - u).powi(3) * zw;
+            let w_pinch = (1.0 - u * u).max(0.0) * zw;
             // Pull inward along normal + pinch slightly toward centerline
             *p -= normals[i] * (depth * w_groove);
             *p += (best_cp - *p) * (pinch.clamp(0.0, 0.7) * w_pinch * 0.4);
@@ -419,7 +448,8 @@ pub fn brush_noise(
     let normals = mesh.normals.clone();
     let mut changed = 0;
     for (i, p) in mesh.positions.iter_mut().enumerate() {
-        if !mask.allowed(*p) {
+        let zw = mask.vert_weight(i, *p);
+        if zw <= 1e-5 {
             continue;
         }
         let w = if let Some(c) = pos {
@@ -427,9 +457,9 @@ pub fn brush_noise(
             if let Some(ax) = mask.sym {
                 mw = mw.max(falloff.eval(p.dist(c.mirror_axis(ax)), radius));
             }
-            mw
+            mw * zw
         } else {
-            1.0
+            zw
         };
         if w > 1e-5 {
             let n = fbm3(*p * freq, octaves.clamp(1, 5), seed);
@@ -484,11 +514,13 @@ pub fn deform_modifier(mesh: &mut Mesh, kind: &str, axis: char, amount: f32, piv
     .max(1e-4);
 
     let mut changed = 0;
-    for p in &mut mesh.positions {
-        if !mask.allowed(*p) {
+    for (vi, p) in mesh.positions.iter_mut().enumerate() {
+        let zw = mask.vert_weight(vi, *p);
+        if zw <= 1e-5 {
             continue;
         }
-        let rel = *p - center;
+        let orig_p = *p;
+        let rel = orig_p - center;
         let t = match axis {
             'x' | 'X' => rel.x / (h * 0.5),
             'z' | 'Z' => rel.z / (h * 0.5),
@@ -564,6 +596,9 @@ pub fn deform_modifier(mesh: &mut Mesh, kind: &str, axis: char, amount: f32, piv
             }
             _ => continue,
         }
+        if zw < 0.9999 {
+            *p = orig_p.lerp(*p, zw);
+        }
         changed += 1;
     }
     mesh.compute_normals();
@@ -577,13 +612,15 @@ pub fn paint_sphere(mesh: &mut Mesh, pos: Vec3, radius: f32, color: [f32; 3], st
     let mut vert_w = vec![0.0f32; mesh.positions.len()];
     let mut changed = 0;
     for (i, &p) in mesh.positions.iter().enumerate() {
-        if !mask.allowed(p) {
+        let zw = mask.vert_weight(i, p);
+        if zw <= 1e-5 {
             continue;
         }
         let mut w = 0.0f32;
         for &c in &centers {
             w = w.max(falloff.eval(p.dist(c), radius));
         }
+        w *= zw;
         if w > 1e-5 {
             vert_w[i] = w;
             mesh.colors[i] = lerp_color(mesh.colors[i], color, w * str_c);
@@ -678,12 +715,22 @@ pub fn paint_faces_textured(mesh: &mut Mesh, p: &PaintParams, mask: &BrushMask) 
         if !mask.allowed(cen) {
             continue;
         }
+        let face_zw = if let Some(ref vw) = mask.vert_weights {
+            let z = (vw.get(a as usize).copied().unwrap_or(0.0)
+                + vw.get(b as usize).copied().unwrap_or(0.0)
+                + vw.get(c as usize).copied().unwrap_or(0.0))
+                * (1.0 / 3.0);
+            if z <= 1e-5 { continue; }
+            z
+        } else {
+            1.0
+        };
         if let Some([lo, hi]) = p.box_range.map(|(lo, hi)| [lo, hi]) {
             if cen.x < lo[0] || cen.x > hi[0] || cen.y < lo[1] || cen.y > hi[1] || cen.z < lo[2] || cen.z > hi[2] {
                 continue;
             }
         }
-        let mut w = p.strength.clamp(0.0, 1.0);
+        let mut w = p.strength.clamp(0.0, 1.0) * face_zw;
         if p.sphere.is_some() {
             let mut best = 0.0f32;
             for &sc in &centers {
@@ -741,7 +788,12 @@ pub fn paint_faces_textured(mesh: &mut Mesh, p: &PaintParams, mask: &BrushMask) 
         // Keep vertex colors loosely synchronized when painting whole part
         if p.faces.is_none() && p.sphere.is_none() && p.box_range.is_none() && p.normal_dir.is_none() {
             for vi in [a, b, c] {
-                mesh.colors[vi as usize] = lerp_color(mesh.colors[vi as usize], target, w * 0.5);
+                let vzw = mask.vert_weights.as_ref()
+                    .map(|vw| vw.get(vi as usize).copied().unwrap_or(0.0).clamp(0.0, 1.0))
+                    .unwrap_or(1.0);
+                if vzw > 1e-5 {
+                    mesh.colors[vi as usize] = lerp_color(mesh.colors[vi as usize], target, w * 0.5 * vzw);
+                }
             }
         }
         changed += 1;
@@ -1220,6 +1272,8 @@ pub fn symmetrize_mesh(mesh: &mut Mesh, axis: char) {
     // 1) Exact half-space clip of all triangles against `coord >= 0`
     let mut pos_half = Mesh::new();
     pos_half.flat_shading = mesh.flat_shading;
+    pos_half.normal_target = mesh.normal_target.clone();
+    pos_half.normal_blend = mesh.normal_blend;
     let lerp_col = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
         [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
     };

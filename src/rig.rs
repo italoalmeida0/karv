@@ -511,12 +511,24 @@ fn is_held_weapon_part(name: &str, group: &str) -> bool {
     ))
 }
 
+#[allow(dead_code)]
 pub fn build_rig_template(
     scene: &SceneData,
     preset: &str,
     auto_fit: bool,
     floor_y_opt: Option<f32>,
     fingers: bool,
+) -> RigData {
+    build_rig_template_ex(scene, preset, auto_fit, floor_y_opt, fingers, "auto")
+}
+
+pub fn build_rig_template_ex(
+    scene: &SceneData,
+    preset: &str,
+    auto_fit: bool,
+    floor_y_opt: Option<f32>,
+    fingers: bool,
+    fit_mode: &str,
 ) -> RigData {
     let (all_body_parts, disconnected_parts) = detect_primary_body_parts(scene);
     // Exclude tall held weapons (spear, bow, staff, sword, polearm...) from auto-fit body height/center/arm-reach!
@@ -572,7 +584,7 @@ pub fn build_rig_template(
 
     let key = preset.to_ascii_lowercase();
     let want_fingers = fingers || key.contains("finger") || key.contains("hand");
-    let mut bones = if key == "quadruped" {
+    let bones = if key == "quadruped" {
         // Measure REAL leg stance (fz, bz, sx) & head/tail extents directly from lower-35% body vertices
         // so quadruped bones land dead-center inside legs, spine, neck, head, and tail (works for both multi-part & sculpted meshes!).
         let mut leg_min_z = f32::INFINITY;
@@ -925,18 +937,27 @@ pub fn build_rig_template(
         ]
     };
 
-    // Optional full 5-finger articulated hands (thumb, index, middle, ring, pinky × 2 phalanges on L & R),
-    // fitted directly to real finger parts when present or anatomically extended past the knuckles!
+    let mut rig = RigData {
+        bones,
+        part_bindings: BTreeMap::new(),
+        floating_parts: disconnected_parts,
+        sockets: Vec::new(),
+    };
+    let fm = fit_mode.trim().to_ascii_lowercase();
+    if auto_fit && (fm == "topology" || fm == "topo" || fm == "auto") && key != "quadruped" {
+        refine_humanoid_rig_by_topology(scene, &body_parts, &mut rig, min_y, h, cx, cz, fm == "topology" || fm == "topo");
+    }
+
+    // Optional full 5-finger articulated hands (added AFTER topology refinement so all 20 finger bones anchor cleanly to refined hand_L/hand_R!)
     if want_fingers && key != "quadruped" {
         let mut add_hand_fingers = |hand_name: &str, suffix: &str| {
-            let Some(hb) = bones.iter().find(|b| b.name == hand_name).cloned() else { return; };
+            let Some(hb) = rig.bones.iter().find(|b| b.name == hand_name).cloned() else { return; };
             let wh = Vec3::from_arr(hb.head);
             let wt = Vec3::from_arr(hb.tail);
             let dir = (wt - wh).norm_or(if suffix == "_L" { Vec3::X } else { -Vec3::X });
             let hand_len = (wt - wh).len().max(h * 0.045);
             let fwd = Vec3::Z;
             let up = dir.cross(fwd).norm_or(Vec3::Y);
-            // Check if real finger parts exist near this hand to anchor finger bone tips directly on them!
             let side_sign = if suffix == "_L" { 1.0f32 } else { -1.0f32 };
             let mut finger_parts: Vec<(String, Aabb)> = Vec::new();
             for pname in &body_parts {
@@ -952,7 +973,6 @@ pub fn build_rig_template(
                     }
                 }
             }
-            // Disambiguate 0-based (finger0..3 / f0..3) vs 1-based (finger1..4 / f1..4) so middle & ring NEVER collide on the same part!
             let zero_based = finger_parts.iter().any(|(pn, _)| pn.contains("finger0") || pn.contains("f0"));
             let finger_specs: [(&str, f32, f32, f32, &[&str]); 5] = if zero_based {
                 [
@@ -972,7 +992,6 @@ pub fn build_rig_template(
                 ]
             };
             for (fname, along, z_off, flen_scale, hints) in finger_specs {
-                // If an exact named/numbered finger mesh exists near this hand, span base->tip along its actual bounding box!
                 let matched_bb = finger_parts.iter()
                     .find(|(pn, _)| hints.iter().any(|h_tok| pn.contains(h_tok)))
                     .map(|(_, bb)| *bb);
@@ -993,20 +1012,430 @@ pub fn build_rig_template(
                 };
                 let n1 = format!("{fname}_1{suffix}");
                 let n2 = format!("{fname}_2{suffix}");
-                bones.push(Bone { name: n1.clone(), parent: Some(hand_name.into()), head: base.to_arr(), tail: mid.to_arr(), roll_deg: 0.0 });
-                bones.push(Bone { name: n2, parent: Some(n1), head: mid.to_arr(), tail: tip.to_arr(), roll_deg: 0.0 });
+                rig.bones.push(Bone { name: n1.clone(), parent: Some(hand_name.into()), head: base.to_arr(), tail: mid.to_arr(), roll_deg: 0.0 });
+                rig.bones.push(Bone { name: n2, parent: Some(n1), head: mid.to_arr(), tail: tip.to_arr(), roll_deg: 0.0 });
             }
         };
         add_hand_fingers("hand_L", "_L");
         add_hand_fingers("hand_R", "_R");
     }
+    rig
+}
 
-    RigData {
-        bones,
-        part_bindings: BTreeMap::new(),
-        floating_parts: disconnected_parts,
-        sockets: Vec::new(),
+/// Geodesic BFS mesh-branch topology limb refiner (`fit_mode="topology"`).
+/// Places arm & leg joints directly inside the actual mesh branches for ANY pose
+/// (arms hanging down at sides, A-pose, T-pose, raised arms, child, heavy build)!
+#[allow(clippy::too_many_arguments)]
+fn refine_humanoid_rig_by_topology(
+    scene: &SceneData,
+    body_parts: &std::collections::HashSet<String>,
+    rig: &mut RigData,
+    min_y: f32,
+    h: f32,
+    cx: f32,
+    cz: f32,
+    force_topology: bool,
+) {
+    // 1) Collect all body vertices & weld into a clean connectivity graph (weld_eps keeps armpit gaps separate!)
+    let mut all_pos: Vec<Vec3> = Vec::new();
+    let mut all_tris: Vec<[usize; 3]> = Vec::new();
+    for pname in body_parts {
+        let Some(p) = scene.parts.get(pname) else { continue };
+        let base = all_pos.len();
+        all_pos.extend_from_slice(&p.mesh.positions);
+        for &[a, b, c] in &p.mesh.indices {
+            all_tris.push([base + a as usize, base + b as usize, base + c as usize]);
+        }
     }
+    if all_pos.len() < 40 || all_tris.is_empty() {
+        return;
+    }
+
+    // Weld nearby vertices using a tight cell (0.008 * h) so continuous limbs connect while armpit/leg gaps stay split
+    let cell = (h * 0.008).clamp(1e-4, 0.02);
+    let inv = 1.0f64 / cell as f64;
+    let mut gmap: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(all_pos.len());
+    let mut v2g = vec![0usize; all_pos.len()];
+    let mut gpos: Vec<Vec3> = Vec::new();
+    let mut gcnt: Vec<u32> = Vec::new();
+    for (i, &p) in all_pos.iter().enumerate() {
+        let k = ((p.x as f64 * inv).round() as i64, (p.y as f64 * inv).round() as i64, (p.z as f64 * inv).round() as i64);
+        let g = *gmap.entry(k).or_insert_with(|| {
+            let id = gpos.len();
+            gpos.push(Vec3::ZERO);
+            gcnt.push(0);
+            id
+        });
+        v2g[i] = g;
+        gpos[g] += p;
+        gcnt[g] += 1;
+    }
+    let ng = gpos.len();
+    for g in 0..ng {
+        gpos[g] = gpos[g] * (1.0 / gcnt[g].max(1) as f32);
+    }
+    let mut adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ng];
+    for &[a, b, c] in &all_tris {
+        let (ga, gb, gc) = (v2g[a], v2g[b], v2g[c]);
+        for (u, v) in [(ga, gb), (gb, gc), (gc, ga)] {
+            if u != v && !adj[u].iter().any(|&(nb, _)| nb == v) {
+                let d = gpos[u].dist(gpos[v]);
+                adj[u].push((v, d));
+                adj[v].push((u, d));
+            }
+        }
+    }
+
+    // 2) Seed Dijkstra from the chest/upper-torso core near (cx, min_y + 0.72*h, cz)
+    let torso_seed_target = Vec3::new(cx, min_y + h * 0.72, cz);
+    let mut seed_nodes: Vec<usize> = Vec::new();
+    let mut best_seed = 0usize;
+    let mut best_sd = f32::INFINITY;
+    let seed_rad = h * 0.08;
+    for g in 0..ng {
+        let d = gpos[g].dist(torso_seed_target);
+        if d < best_sd { best_sd = d; best_seed = g; }
+        if d < seed_rad && (gpos[g].x - cx).abs() < h * 0.06 {
+            seed_nodes.push(g);
+        }
+    }
+    if seed_nodes.is_empty() {
+        seed_nodes.push(best_seed);
+    }
+
+    // Multi-source Dijkstra geodesic distance + parent pointers
+    use std::cmp::Ordering;
+    #[derive(Copy, Clone)]
+    struct State { dist: f32, node: usize }
+    impl PartialEq for State { fn eq(&self, o: &Self) -> bool { self.dist == o.dist && self.node == o.node } }
+    impl Eq for State {}
+    impl Ord for State {
+        fn cmp(&self, o: &Self) -> Ordering {
+            o.dist.total_cmp(&self.dist).then_with(|| self.node.cmp(&o.node))
+        }
+    }
+    impl PartialOrd for State { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
+
+    let mut gdist = vec![f32::INFINITY; ng];
+    let mut parent = vec![usize::MAX; ng];
+    let mut heap = std::collections::BinaryHeap::new();
+    for &s in &seed_nodes {
+        gdist[s] = 0.0;
+        heap.push(State { dist: 0.0, node: s });
+    }
+    while let Some(State { dist, node }) = heap.pop() {
+        if dist > gdist[node] + 1e-6 { continue; }
+        for &(nb, w) in &adj[node] {
+            let nd = dist + w;
+            if nd < gdist[nb] {
+                gdist[nb] = nd;
+                parent[nb] = node;
+                heap.push(State { dist: nd, node: nb });
+            }
+        }
+    }
+
+    // Check if geodesic connected component covers >= 65% of mesh (otherwise e.g. detached multi-part mannequin -> keep standard heuristic unless forced!)
+    let reached = gdist.iter().filter(|d| d.is_finite()).count();
+    if reached * 100 < ng * 65 && !force_topology {
+        return;
+    }
+
+    // Helper: trace geodesic path from extremity tip back toward shoulder/hip root, returning cross-section smoothed 3D points!
+    let trace_limb = |tip_node: usize, stop_predicate: &dyn Fn(Vec3) -> bool| -> Vec<Vec3> {
+        let mut raw_chain: Vec<Vec3> = Vec::new();
+        let mut cur = tip_node;
+        let mut guard = 0usize;
+        while cur != usize::MAX && guard < 4096 {
+            let p = gpos[cur];
+            raw_chain.push(p);
+            if stop_predicate(p) && raw_chain.len() >= 3 {
+                break;
+            }
+            cur = parent[cur];
+            guard += 1;
+        }
+        raw_chain.reverse(); // root -> tip
+        if raw_chain.len() < 3 {
+            return raw_chain;
+        }
+        // Recenter each chain node to the local cross-section centroid within a small ball (moves surface geodesic into interior bone axis!)
+        let limb_r = (h * 0.055).max(0.015);
+        let limb_r2 = limb_r * limb_r;
+        raw_chain.iter().map(|&cp| {
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0usize;
+            for &gp in &gpos {
+                if gp.dist_sq(cp) <= limb_r2 {
+                    sum += gp;
+                    cnt += 1;
+                }
+            }
+            if cnt >= 4 { sum * (1.0 / cnt as f32) } else { cp }
+        }).collect()
+    };
+
+    // Detect if arms are hanging close to torso (where bounding-box arm heuristic struggles!) or force_topology=true
+    let sh_y_est = rig.bones.iter().find(|b| b.name == "upper_arm_L").map(|b| b.head[1]).unwrap_or(min_y + h * 0.78);
+    let sh_x_est = rig.bones.iter().find(|b| b.name == "upper_arm_L").map(|b| (b.head[0] - cx).abs()).unwrap_or(h * 0.11);
+
+    // Find geodesic arm tip on each side (+X = L, -X = R):
+    // Arm tips live in y in [min_y + 0.30*h .. min_y + 0.98*h], |x - cx| > sh_x_est * 0.95, and maximize geodesic distance from chest!
+    for &(side_sign, suf) in &[(1.0f32, "_L"), (-1.0f32, "_R")] {
+        let mut best_arm_tip: Option<(usize, f32)> = None;
+        for g in 0..ng {
+            if !gdist[g].is_finite() { continue; }
+            let p = gpos[g];
+            let sx = (p.x - cx) * side_sign;
+            // Exclude head (above chest & close to centerline) and feet (below 0.30 * h)
+            if p.y < min_y + h * 0.28 || p.y > min_y + h * 0.96 { continue; }
+            if sx < sh_x_est * 0.92 { continue; }
+            // Score prefers long geodesic branch from chest (distinguishes hanging hands right beside hips from hips themselves!)
+            // Hips are close geodesically (~0.25*h from chest), whereas hanging fingertips travel UP to shoulder then DOWN the whole arm (~0.50..0.75*h)!
+            let min_arm_geodesic = h * 0.32;
+            if gdist[g] >= min_arm_geodesic {
+                if best_arm_tip.map(|(_, bd)| gdist[g] > bd).unwrap_or(true) {
+                    best_arm_tip = Some((g, gdist[g]));
+                }
+            }
+        }
+        if let Some((tip_g, tip_gd)) = best_arm_tip {
+            // Only apply in "auto" mode when arm tip is clearly displaced from default heuristic (e.g. arms-down pose!)
+            let cur_hand = rig.bones.iter().find(|b| b.name == format!("hand{suf}")).map(|b| Vec3::from_arr(b.tail)).unwrap_or(Vec3::ZERO);
+            let cur_err = cur_hand.dist(gpos[tip_g]);
+            if force_topology || (tip_gd > h * 0.40 && cur_err > h * 0.09) {
+                let chain = trace_limb(tip_g, &|p: Vec3| (p.x - cx) * side_sign <= sh_x_est * 1.05 && (p.y - sh_y_est).abs() < h * 0.14);
+                if chain.len() >= 4 {
+                    // Sample strictly by cumulative 3D Euclidean arc length (immune to dense hands/locally subdivided joints!)
+                    let mut cum = Vec::with_capacity(chain.len());
+                    cum.push(0.0f32);
+                    for i in 1..chain.len() {
+                        cum.push(cum[i - 1] + chain[i - 1].dist(chain[i]));
+                    }
+                    let total_len = *cum.last().unwrap_or(&0.0);
+                    let sample_at = |frac: f32| -> Vec3 {
+                        if total_len < 1e-6 { return chain[0]; }
+                        let target = frac.clamp(0.0, 1.0) * total_len;
+                        let mut i0 = 0usize;
+                        while i0 + 1 < cum.len() && cum[i0 + 1] < target { i0 += 1; }
+                        let i1 = (i0 + 1).min(chain.len() - 1);
+                        let seg = (cum[i1] - cum[i0]).max(1e-6);
+                        chain[i0].lerp(chain[i1], ((target - cum[i0]) / seg).clamp(0.0, 1.0))
+                    };
+                    let p_sh = sample_at(0.06);
+                    let p_el = sample_at(0.46);
+                    let p_wr = sample_at(0.84);
+                    let p_hd = sample_at(0.98);
+                    let sh_name = format!("shoulder{suf}");
+                    let ua_name = format!("upper_arm{suf}");
+                    let la_name = format!("lower_arm{suf}");
+                    let hd_name = format!("hand{suf}");
+                    if let Some(b) = rig.bones.iter_mut().find(|b| b.name == sh_name) {
+                        b.head = [cx, p_sh.y, p_sh.z];
+                        b.tail = p_sh.to_arr();
+                    }
+                    if let Some(b) = rig.bones.iter_mut().find(|b| b.name == ua_name) {
+                        b.head = p_sh.to_arr();
+                        b.tail = p_el.to_arr();
+                    }
+                    if let Some(b) = rig.bones.iter_mut().find(|b| b.name == la_name) {
+                        b.head = p_el.to_arr();
+                        b.tail = p_wr.to_arr();
+                    }
+                    if let Some(b) = rig.bones.iter_mut().find(|b| b.name == hd_name) {
+                        b.head = p_wr.to_arr();
+                        b.tail = p_hd.to_arr();
+                    }
+                }
+            }
+        }
+    }
+
+    // Also refine leg centerlines in explicit topology mode (handles wide stances, bent knees, children, etc.!)
+    if force_topology {
+        let y_hips = rig.bones.iter().find(|b| b.name == "hips").map(|b| b.head[1]).unwrap_or(min_y + h * 0.50);
+        for &(side_sign, suf) in &[(1.0f32, "_L"), (-1.0f32, "_R")] {
+            let mut best_foot: Option<(usize, f32)> = None;
+            for g in 0..ng {
+                if !gdist[g].is_finite() { continue; }
+                let p = gpos[g];
+                if p.y > min_y + h * 0.16 { continue; }
+                if (p.x - cx) * side_sign < 0.0 { continue; }
+                if best_foot.map(|(_, bd)| gdist[g] > bd).unwrap_or(true) {
+                    best_foot = Some((g, gdist[g]));
+                }
+            }
+            if let Some((foot_g, _)) = best_foot {
+                let chain = trace_limb(foot_g, &|p: Vec3| p.y >= y_hips);
+                if chain.len() >= 4 {
+                    // Sample strictly by cumulative 3D Euclidean arc length (immune to dense boots/knees!)
+                    let mut cum = Vec::with_capacity(chain.len());
+                    cum.push(0.0f32);
+                    for i in 1..chain.len() {
+                        cum.push(cum[i - 1] + chain[i - 1].dist(chain[i]));
+                    }
+                    let total_len = *cum.last().unwrap_or(&0.0);
+                    let sample_at = |frac: f32| -> Vec3 {
+                        if total_len < 1e-6 { return chain[0]; }
+                        let target = frac.clamp(0.0, 1.0) * total_len;
+                        let mut i0 = 0usize;
+                        while i0 + 1 < cum.len() && cum[i0 + 1] < target { i0 += 1; }
+                        let i1 = (i0 + 1).min(chain.len() - 1);
+                        let seg = (cum[i1] - cum[i0]).max(1e-6);
+                        chain[i0].lerp(chain[i1], ((target - cum[i0]) / seg).clamp(0.0, 1.0))
+                    };
+                    let p_hip = sample_at(0.04);
+                    let p_knee = sample_at(0.48);
+                    let p_ank = sample_at(0.88);
+                    let p_toe = sample_at(0.99);
+                    let ul = format!("upper_leg{suf}");
+                    let ll = format!("lower_leg{suf}");
+                    let ft = format!("foot{suf}");
+                    if let Some(b) = rig.bones.iter_mut().find(|b| b.name == ul) {
+                        b.head = p_hip.to_arr();
+                        b.tail = p_knee.to_arr();
+                    }
+                    if let Some(b) = rig.bones.iter_mut().find(|b| b.name == ll) {
+                        b.head = p_knee.to_arr();
+                        b.tail = p_ank.to_arr();
+                    }
+                    if let Some(b) = rig.bones.iter_mut().find(|b| b.name == ft) {
+                        b.head = p_ank.to_arr();
+                        b.tail = [p_toe.x, min_y + h * 0.015, p_toe.z.max(p_ank.z + h * 0.06)];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Permanently bake the active skeletal pose into rest geometry, bones, and sockets (`rig_apply_pose_as_rest`)!
+/// Lets an artist pose arms/shoulders/limbs cleanly via `pose_set` / `anim_ik` and freeze it as the new rest pose
+/// with ZERO elbow kinks or armpit tears, keeping all skin weights and sockets 100% synchronized!
+pub fn apply_pose_as_rest(scene: &mut SceneData) -> Result<Value, String> {
+    let rig_snap = scene.rig.clone().ok_or("no rig in scene; call rig_template first")?;
+    if scene.active_pose.is_empty() {
+        return Ok(json!({
+            "ok": true, "cmd": "rig_apply_pose_as_rest",
+            "parts_baked": 0, "bones_updated": 0, "sockets_updated": 0,
+            "warnings": ["active_pose is empty; nothing changed"]
+        }));
+    }
+    let xforms = compute_bone_transforms(&rig_snap, &scene.active_pose);
+    let idx_map: HashMap<&str, usize> = rig_snap.bones.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+
+    // 1) Bake deformed vertex positions & rotate morph target deltas for every rigged/bound part
+    //    Match evaluate_posed_scene precedence: check per-vertex skin_joints BEFORE rigid part_bindings!
+    let mut parts_baked = 0usize;
+    let mut verts_baked = 0usize;
+    for (pname, part) in &mut scene.parts {
+        let nv = part.mesh.positions.len();
+        if part.mesh.skin_joints.len() == nv
+            && part.mesh.skin_weights.len() == nv
+            && !part.mesh.skin_joints.is_empty()
+        {
+            let orig = part.mesh.positions.clone();
+            for vi in 0..nv {
+                let js = part.mesh.skin_joints[vi];
+                let ws = part.mesh.skin_weights[vi];
+                let mut acc = Vec3::ZERO;
+                let mut wsum = 0.0f32;
+                for slot in 0..4 {
+                    let w = ws[slot];
+                    let bi = js[slot] as usize;
+                    if w > 1e-6 && bi < xforms.len() {
+                        acc += xforms[bi].transform_point(orig[vi]) * w;
+                        wsum += w;
+                    }
+                }
+                if wsum > 1e-6 {
+                    part.mesh.positions[vi] = acc * (1.0 / wsum);
+                }
+            }
+            // Transform morph target deltas using full 4-bone weighted linear blend (zero seams at multi-bone joints!)
+            for deltas in part.mesh.morph_targets.values_mut() {
+                if deltas.len() == nv {
+                    for vi in 0..nv {
+                        let js = part.mesh.skin_joints[vi];
+                        let ws = part.mesh.skin_weights[vi];
+                        let d0 = Vec3::from_arr(deltas[vi]);
+                        let mut acc = Vec3::ZERO;
+                        let mut wsum = 0.0f32;
+                        for slot in 0..4 {
+                            let w = ws[slot];
+                            let bi = js[slot] as usize;
+                            if w > 1e-6 && bi < xforms.len() {
+                                let dv = d0.mul_comp(xforms[bi].world_scale);
+                                acc += xforms[bi].delta_rot.rot_vec(dv) * w;
+                                wsum += w;
+                            }
+                        }
+                        if wsum > 1e-6 {
+                            deltas[vi] = (acc * (1.0 / wsum)).to_arr();
+                        }
+                    }
+                }
+            }
+            part.mesh.compute_normals();
+            part.lattice = None;
+            part.handles.clear();
+            parts_baked += 1;
+            verts_baked += nv;
+        } else if let Some(bname) = rig_snap.part_bindings.get(pname) {
+            if let Some(&bi) = idx_map.get(bname.as_str()) {
+                let xf = xforms[bi];
+                for v in &mut part.mesh.positions {
+                    *v = xf.transform_point(*v);
+                }
+                for deltas in part.mesh.morph_targets.values_mut() {
+                    for d in deltas.iter_mut() {
+                        let dv = Vec3::from_arr(*d).mul_comp(xf.world_scale);
+                        *d = xf.delta_rot.rot_vec(dv).to_arr();
+                    }
+                }
+                for hh in &mut part.handles {
+                    hh.pos = xf.transform_point(hh.pos);
+                    hh.normal = xf.delta_rot.rot_vec(hh.normal).norm_or(hh.normal);
+                }
+                part.mesh.compute_normals();
+                part.lattice = None;
+                parts_baked += 1;
+                verts_baked += nv;
+            }
+        }
+    }
+
+    // 2) Update every bone's rest head/tail and every socket's offset/rot_deg to match the baked pose
+    let mut bones_updated = 0usize;
+    let mut sockets_updated = 0usize;
+    if let Some(ref mut rig) = scene.rig {
+        for (bi, b) in rig.bones.iter_mut().enumerate() {
+            if bi < xforms.len() {
+                b.head = xforms[bi].world_head.to_arr();
+                b.tail = xforms[bi].world_tail.to_arr();
+                bones_updated += 1;
+            }
+        }
+        for sock in &mut rig.sockets {
+            if let Some(&bi) = idx_map.get(sock.bone.as_str()) {
+                let xf = xforms[bi];
+                let scaled_off = Vec3::from_arr(sock.offset).mul_comp(xf.world_scale);
+                sock.offset = xf.delta_rot.rot_vec(scaled_off).to_arr();
+                let new_q = xf.delta_rot.mul(Quat::from_euler_xyz_deg(sock.rot_deg)).norm();
+                sock.rot_deg = new_q.to_euler_xyz_deg();
+                sockets_updated += 1;
+            }
+        }
+    }
+    scene.active_pose.clear();
+    Ok(json!({
+        "ok": true,
+        "cmd": "rig_apply_pose_as_rest",
+        "parts_baked": parts_baked,
+        "verts_baked": verts_baked,
+        "bones_updated": bones_updated,
+        "sockets_updated": sockets_updated,
+    }))
 }
 
 /// Check whether character geometry appears oriented sideways along +/-X instead of the standard +Z front!
@@ -3786,6 +4215,7 @@ pub fn diagnose_animation(
 }
 
 /// Render an 8–12 frame animation contact sheet in ONE image with timeline, frame timestamps, and visual error badges!
+#[allow(clippy::too_many_arguments)]
 pub fn render_anim_sheet(
     scene: &SceneData,
     clip: &AnimClip,
@@ -3794,6 +4224,10 @@ pub fn render_anim_sheet(
     yaw_deg: Option<f32>,
     pitch_deg: Option<f32>,
     mode: RenderMode,
+    lighting: &str,
+    samples: u32,
+    max_bounces: u32,
+    denoise: bool,
     show_skeleton: bool,
     floor_y: f32,
     panel_w: u32,
@@ -3829,6 +4263,7 @@ pub fn render_anim_sheet(
     // sequentially to avoid N*N thread oversubscription, while raster modes parallelize across frames.
     let mut panels: Vec<Framebuffer> = Vec::with_capacity(n);
     let view_s = view.to_string();
+    let lighting_s = lighting.to_string();
     let dur = clip.duration.max(1e-4);
     let render_one = |i: usize| -> Framebuffer {
         let mut s_with_pose = scene.clone();
@@ -3837,6 +4272,10 @@ pub fn render_anim_sheet(
         opts.width = pw;
         opts.height = ph;
         opts.mode = mode;
+        opts.lighting = lighting_s.clone();
+        opts.samples = samples;
+        opts.max_bounces = max_bounces;
+        opts.denoise = denoise;
         opts.sheet = false;
         opts.view = view_s.clone();
         opts.yaw_deg = yaw_deg;
@@ -4365,4 +4804,54 @@ pub fn bake_anim_ik_clip(
         "keyframes_written": added,
         "max_reach_error_m": (max_reach_err * 10000.0).round() / 10000.0,
     }))
+}
+
+/// Swap left/right naming conventions (`_L`<->`_R`, `.L`<->`.R`, `left`<->`right`) for X-mirrored bones.
+pub fn swap_lr_bone_name(name: &str) -> Option<String> {
+    if let Some(s) = name.strip_suffix("_L") { return Some(format!("{s}_R")); }
+    if let Some(s) = name.strip_suffix("_R") { return Some(format!("{s}_L")); }
+    if let Some(s) = name.strip_suffix("_l") { return Some(format!("{s}_r")); }
+    if let Some(s) = name.strip_suffix("_r") { return Some(format!("{s}_l")); }
+    if let Some(s) = name.strip_suffix(".L") { return Some(format!("{s}.R")); }
+    if let Some(s) = name.strip_suffix(".R") { return Some(format!("{s}.L")); }
+    if let Some(s) = name.strip_prefix("L_") { return Some(format!("R_{s}")); }
+    if let Some(s) = name.strip_prefix("R_") { return Some(format!("L_{s}")); }
+    if let Some(s) = name.strip_prefix("left_") { return Some(format!("right_{s}")); }
+    if let Some(s) = name.strip_prefix("right_") { return Some(format!("left_{s}")); }
+    if let Some(s) = name.strip_prefix("Left") { return Some(format!("Right{s}")); }
+    if let Some(s) = name.strip_prefix("Right") { return Some(format!("Left{s}")); }
+    if let Some(pos) = name.find("_L_") {
+        return Some(format!("{}_R_{}", &name[..pos], &name[pos + 3..]));
+    }
+    if let Some(pos) = name.find("_R_") {
+        return Some(format!("{}_L_{}", &name[..pos], &name[pos + 3..]));
+    }
+    None
+}
+
+/// Build an index remap table mapping each bone index to its X-mirrored twin index (or itself if center bone).
+pub fn build_lr_bone_remap(rig: &RigData) -> Vec<u16> {
+    let idx_map: HashMap<&str, usize> = rig.bones.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    rig.bones.iter().enumerate().map(|(i, b)| {
+        if let Some(twin) = swap_lr_bone_name(&b.name) {
+            if let Some(&ti) = idx_map.get(twin.as_str()) {
+                return ti as u16;
+            }
+        }
+        i as u16
+    }).collect()
+}
+
+/// Remap `skin_joints[start_vert..]` using an L<->R bone remap table (fixes X-mirrored skinning!).
+pub fn remap_skin_joints_slice(skin_joints: &mut [[u16; 4]], start_vert: usize, remap: &[u16]) {
+    if remap.is_empty() || start_vert >= skin_joints.len() {
+        return;
+    }
+    for js in &mut skin_joints[start_vert..] {
+        for j in js.iter_mut() {
+            if let Some(&mapped) = remap.get(*j as usize) {
+                *j = mapped;
+            }
+        }
+    }
 }

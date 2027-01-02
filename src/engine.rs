@@ -1,6 +1,6 @@
 use crate::io::{base64_encode, encode_png_bytes, export_glb, export_obj, export_stl, load_image_rgba, load_project, save_project};
 use crate::math::{Vec3, parse_color, parse_color_strict};
-use crate::mesh::{StrandPoint, make_card, make_cylinder_caps, make_extrude, make_gem, make_hollow_frame, make_icosphere, make_lathe, make_loft_rings, make_param_loft, make_strand_ext, make_subdiv_box, make_torus};
+use crate::mesh::{StrandPoint, make_card, make_cylinder_caps, make_extrude, make_gem, make_hollow_frame, make_icosphere, make_loft_rings, make_param_loft, make_strand_ext, make_subdiv_box, make_torus};
 use crate::py_sandbox;
 use crate::ref_tools::{ref_contour, ref_grid_render, ref_measure, ref_palette, ref_pick};
 use crate::ref_vision::{
@@ -157,6 +157,7 @@ fn is_valid_uv_mode(s: &str) -> bool {
     matches!(
         s.trim().to_ascii_lowercase().as_str(),
         "box" | "world_box" | "world" | "triplanar" | "atlas" | "smart" | "unique" | "slope" | "roof"
+        | "head_cyl" | "face" | "anatomical" | "lscm" | "conformal" | "zone_atlas" | "zones"
         | "spherical" | "sphere" | "cylindrical" | "cylinder"
         | "planar" | "planar_x" | "planar_y" | "planar_z" | "top" | "ground" | "floor" | "front" | "side"
     )
@@ -251,7 +252,10 @@ fn is_valid_lighting(s: &str) -> bool {
 fn is_valid_render_mode(s: &str) -> bool {
     matches!(
         s.trim().to_ascii_lowercase().as_str(),
-        "" | "shaded" | "toon" | "cel" | "anime" | "flat" | "wire" | "wireframe" | "clay" | "normal" | "normals"
+        "" | "shaded" | "toon" | "cel" | "anime" | "flat" | "unlit" | "albedo" | "basecolor"
+        | "lookdev_strip" | "lookdev" | "albedo_vs_lit"
+        | "rig_xray" | "xray" | "rig_ortho"
+        | "wire" | "wireframe" | "clay" | "normal" | "normals"
         | "uv" | "uvs" | "checker"
         | "depth" | "z" | "zones" | "diff" | "studio" | "pbr" | "raytrace" | "cycles"
         | "pathtrace" | "pt" | "cycles_pt" | "cinema" | "cinematic" | "photoreal"
@@ -270,6 +274,7 @@ fn is_valid_detail_type(s: &str) -> bool {
 /// Validate command keys against allowed parameters and emit "did you mean ...?" on typos!
 fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
     let Some(obj) = cmd.as_object() else { return Ok(()); };
+    const META_KEYS: &[&str] = &["cmd", "action", "render", "render_opts", "include_base64"];
     const RENDER_KEYS: &[&str] = &[
         "cmd", "action", "render", "render_opts", "out", "include_base64",
         "width", "height", "mode", "sheet", "view", "yaw", "pitch", "fov", "fov_deg",
@@ -277,31 +282,40 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "temporal", "temporal_denoise", "exposure", "aperture", "focus_dist",
         "lighting", "shadows", "ssaa", "ao_rays", "grid", "rulers", "wire", "bbox",
         "handles", "lattice", "faces", "verts", "labels", "skeleton", "title",
-        "only_part", "only", "zoom_part", "zoom_box", "region", "crop", "transparent_bg", "transparent", "outline_px", "outline", "outline_color", "slice", "ref_compare", "part_compare",
+        "only_part", "only", "zoom_part", "zoom_bone", "zoom_box", "region", "crop", "transparent_bg", "transparent", "outline_px", "outline", "outline_color", "slice", "ref_compare", "part_compare",
         "ref_crop", "use_ref_camera", "align", "overlay", "ref_marks", "render_marks",
         "mask", "ref_mask", "shadow_reject",
         "parts", "exclude_groups", "exclude_parts", "verbose",
     ];
+    let is_render_cmd = matches!(
+        action,
+        "render" | "inspect" | "diff" | "ref_compare" | "part_compare"
+            | "anim_sheet" | "anim_video" | "turntable"
+    );
+    let allow_render_keys = is_render_cmd || b1(cmd.get("render"), false);
     let allowed: Option<&[&str]> = match action {
         "add_part" | "create" | "loft" | "extrude" | "lathe" | "hollow_frame" | "gem" | "card" | "leaf_card" | "foliage_card" => Some(&[
-            "name", "part", "kind", "shape", "color", "pos", "center", "rot", "rotate_deg", "scale",
+            "name", "part", "kind", "shape", "color", "pos", "center", "rot", "rotate_deg", "rot_deg", "scale",
             "flat", "flat_front", "twist_deg", "tag", "group", "parent", "mirror_x", "radius", "subdiv", "half", "size", "segs",
             "bevel", "thickness", "depth", "sides", "rings", "dome_height", "r_bot", "r_top",
             "major", "minor", "seg_u", "seg_v", "segs_u", "segs_v", "width", "length", "height", "bend_deg", "bend",
-            "arch", "cup", "taper_base", "taper_tip", "pivot", "axis",
-            "points", "samples", "profile", "cap_start", "cap_end",
+            "arch", "cup", "taper_base", "taper_tip", "pivot", "axis", "from", "to", "a", "b",
+            "points", "samples", "profile", "closed_profile", "cap_start", "cap_end",
             "cap_bottom", "cap_top", "closed", "up_hint", "polygon", "init_handles", "handle_count",
+            "material", "tex", "reset_meta",
         ]),
         "tube" | "ribbon" | "spike" => Some(&[
-            "name", "part", "color", "flat", "group", "mirror_x", "up_hint", "radius", "rx", "ry",
+            "name", "part", "color", "flat", "group", "mirror_x", "up_hint", "radius", "rx", "ry", "width",
             "points", "samples", "sides", "profile", "closed", "cap_start", "cap_end", "thickness",
             "twist_deg", "base", "pos", "tip", "mid", "bend", "r_base", "r_mid", "r_tip",
+            "material", "tex", "reset_meta",
         ]),
         "sweep" => Some(&[
             "name", "part", "profile", "profile_preset", "preset", "width", "height",
             "path", "points", "samples", "smooth", "sag", "closed_path", "closed", "closed_profile",
             "scale_start", "scale_end", "twist_deg", "taper", "cap",
             "color", "flat", "group", "mirror_x", "overwrite",
+            "material", "tex", "reset_meta",
         ]),
         "array_curve" | "curve_array" => Some(&[
             "part", "template", "path", "points", "count", "spacing", "smooth", "sag",
@@ -312,42 +326,57 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "body" | "body_hull" | "silhouette_body" => Some(&[
             "name", "part", "plan", "top", "bottom", "power", "powers", "axis",
             "samples", "sides", "smooth", "cap", "color", "flat", "group", "mirror_x", "overwrite",
+            "material", "tex", "reset_meta",
         ]),
         "align_part" | "align" | "snap_align" => Some(&[
             "part", "parts", "group", "target", "my", "anchor", "to", "target_anchor",
             "axes", "match_center", "offset", "move_rig",
         ]),
         "transform" | "move" => Some(&[
-            "part", "translate", "delta", "offset", "rotate_deg", "rot", "scale", "local", "move_rig",
+            "part", "parts", "group", "translate", "delta", "offset", "rotate_deg", "rot_deg", "rot", "scale", "local", "move_rig", "mask_zone", "mask_feather",
         ]),
         "group_transform" => Some(&[
-            "group", "parts", "translate", "offset", "rotate_deg", "rot", "scale", "pivot", "move_rig",
+            "group", "parts", "translate", "offset", "rotate_deg", "rot_deg", "rot", "scale", "pivot", "move_rig",
         ]),
         "subdivide" => Some(&[
-            "part", "levels", "smooth", "crease_angle_deg", "crease_deg",
+            "part", "parts", "group", "levels", "smooth", "crease_angle_deg", "crease_deg",
         ]),
-        "decimate" => Some(&["part", "target_tris"]),
+        "decimate" => Some(&["part", "parts", "group", "target_tris", "ratio"]),
         "make_lods" | "lods" => Some(&[
             "part", "parts", "group", "ratios", "levels", "out_dir", "dir", "prefix",
             "tex_max_sizes", "max_tex_sizes", "keep_in_scene", "keep", "export_glb",
         ]),
         "game_budget" | "budget" => Some(&["part", "parts", "group"]),
+        "define_material" => Some(&[
+            "name", "preset", "type", "color", "tex", "use_preset_color",
+            "metallic", "roughness", "opacity", "ior", "clearcoat", "clearcoat_roughness",
+            "subsurface", "subsurface_color", "sss_color", "anisotropy", "aniso",
+            "anisotropy_rotation", "aniso_rot", "sheen", "emissive", "emissive_strength",
+            "bump_type", "bump_scale", "bump_strength", "normal_scale", "roughness_var", "double_sided",
+        ]),
         "set_material" | "material" | "mat" => Some(&[
-            "part", "parts", "group", "preset", "type", "color", "use_preset_color",
+            "part", "parts", "group", "preset", "type", "material", "tex", "color", "use_preset_color",
             "metallic", "roughness", "opacity", "ior", "clearcoat", "clearcoat_roughness",
             "subsurface", "subsurface_color", "sss_color", "anisotropy", "aniso",
             "anisotropy_rotation", "aniso_rot", "sheen", "emissive", "emissive_strength",
             "bump_type", "bump_scale", "bump_strength", "normal_scale", "roughness_var", "double_sided",
             "clear_textures",
         ]),
-        "recolor" => Some(&["part", "color"]),
+        "set_group" => Some(&["part", "parts", "group", "to"]),
+        "bbox" => Some(&["part", "parts", "group"]),
+        "part_info" => Some(&["part"]),
+        "bone_pos" => Some(&["bone", "name", "posed"]),
+        "socket_pos" => Some(&["socket", "name", "posed"]),
+        "surface_point" => Some(&["target", "part", "point", "pos", "ray_from", "ray_dir", "dir"]),
+        "attach_to_socket" => Some(&["part", "parts", "group", "socket", "anchor", "my", "offset", "rot_deg", "rotate_deg", "rot", "bind"]),
+        "recolor" => Some(&["part", "parts", "group", "color"]),
         "boolean" | "csg" => Some(&[
             "part", "a", "other", "b", "target", "op", "to", "out_part", "res",
             "smooth_k", "blend", "keep_dense", "decimate_tris", "keep_other", "keep",
             "flat", "color", "group",
         ]),
-        "bevel" => Some(&["part", "width", "amount", "segments", "segs", "angle_deg", "angle", "clamp_overlap"]),
-        "shell" | "solidify" => Some(&["part", "thickness", "offset"]),
+        "bevel" => Some(&["part", "parts", "group", "width", "amount", "segments", "segs", "angle_deg", "angle", "clamp_overlap"]),
+        "shell" | "solidify" => Some(&["part", "parts", "group", "thickness", "offset"]),
         "cut_mesh" | "tailor_cut" => Some(&[
             "part", "to", "group", "overwrite", "x_min", "x_max", "y_min", "y_max", "z_min", "z_max",
             "plane", "plane_point", "plane_normal",
@@ -360,40 +389,76 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
             "inset", "extrude", "depth", "individual",
         ]),
         "array" => Some(&[
-            "part", "to", "count", "offset", "rotate_deg", "rot",
+            "part", "to", "count", "offset", "rotate_deg", "rot_deg", "rot",
             "radial_axis", "radial_center", "center", "radial_angle_deg", "angle_deg",
         ]),
-        "displace_detail" => Some(&["part", "detail_type", "kind", "scale", "strength", "seed"]),
+        "displace_detail" => Some(&["part", "parts", "group", "detail_type", "kind", "scale", "strength", "seed", "mask_zone", "mask_feather"]),
+        "zone_set" => Some(&["part", "zone", "name", "mode", "verts", "box_min", "box_max", "center", "pos", "radius", "x_range", "y_range", "z_range", "sym"]),
+        "zone_from_bones" => Some(&["part", "min_weight", "clear_existing", "clear"]),
+        "zone_list" => Some(&["part"]),
+        "sculpt_curve" => Some(&[
+            "part", "points", "pts", "mode", "width_m", "width", "depth_m", "depth", "height_m",
+            "snap_to_surface", "snap", "taper_ends", "samples", "pinch", "sym", "mask_zone", "mask_feather",
+        ]),
+        "deform_arap" => Some(&["part", "handles", "iterations", "iters", "rigidity", "sym", "mask_zone", "mask_feather"]),
+        "subdivide_zone" => Some(&["part", "zone", "zones", "box_min", "box_max", "center", "pos", "radius", "levels", "smooth"]),
+        "fit_2d" => Some(&["part", "landmarks", "front_silhouette", "side_silhouette", "preserve_details", "strength", "sym", "mask_zone", "mask_feather"]),
+        "tex_displace" => Some(&[
+            "part", "canvas", "tex", "name", "channel", "strength_m", "strength", "mid_level",
+            "adaptive_subdiv", "max_levels", "levels", "grad_threshold", "mask_zone", "mask_feather",
+        ]),
+        "inflate_2d_shape" => Some(&[
+            "name", "part", "mask_canvas", "canvas", "tex", "points", "pts", "size", "width", "height",
+            "thickness_m", "thickness", "profile", "res", "relief_m", "relief", "bend_curve", "curve",
+            "color", "flat", "group", "material", "reset_meta",
+        ]),
+        "hair_groom" | "fur_groom" => Some(&[
+            "name", "part", "scalp_part", "scalp", "target", "scalp_zone", "guides", "card_count", "count",
+            "style", "segments", "segs", "gravity", "flyaways", "seed", "color", "root_color", "tip_color",
+            "texture_canvas", "tex", "group", "material", "transfer_rig", "k", "smooth_iters", "reset_meta",
+        ]),
+        "cloth_fit" | "cloth_drape" => Some(&[
+            "part", "target", "targets", "offset_mm", "offset", "stiffness", "drape_steps", "steps",
+            "gravity", "pin_zone", "pin_top_pct", "transfer_rig", "k", "smooth_iters",
+        ]),
+        "rig_apply_pose_as_rest" | "pose_to_rest" => Some(&[]),
+        "rig_inspect" | "rig_xray" => Some(&[
+            "width", "height", "zoom_bone", "zoom_part", "zoom", "labels", "out", "include_base64",
+        ]),
         "sculpt" | "grab" | "inflate" | "deflate" | "smooth" | "flatten" | "pinch" | "crease" | "stroke" | "noise" | "paint" | "deform" | "paint_fill" | "paint_faces" | "paint_region" => Some(&[
-            "part", "parts", "brush", "op", "pos", "center", "radius", "falloff", "sym",
-            "mask_x", "mask_y", "mask_z", "delta", "amount", "strength", "global", "iters", "lambda",
+            "part", "parts", "group", "brush", "op", "pos", "center", "radius", "falloff", "sym",
+            "mask_x", "mask_y", "mask_z", "mask_zone", "mask_feather", "delta", "amount", "strength", "global", "iters", "lambda",
             "taubin", "normal", "points", "from", "to", "depth", "pinch", "amp", "freq", "seed",
             "octaves", "color", "color2", "mix_mode", "mix", "jitter", "hue_jitter", "sat_jitter",
             "noise_freq", "per_face", "faces", "box_min", "box_max", "normal_dir", "min_dot", "max_dot",
             "kind", "modifier", "axis", "pivot", "angle_deg",
         ]),
+        "clay_init" => Some(&["part", "group", "res"]),
+        "clay_list" => Some(&["part"]),
         "clay_add" => Some(&[
             "part", "id", "shape", "op", "blend", "k", "mirror_x", "color", "noise_amp", "noise_freq",
-            "noise_seed", "center", "pos", "radii", "scale", "rotate_deg", "rot", "a", "b", "r_a", "r_b",
+            "noise_seed", "center", "pos", "radii", "scale", "rotate_deg", "rot_deg", "rot", "a", "b", "r_a", "r_b",
             "radius", "half", "size", "bevel", "major", "minor", "thickness", "tube", "points", "point",
-            "normal", "height", "length", "build", "res", "project_iters", "flat", "decimate_tris",
+            "normal", "height", "length", "build", "res", "project_iters", "flat", "decimate_tris", "group",
         ]),
-        "rig_template" | "rig_init" => Some(&["preset", "kind", "auto_fit", "floor_y", "fingers", "hands"]),
+        "rig_template" | "rig_init" => Some(&["preset", "kind", "auto_fit", "floor_y", "fingers", "hands", "fit_mode", "preserve_custom", "keep_sockets"]),
         "rig_add_bone" => Some(&["name", "parent", "head", "tail", "roll_deg"]),
         "rig_remove_bone" => Some(&["bone", "name"]),
-        "rig_add_socket" => Some(&["name", "socket", "bone", "pos", "offset", "rot_deg", "rot"]),
+        "rig_add_socket" => Some(&["name", "socket", "bone", "pos", "offset", "rot_deg", "rotate_deg", "rot"]),
         "rig_remove_socket" => Some(&["name", "socket"]),
-        "rig_transform" => Some(&["translate", "offset", "rotate_deg", "rot", "scale", "pivot"]),
+        "rig_transform" => Some(&["translate", "offset", "rotate_deg", "rot_deg", "rot", "scale", "pivot"]),
         "rig_auto_bind" => Some(&["mode", "joint_blend", "joint_radius", "include_base", "overwrite", "only_unbound", "floating_parts"]),
-        "rig_bind_part" => Some(&["part", "parts", "group", "bone"]),
-        "rig_skin_part" => Some(&["part", "bones", "mode", "joint_blend", "joint_radius"]),
+        "rig_bind_part" => Some(&["part", "parts", "group", "bone", "socket", "snap", "anchor", "offset", "rot_deg", "rotate_deg", "rot"]),
+        "rig_skin_part" => Some(&["part", "parts", "group", "bones", "mode", "joint_blend", "joint_radius"]),
         "rig_transfer_weights" => Some(&["part", "parts", "group", "source", "from", "sources", "source_group", "k", "neighbors", "smooth_iters", "smooth", "max_dist"]),
         "rig_set_weights" => Some(&["part", "bone", "weight", "verts", "center", "pos", "radius"]),
-        "pose_set" => Some(&["bone", "clear", "pos", "poses", "rot", "rot_deg", "scale"]),
+        "pose_set" => Some(&["bone", "clear", "pos", "poses", "rot", "rot_deg", "rotate_deg", "scale"]),
         "anim_create" => Some(&["name", "duration", "fps", "looping"]),
         "anim_delete" => Some(&["clip", "name"]),
         "anim_preset" => Some(&["preset", "kind", "name", "duration", "stride", "arm_swing", "bounce", "height", "lean", "fps"]),
-        "anim_keyframe" => Some(&["clip", "name", "keyframes", "bone", "time", "rot_deg", "rot", "pos", "scale", "extend"]),
+        "anim_keyframe" => Some(&["clip", "name", "keyframes", "bone", "time", "rot_deg", "rotate_deg", "rot", "pos", "scale", "extend"]),
+        "anim_get" => Some(&["clip", "name", "bone", "time_min", "time_max"]),
+        "anim_delete_keyframe" => Some(&["clip", "name", "bone", "time", "time_min", "time_max"]),
         "anim_ik" => Some(&[
             "clip", "name", "target", "bone", "socket", "keys", "pos", "pole",
             "keep_end_orient", "end_rot_deg", "ease", "samples", "weight", "use_tail", "extend", "apply_pose",
@@ -411,10 +476,10 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "morph_save" => Some(&["part", "name", "base_snapshot", "target_part", "restore_base"]),
         "morph_set" => Some(&["part", "name", "weight", "weights"]),
         "morph_list" => Some(&["part"]),
-        "clay_build" => Some(&["part", "res", "project_iters", "smooth_iters", "flat", "decimate_tris"]),
+        "clay_build" => Some(&["part", "res", "project_iters", "smooth_iters", "flat", "decimate_tris", "group", "material", "tex", "reset_meta"]),
         "clay_remove" => Some(&["part", "id"]),
-        "duplicate" | "dup" => Some(&["part", "from", "to", "name", "offset", "translate", "rot", "rotate_deg", "scale", "mirror_x", "mirror_y", "mirror_z", "color", "group", "overwrite"]),
-        "merge" => Some(&["into", "part", "parts", "keep", "weld", "overwrite"]),
+        "duplicate" | "dup" => Some(&["part", "from", "to", "name", "offset", "translate", "rot", "rotate_deg", "rot_deg", "scale", "mirror_x", "mirror_y", "mirror_z", "color", "group", "overwrite"]),
+        "merge" | "join" => Some(&["into", "part", "parts", "keep", "weld", "overwrite"]),
         "mirror" => Some(&["part", "axis"]),
         "mirror_part" => Some(&["part", "from", "to", "name", "axis", "color", "group", "overwrite"]),
         "symmetrize" => Some(&["part", "axis"]),
@@ -422,24 +487,25 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "conform_group" => Some(&["parts", "target", "dir", "offset", "surface_offset", "layer_step"]),
         "place_on" | "snap_to_surface" => Some(&["part", "target", "point", "pos", "ray_from", "ray_dir", "dir", "offset", "surface_offset", "sink", "align_normal", "up_axis", "spin", "spin_deg", "scale"]),
         "scatter_on" => Some(&[
-            "part", "template", "target", "prefix", "group", "count", "min_dist", "normal_min_y", "normal_max_y",
-            "y_range", "offset", "surface_offset", "sink", "align_normal", "up_axis", "up_blend",
+            "part", "template", "target", "prefix", "to", "group", "count", "min_dist", "normal_min_y", "normal_max_y",
+            "y_range", "box_min", "box_max", "clean_old", "offset", "surface_offset", "sink", "align_normal", "up_axis", "up_blend",
             "scale_range", "yaw_jitter_deg", "pitch_range", "roll_range", "merge", "tint_colors", "colors", "color_jitter", "seed",
         ]),
-        "shade" => Some(&["part", "flat", "smooth", "mode", "normal_target", "normal_blend"]),
+        "shade" => Some(&["part", "parts", "group", "flat", "smooth", "mode", "normal_target", "normal_blend"]),
         "uv_unwrap" => Some(&[
             "part", "parts", "group", "mode", "scale", "uv_scale", "tile_size",
-            "offset", "uv_offset", "rotate_deg", "uv_rotate_deg", "flip_u", "flip_v",
+            "offset", "uv_offset", "rotate_deg", "rot_deg", "angle_deg", "uv_rotate_deg", "flip_u", "flip_v",
         ]),
         "uv_transform" => Some(&[
             "part", "parts", "group", "scale", "uv_scale",
-            "offset", "uv_offset", "rotate_deg", "uv_rotate_deg", "flip_u", "flip_v",
+            "offset", "uv_offset", "rotate_deg", "rot_deg", "angle_deg", "uv_rotate_deg", "flip_u", "flip_v",
         ]),
         "tex_new" => Some(&["name", "tex", "size", "width", "height", "tile", "bg", "color", "alpha", "bg_height", "height_val", "rough", "roughness", "metallic", "metal", "emissive"]),
         "tex_load" => Some(&["name", "tex", "path", "channel", "tile"]),
+        "tex_from_part" => Some(&["name", "tex", "part", "tile"]),
         "tex_list" => Some(&[]),
         "tex_delete" => Some(&["name", "tex"]),
-        "tex_transform" => Some(&["name", "tex", "translate", "tx", "ty", "x", "y", "rotate_deg", "angle", "scale", "sx", "sy"]),
+        "tex_transform" => Some(&["name", "tex", "translate", "tx", "ty", "x", "y", "rotate_deg", "rot_deg", "angle_deg", "angle", "rot", "scale", "sx", "sy"]),
         "tex_pop_transform" | "tex_reset_transform" | "tex_layer_begin" => Some(&["name", "tex"]),
         "tex_layer_end" => Some(&["name", "tex", "opacity", "alpha", "blend", "blur"]),
         "tex_clip" => Some(&["name", "tex", "points", "pts", "d", "path", "cx", "cy", "x", "y", "r", "radius", "rx", "ry", "w", "width", "h", "height", "corner_radius"]),
@@ -451,7 +517,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
             "x0", "y0", "x1", "y1", "smooth", "len", "length", "text", "size", "align", "letter_spacing", "thickness",
             "color", "fill", "grad", "gradient", "alpha", "blend", "stroke", "stroke_width", "line_width",
             "cap", "join", "dash", "shadow", "blur", "stroke_only", "clip_next",
-            "height", "height_grad", "height_blend", "height_alpha",
+            "height", "pbr_height", "elevation", "height_grad", "height_blend", "height_alpha",
             "rough", "roughness", "rough_grad", "roughness_grad", "rough_alpha",
             "metallic", "metal", "metallic_grad", "metallic_alpha",
             "emissive", "emissive_strength", "emissive_alpha", "ao", "ao_alpha",
@@ -459,7 +525,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         ]),
         "tex_blade" => Some(&[
             "name", "tex", "x", "y", "len", "length", "width", "w", "angle_deg", "angle", "bend",
-            "colors", "color", "color2", "tip_color", "height", "height_range", "rough", "roughness", "shadow", "alpha",
+            "colors", "color", "color2", "tip_color", "height", "pbr_height", "elevation", "height_range", "rough", "roughness", "shadow", "alpha",
         ]),
         "tex_crack" => Some(&["name", "tex", "points", "pts", "width", "color", "depth", "rough", "roughness"]),
         "tex_scatter" => Some(&[
@@ -474,7 +540,7 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         ]),
         "tex_expr" => Some(&["name", "tex", "channel", "expr", "blend", "alpha", "preserve_alpha"]),
         "tex_filter" => Some(&[
-            "name", "tex", "filter", "kind", "channel", "radius", "strength", "amount",
+            "name", "tex", "filter", "kind", "channel", "radius", "strength", "amount", "amp",
             "min", "black", "max", "white", "gamma", "hue", "sat", "light", "val", "color", "freq", "seed",
         ]),
         "tex_bake" => Some(&[
@@ -484,14 +550,21 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
         "tex_bake_mesh" => Some(&[
             "name", "tex", "part", "parts", "group", "ao_rays", "rays", "ao_dist", "dist",
             "self_only", "write_ao", "curvature_channel", "curv_channel", "gradient_channel", "grad_channel",
+            "bake_thickness", "thickness_dist", "thickness_channel", "thick_channel",
             "padding", "pad", "curvature_contrast", "contrast", "seed",
         ]),
         "tex_project" => Some(&[
             "name", "tex", "decal", "source", "from", "part", "parts", "group",
             "origin", "pos", "dir", "view", "up", "width", "height", "size",
-            "max_angle_deg", "max_angle", "opacity", "alpha", "blend",
+            "max_angle_deg", "max_angle", "opacity", "alpha", "blend", "mirror_x",
             "project_height", "project_rough", "project_metallic", "project_emissive",
             "padding", "pad",
+        ]),
+        "tex_project_multiview" => Some(&[
+            "name", "tex", "part", "parts", "group", "views", "blend_power", "opacity", "alpha", "padding", "pad",
+        ]),
+        "tex_zone_mask" => Some(&[
+            "name", "tex", "part", "zone", "zones", "mask_name", "feather", "mask_feather", "blur_px", "blur", "padding", "pad", "channel",
         ]),
         "tex_inspect" => Some(&[
             "name", "tex", "view", "tile_2x2", "light", "lighting", "light_pos", "spec",
@@ -501,81 +574,497 @@ fn validate_command_args(action: &str, cmd: &Value) -> Result<(), String> {
             "name", "tex", "part", "parts", "group", "normal_scale", "normal_strength",
             "roughness", "roughness_scale", "metallic", "metallic_scale", "emissive_strength", "alpha_mode", "tint", "keep_vertex_color",
             "uv_mode", "tile_size", "scale", "uv_scale", "offset", "uv_offset",
-            "rotate_deg", "uv_rotate_deg", "flip_u", "flip_v",
+            "rotate_deg", "rot_deg", "angle_deg", "uv_rotate_deg", "flip_u", "flip_v",
         ]),
-        "tex_export" => Some(&["name", "tex", "dir", "prefix", "path", "map", "maps", "size", "normal_format"]),
-        "tex_uv_guide" => Some(&["part", "size", "width", "out", "include_base64"]),
+        "tex_export" => Some(&["name", "tex", "dir", "prefix", "path", "out", "map", "maps", "size", "normal_format"]),
+        "tex_uv_guide" => Some(&["part", "size", "width", "background", "bg", "canvas", "tex", "show_zones", "zones", "out", "include_base64"]),
         "tex_fbm" => Some(&["u", "v", "x", "y", "freq", "octaves", "oct", "seed"]),
         "tex_voronoi" => Some(&["u", "v", "x", "y", "freq", "jitter", "seed"]),
-        "paint_wear" | "cavity_wear" => Some(&["part", "cavity_color", "cavity_strength", "edge_color", "edge_strength"]),
-        "bake_ao" => Some(&["part", "radius", "strength"]),
-        "delete" | "remove" => Some(&["part"]),
+        "paint_wear" | "cavity_wear" => Some(&["part", "parts", "group", "cavity_color", "cavity_strength", "edge_color", "edge_strength"]),
+        "bake_ao" => Some(&["part", "parts", "group", "radius", "strength"]),
+        "delete" | "remove" => Some(&["part", "parts", "group"]),
         "rename" => Some(&["part", "from", "to", "overwrite"]),
-        "visible" => Some(&["part", "visible"]),
+        "visible" => Some(&["part", "parts", "group", "visible"]),
+        "lock_part" => Some(&["part", "parts", "group", "lock", "locked"]),
         "group_visible" | "solo_group" => Some(&["group", "visible", "solo"]),
         "lattice_init" => Some(&["part", "nx", "ny", "nz", "pad"]),
-        "lattice_bake" => Some(&["part"]),
+        "lattice_bake" | "lattice_clear" => Some(&["part"]),
         "handles_init" => Some(&["part", "count"]),
         "handle_move" => Some(&["part", "id", "delta", "along_normal", "radius", "falloff", "sym", "mask_x", "mask_y", "mask_z"]),
-        "wrap_band" | "band" => Some(&["name", "part", "target", "y", "height", "thickness", "offset", "surface_offset", "sides", "tilt_x_deg", "color", "flat"]),
-        "export" => Some(&["path", "format", "bake_pose"]),
+        "wrap_band" | "band" => Some(&["name", "part", "target", "y", "height", "thickness", "offset", "surface_offset", "sides", "tilt_x_deg", "color", "flat", "group", "material", "tex", "reset_meta"]),
+        "export" => Some(&["path", "out", "format", "bake_pose"]),
         "import_mesh" | "import" | "load_mesh" | "import_glb" | "import_obj" | "import_stl" => Some(&[
             "path", "name", "prefix", "group", "replace", "merge_primitives",
             "normalize_height", "height", "scale", "ground", "center",
-            "rotate_deg", "rot", "import_rig", "import_animations",
+            "rotate_deg", "rot_deg", "rot", "import_rig", "import_animations",
             "import_textures", "bake_vertex_colors", "split_islands",
         ]),
-        "mesh_diagnose" => Some(&["part"]),
+        "mesh_diagnose" => Some(&["part", "parts", "group"]),
         "mesh_repair" => Some(&[
-            "part", "weld", "weld_eps", "remove_degenerate", "fix_normals",
+            "part", "parts", "group", "weld", "weld_eps", "remove_degenerate", "fix_normals",
             "fill_holes", "max_hole_edges", "ground", "recenter",
         ]),
         "split_islands" => Some(&["part", "min_tris", "prefix", "group", "delete_source", "weld_check"]),
-        "bake_textures" => Some(&["part", "clear_all_maps"]),
-        "new" | "project_new" => Some(&["name", "clear_ref", "clear_prelude"]),
+        "bake_textures" => Some(&["part", "parts", "group", "clear_all_maps"]),
+        "list_parts" | "parts" => Some(&["group", "prefix"]),
+        "docs" => Some(&[
+            "topic", "topics", "query", "queries", "command", "cmds", "commands", "filter",
+            "regex", "limit", "include_related_schemas", "related",
+        ]),
+        "new" | "project_new" => Some(&["name", "clear_ref", "clear_prelude", "clear_cache", "keep_textures"]),
         "stats" | "status" => Some(&["full", "verbose", "include_parts"]),
-        "batch" => Some(&["commands", "atomic"]),
+        "batch" => Some(&["commands", "atomic", "include_results"]),
+        "script" | "eval" | "py" => Some(&["code", "path", "paths", "params", "no_prelude", "rollback", "out"]),
+        "stage" => Some(&["name", "key", "deps"]),
+        "stage_end" => Some(&["name"]),
+        "module_begin" => Some(&["name", "group"]),
+        "module_end" => Some(&["name", "group", "auto_bind"]),
+        "set_var" => Some(&["key", "name", "value", "vars"]),
+        "get_var" => Some(&["key", "name", "default"]),
+        "vars" => Some(&[]),
         "lattice_move" => Some(&["part", "id", "ijk", "delta", "sym_x", "moves"]),
         "move_verts" | "nudge_verts" => Some(&["part", "ids", "delta", "sym_x"]),
+        "ref_set" | "reference" => Some(&["path"]),
+        "ref_calibrate" | "calibrate" => Some(&["reset", "height", "world_height", "crop", "center_x", "unit_height", "unit_y"]),
+        "ref_point" | "world_point" | "point" => Some(&["x", "y"]),
+        "ref_ruler" | "ruler" | "caliper" => Some(&["spans", "p0", "p1", "label", "crop", "out", "width", "height", "unit_height", "bg"]),
+        "ref_solve_camera" | "solve_camera" => Some(&[
+            "reset", "fov_deg", "fov", "fix_fov", "ortho", "yaw", "pitch", "dist", "target",
+            "ortho_half_h", "ground_ellipse", "ellipse_ratio", "pairs", "part_pairs", "apply",
+            "fit_silhouette", "auto", "manual", "mask", "ref_mask", "shadow_reject", "exclude_groups", "exclude_parts", "parts",
+        ]),
+        "ref_unproject" | "unproject" => Some(&["part", "target", "depth", "plane_x", "plane_y", "plane_z", "z", "points", "x", "u", "y", "v"]),
+        "ref_measure_feature" | "measure_feature" => Some(&["crop", "color", "tolerance", "slices"]),
+        "ref_analyze" | "analyze" | "ref_normals" | "ref_depth" => Some(&["crop", "width", "height", "out"]),
+        "ref_trace_seed" => Some(&["name", "crop", "color", "tolerance", "samples", "closed", "line_color", "width", "height", "bg", "out"]),
+        "ref_trace_set" | "ref_trace" => Some(&["name", "points", "closed", "line_color", "color", "verified", "crop", "width", "height", "bg", "out"]),
+        "ref_trace_edit" => Some(&["name", "move", "delete", "insert", "closed", "verified", "crop", "width", "height", "bg", "out"]),
+        "ref_trace_clear" => Some(&["name"]),
+        "ref_trace_view" => Some(&["names", "active", "crop", "width", "height", "bg", "out"]),
+        "ref_trace_to_3d" => Some(&["name", "kind", "z_ratio", "z", "rings", "center_on_trace", "build", "part", "color", "flat", "depth", "bevel", "radius", "sides", "profile", "flat_front", "group", "material", "tex", "reset_meta"]),
+        "fit_to_ref" | "fit_part_to_ref" => Some(&["part", "ref_crop", "crop", "color", "tolerance", "strength", "sym_x", "scale_z"]),
+        "ref_contour" | "contour" => Some(&["crop", "color", "tolerance", "samples", "map_box"]),
         "ref_pick" | "pick_color" => Some(&["x", "y", "x1", "y1", "radius"]),
+        "ref_palette" | "palette" => Some(&["count"]),
+        "ref_measure" => Some(&["crop"]),
+        "ref_grid" | "ref_crop" => Some(&["crop", "divisions", "width", "height", "palette", "out"]),
         "render" | "inspect" | "diff" | "ref_compare" | "part_compare" => Some(&["snapshot", "baseline"]),
         _ => None,
     };
     if let Some(cmd_keys) = allowed {
         for key in obj.keys() {
-            if RENDER_KEYS.contains(&key.as_str()) || cmd_keys.contains(&key.as_str()) {
+            if META_KEYS.contains(&key.as_str())
+                || cmd_keys.contains(&key.as_str())
+                || (allow_render_keys && RENDER_KEYS.contains(&key.as_str()))
+            {
                 continue;
             }
-            // Semantic parameter alias hints before edit-distance fallback (avoids misleading suggestions like 'tube' -> 'name')
             let semantic_hint: Option<&str> = match key.as_str() {
                 "tube" | "tube_radius" | "minor_radius" => Some("thickness"),
-                "segments" | "subdivisions" => if cmd_keys.contains(&"segments") { Some("segments") } else if cmd_keys.contains(&"segs") { Some("segs") } else if cmd_keys.contains(&"subdiv") { Some("subdiv") } else { None },
+                "segments" | "subdivisions" => {
+                    if cmd_keys.contains(&"segments") { Some("segments") }
+                    else if cmd_keys.contains(&"sides") { Some("sides") }
+                    else if cmd_keys.contains(&"segs") { Some("segs") }
+                    else if cmd_keys.contains(&"subdiv") { Some("subdiv") }
+                    else { None }
+                }
                 "diameter" => Some("radius"),
                 "position" | "origin" | "location" => if cmd_keys.contains(&"pos") { Some("pos") } else if cmd_keys.contains(&"center") { Some("center") } else { None },
-                "rotation" | "angles" => if cmd_keys.contains(&"rot") { Some("rot") } else if cmd_keys.contains(&"rotate_deg") { Some("rotate_deg") } else { None },
-                "single" => if RENDER_KEYS.contains(&"sheet") { Some("sheet") } else { None },
+                "rotation" | "angles" => if cmd_keys.contains(&"rot_deg") { Some("rot_deg") } else if cmd_keys.contains(&"rotate_deg") { Some("rotate_deg") } else if cmd_keys.contains(&"rot") { Some("rot") } else { None },
+                "align" => if cmd_keys.contains(&"my") { Some("my") } else { None },
+                "out" => if cmd_keys.contains(&"path") { Some("path") } else { None },
+                "single" => if allow_render_keys { Some("sheet") } else { None },
                 _ => None,
             };
-            if let Some(hint) = semantic_hint.filter(|h| cmd_keys.contains(h) || RENDER_KEYS.contains(h)) {
+            if let Some(hint) = semantic_hint.filter(|h| cmd_keys.contains(h) || (allow_render_keys && RENDER_KEYS.contains(h))) {
                 return Err(format!("unknown argument '{key}' for '{action}'; did you mean '{hint}'?"));
             }
-            // Find closest suggestion by tight Levenshtein distance (prevents unrelated short-word guesses!)
-            let best = cmd_keys.iter().chain(RENDER_KEYS.iter())
-                .map(|&cand| (cand, levenshtein(key, cand)))
-                .min_by_key(|&(_, d)| d);
+            let best = if allow_render_keys {
+                cmd_keys.iter().chain(RENDER_KEYS.iter())
+                    .map(|&cand| (cand, levenshtein(key, cand)))
+                    .min_by_key(|&(_, d)| d)
+            } else {
+                cmd_keys.iter()
+                    .map(|&cand| (cand, levenshtein(key, cand)))
+                    .min_by_key(|&(_, d)| d)
+            };
             if let Some((cand, d)) = best {
                 let max_len = key.len().max(cand.len());
                 if d <= 2 && d * 2 < max_len {
                     return Err(format!("unknown argument '{key}' for '{action}'; did you mean '{cand}'?"));
                 }
             }
-            let valid_shown: Vec<&str> = if matches!(action, "render" | "inspect" | "diff" | "ref_compare" | "part_compare") {
+            let valid_shown: Vec<&str> = if allow_render_keys {
                 RENDER_KEYS.iter().chain(cmd_keys.iter()).copied().collect()
             } else {
                 cmd_keys.to_vec()
             };
             return Err(format!("unknown argument '{key}' for '{action}' (valid: {:?})", valid_shown));
         }
+    }
+    Ok(())
+}
+
+fn parse_rot_deg(cmd: &Value) -> Result<Vec3, String> {
+    let rv = cmd.get("rotate_deg").filter(|v| !v.is_null())
+        .or_else(|| cmd.get("rot_deg").filter(|v| !v.is_null()))
+        .or_else(|| cmd.get("rot").filter(|v| !v.is_null()));
+    Ok(Vec3::from_arr(f3_strict(rv, [0.0, 0.0, 0.0], "rot_deg", false)?))
+}
+
+fn bbox_json_from_mesh(m: &crate::mesh::Mesh) -> Value {
+    let bb = m.bbox();
+    if !bb.is_valid() {
+        return json!({ "min": [0.0, 0.0, 0.0], "max": [0.0, 0.0, 0.0], "center": [0.0, 0.0, 0.0], "size": [0.0, 0.0, 0.0] });
+    }
+    let c = bb.center();
+    let s = bb.size();
+    json!({
+        "min": [round3(bb.min.x), round3(bb.min.y), round3(bb.min.z)],
+        "max": [round3(bb.max.x), round3(bb.max.y), round3(bb.max.z)],
+        "center": [round3(c.x), round3(c.y), round3(c.z)],
+        "size": [round3(s.x), round3(s.y), round3(s.z)],
+    })
+}
+
+fn attach_bbox(resp: &mut Value, m: &crate::mesh::Mesh) {
+    let bj = bbox_json_from_mesh(m);
+    if let (Some(obj), Some(bobj)) = (resp.as_object_mut(), bj.as_object()) {
+        for (k, v) in bobj {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Automatically re-bake & re-register any dirty 2D `TexCanvas` that is already bound into `scene.textures`
+/// so iterative `tex_expr`/`tex_project`/`tex_filter` tweaks are always live on the next render or export!
+fn sync_dirty_applied_textures(state: &mut ProjectState) {
+    let dirty_names: Vec<String> = state.tex_canvases.iter()
+        .filter(|(cname, c)| c.dirty && state.scene.textures.contains_key(&format!("tex:{cname}:albedo")))
+        .map(|(cname, _)| cname.clone())
+        .collect();
+    for cname in dirty_names {
+        let alb_key = format!("tex:{cname}:albedo");
+        if let Some(arc_c) = state.tex_canvases.get_mut(&cname) {
+            let canvas = std::sync::Arc::make_mut(arc_c);
+            if let Ok((_, _, _, k_em)) = canvas.register_into_scene(&mut state.scene) {
+                let has_alpha = canvas.has_alpha;
+                for p in state.scene.parts.values_mut() {
+                    if p.material.albedo_tex.as_deref() == Some(alb_key.as_str()) {
+                        if let Some(ref ke) = k_em {
+                            p.material.emissive_tex = Some(ke.clone());
+                            if p.material.emissive_strength <= 0.0 {
+                                p.material.emissive_strength = 1.2;
+                            }
+                        }
+                        if has_alpha && p.material.alpha_mode.eq_ignore_ascii_case("opaque") {
+                            p.material.alpha_mode = "MASK".into();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bind an authored `TexCanvas` OR an embedded `tex:<name>:*` scene texture onto a single part.
+fn apply_tex_to_part_inline(
+    state: &mut ProjectState,
+    part_name: &str,
+    tex_name: &str,
+    uv_mode_opt: Option<&str>,
+    keep_vc: bool,
+) -> Result<(), String> {
+    let (k_alb, k_nrm, k_orm, k_em, has_alpha) = if state.tex_canvases.contains_key(tex_name) {
+        let canvas = std::sync::Arc::make_mut(state.tex_canvases.get_mut(tex_name).unwrap());
+        let (ka, kn, ko, ke) = canvas.register_into_scene(&mut state.scene)?;
+        (ka, kn, ko, ke, canvas.has_alpha)
+    } else {
+        let ka = format!("tex:{tex_name}:albedo");
+        if !state.scene.textures.contains_key(&ka) {
+            return Err(format!("texture '{tex_name}' not found in canvases or scene textures"));
+        }
+        let kn = format!("tex:{tex_name}:normal");
+        let ko = format!("tex:{tex_name}:orm");
+        let ke = format!("tex:{tex_name}:emissive");
+        let ha = state.scene.textures.get(&ka).map(|t| t.rgba.iter().skip(3).step_by(4).any(|&a| a < 250)).unwrap_or(false);
+        (
+            ka,
+            if state.scene.textures.contains_key(&kn) { kn } else { String::new() },
+            if state.scene.textures.contains_key(&ko) { ko } else { String::new() },
+            if state.scene.textures.contains_key(&ke) { Some(ke) } else { None },
+            ha,
+        )
+    };
+    let p = state.scene.parts.get_mut(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+    if let Some(um) = uv_mode_opt {
+        let mut uo = crate::modeling::UvOptions::default();
+        uo.mode = um.to_string();
+        crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uo);
+        p.uv_recipe = Some(crate::scene::UvRecipe {
+            mode: uo.mode, tile_size: uo.tile_size, scale_u: uo.scale_u, scale_v: uo.scale_v,
+            offset_u: uo.offset_u, offset_v: uo.offset_v, rotate_deg: uo.rotate_deg, flip_u: uo.flip_u, flip_v: uo.flip_v,
+        });
+    } else if p.mesh.uvs.len() != p.mesh.positions.len() {
+        let mut uo = crate::modeling::UvOptions::default();
+        uo.mode = "world_box".into();
+        crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uo);
+        p.uv_recipe = Some(crate::scene::UvRecipe {
+            mode: uo.mode, tile_size: uo.tile_size, scale_u: uo.scale_u, scale_v: uo.scale_v,
+            offset_u: uo.offset_u, offset_v: uo.offset_v, rotate_deg: uo.rotate_deg, flip_u: uo.flip_u, flip_v: uo.flip_v,
+        });
+    }
+    if !keep_vc {
+        for c in &mut p.mesh.colors { *c = [1.0, 1.0, 1.0]; }
+        p.mesh.face_colors.clear();
+    }
+    p.material.albedo_tex = Some(k_alb);
+    if !k_nrm.is_empty() { p.material.normal_tex = Some(k_nrm); }
+    if !k_orm.is_empty() { p.material.mr_tex = Some(k_orm); }
+    p.material.roughness = 1.0;
+    p.material.metallic = 1.0;
+    p.material.bump_type.clear();
+    p.material.bump_strength = 0.0;
+    if let Some(ke) = k_em {
+        p.material.emissive_tex = Some(ke);
+        if p.material.emissive_strength <= 0.0 { p.material.emissive_strength = 1.2; }
+    }
+    if has_alpha && p.material.alpha_mode.eq_ignore_ascii_case("opaque") {
+        p.material.alpha_mode = "MASK".into();
+        p.material.double_sided = true;
+    }
+    Ok(())
+}
+
+/// Apply an inline `material` spec (named palette entry, built-in preset, or inline dict) to a part.
+fn apply_inline_material_and_tex(
+    state: &mut ProjectState,
+    part_name: &str,
+    cmd: &Value,
+    had_explicit_color: bool,
+) -> Result<(), String> {
+    if let Some(mv) = cmd.get("material").filter(|v| !v.is_null()) {
+        if let Some(mname) = mv.as_str() {
+            let trimmed = mname.trim();
+            if let Some(pal_mat) = state.scene.materials.get(trimmed).cloned() {
+                let pal_col = state.scene.material_colors.get(trimmed).copied();
+                let pal_tex = state.scene.material_tex.get(trimmed).cloned();
+                if let Some(p) = state.scene.parts.get_mut(part_name) {
+                    p.material = pal_mat;
+                    if !had_explicit_color {
+                        if let Some(c) = pal_col {
+                            p.mesh.set_color(c);
+                        }
+                    }
+                }
+                if let Some(tn) = pal_tex {
+                    apply_tex_to_part_inline(state, part_name, &tn, None, had_explicit_color)?;
+                }
+            } else if crate::scene::Material::is_valid_preset(trimmed) {
+                let pm = crate::scene::Material::from_preset(trimmed);
+                if let Some(p) = state.scene.parts.get_mut(part_name) {
+                    p.material = pm;
+                    if !had_explicit_color {
+                        if let Some(pc) = crate::scene::Material::preset_default_color(trimmed) {
+                            p.mesh.set_color(pc);
+                        }
+                    }
+                }
+            } else {
+                return Err(format!("unknown material '{trimmed}': define with define_material() or use a built-in preset"));
+            }
+        } else if let Some(mobj) = mv.as_object() {
+            let mut mat_cmd = mobj.clone();
+            mat_cmd.insert("cmd".into(), json!("set_material"));
+            mat_cmd.insert("part".into(), json!(part_name));
+            let prev_s = state.suppress_undo;
+            state.suppress_undo = true;
+            let res = execute(state, &Value::Object(mat_cmd));
+            state.suppress_undo = prev_s;
+            res?;
+        } else {
+            return Err("'material' must be a material/preset name string or parameter object".into());
+        }
+    }
+    if let Some(tn) = cmd.get("tex").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        apply_tex_to_part_inline(state, part_name, tn.trim(), None, had_explicit_color)?;
+    }
+    Ok(())
+}
+
+/// Pre-validate inline `material` and `tex` arguments BEFORE mutating scene state!
+fn prevalidate_inline_material_and_tex(state: &ProjectState, cmd: &Value) -> Result<(), String> {
+    if let Some(mv) = cmd.get("material").filter(|v| !v.is_null()) {
+        if let Some(ms) = mv.as_str() {
+            let trimmed = ms.trim();
+            if !trimmed.is_empty()
+                && !state.scene.materials.contains_key(trimmed)
+                && !crate::scene::Material::is_valid_preset(trimmed)
+            {
+                return Err(format!("unknown material '{trimmed}': define with define_material() or use a built-in preset"));
+            }
+        } else if !mv.is_object() {
+            return Err("'material' must be a material/preset name string or parameter object".into());
+        }
+    }
+    if let Some(tn) = cmd.get("tex").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let scene_alb = format!("tex:{tn}:albedo");
+        if !state.tex_canvases.contains_key(tn) && !state.scene.textures.contains_key(&scene_alb) {
+            return Err(format!("texture '{tn}' not found in canvases or scene textures"));
+        }
+    }
+    Ok(())
+}
+
+/// Record a newly created/updated part in the active `module_begin()` scope and auto-assign its group if empty.
+#[inline]
+fn track_active_module_part(state: &mut ProjectState, part: &mut Part) {
+    if let Some(ref mut am) = state.active_module {
+        if part.group.is_empty() {
+            part.group = am.group.clone();
+        }
+        am.touched_parts.insert(part.name.clone());
+    }
+}
+
+/// Insert a new part or cleanly rebuild an existing part while preserving material (+ 2D textures),
+/// group, parent, visibility, `normal_target`, `uv_recipe`, and skinning (unless `reset_meta=true`)!
+#[allow(clippy::too_many_arguments)]
+fn insert_or_replace_part(
+    state: &mut ProjectState,
+    name: &str,
+    mut mesh: crate::mesh::Mesh,
+    tag: &str,
+    cmd: &Value,
+    had_explicit_color: bool,
+    default_double_sided: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    prevalidate_inline_material_and_tex(state, cmd)?;
+    let reset_meta = b1(cmd.get("reset_meta"), false);
+    let existing_snap = if !reset_meta {
+        state.scene.parts.get(name).map(|ep| (
+            ep.material.clone(),
+            ep.group.clone(),
+            ep.parent.clone(),
+            ep.visible,
+            ep.uv_recipe.clone(),
+            ep.mesh.normal_target.clone(),
+            ep.mesh.normal_blend,
+            ep.sdf.clone(),
+            !ep.mesh.morph_targets.is_empty(),
+            !ep.mesh.zones.is_empty(),
+            ep.mesh.positions.len(),
+        ))
+    } else {
+        None
+    };
+
+    let skin_snap = snapshot_part_skin(state, name);
+    restore_part_skin(&mut mesh, skin_snap);
+
+    let explicit_group = cmd.get("group").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+    let explicit_parent = cmd.get("parent").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+    let explicit_flat_true = cmd.get("flat").and_then(|v| v.as_bool()) == Some(true);
+    let has_builtin_uvs = !mesh.uvs.is_empty() && mesh.uvs.len() == mesh.positions.len();
+
+    let mut p = Part::new(name, mesh, tag);
+    if default_double_sided {
+        p.material.double_sided = true;
+    }
+
+    if let Some((old_mat, old_grp, old_par, old_vis, old_uvr, old_nt, old_nb, old_sdf, had_morphs, had_zones, old_nv)) = existing_snap {
+        p.material = old_mat;
+        p.group = explicit_group.unwrap_or(old_grp);
+        p.parent = explicit_parent.unwrap_or(old_par);
+        p.visible = old_vis;
+        p.uv_recipe = if has_builtin_uvs { None } else { old_uvr };
+        if tag == "clay" {
+            p.sdf = old_sdf;
+        }
+        if !explicit_flat_true && !old_nt.is_empty() && old_nb > 1e-4 {
+            p.mesh.normal_target = old_nt;
+            p.mesh.normal_blend = old_nb;
+            p.mesh.flat_shading = false;
+            p.mesh.compute_normals();
+        }
+        // Prevent preserved 2D albedo textures from being accidentally multiplied by default beige vertex color!
+        if p.material.albedo_tex.is_some() && !had_explicit_color && cmd.get("material").is_none() {
+            for c in &mut p.mesh.colors { *c = [1.0, 1.0, 1.0]; }
+            p.mesh.face_colors.clear();
+        }
+        // Auto-reapply saved UV recipe if rebuilt primitive came out UV-less while still textured!
+        if p.mesh.uvs.len() != p.mesh.positions.len() && !p.mesh.positions.is_empty() {
+            if let Some(ref uvr) = p.uv_recipe {
+                let uo = crate::modeling::UvOptions {
+                    mode: uvr.mode.clone(), tile_size: uvr.tile_size, scale_u: uvr.scale_u, scale_v: uvr.scale_v,
+                    offset_u: uvr.offset_u, offset_v: uvr.offset_v, rotate_deg: uvr.rotate_deg, flip_u: uvr.flip_u, flip_v: uvr.flip_v,
+                };
+                crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uo);
+            } else if p.material.has_textures() {
+                let mut uo = crate::modeling::UvOptions::default();
+                uo.mode = "world_box".into();
+                crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uo);
+            }
+        }
+        if had_morphs && p.mesh.positions.len() != old_nv {
+            warnings.push(format!("rebuilding '{name}' changed vertex count ({old_nv} -> {}); previous morph_targets were cleared", p.mesh.positions.len()));
+        }
+        if had_zones && p.mesh.zones.is_empty() {
+            warnings.push(format!("rebuilding '{name}' cleared previous semantic zones; re-run zone_set/zone_from_bones if needed"));
+        }
+    } else {
+        p.group = explicit_group.unwrap_or_default();
+        p.parent = explicit_parent.unwrap_or_default();
+    }
+
+    track_active_module_part(state, &mut p);
+
+    if b1(cmd.get("init_handles"), false) {
+        p.refresh_handles(u1(cmd.get("handle_count"), 16) as usize);
+    }
+
+    let prev_part = state.scene.parts.get(name).cloned();
+    let prev_approved = state.scene.approved_parts.get(name).copied();
+    state.scene.approved_parts.remove(name);
+    state.scene.parts.insert(name.to_string(), p);
+    if let Err(e) = apply_inline_material_and_tex(state, name, cmd, had_explicit_color) {
+        if let Some(old_p) = prev_part {
+            state.scene.parts.insert(name.to_string(), old_p);
+        } else {
+            state.scene.parts.remove(name);
+        }
+        if let Some(a) = prev_approved {
+            state.scene.approved_parts.insert(name.to_string(), a);
+        }
+        return Err(e);
     }
     Ok(())
 }
@@ -639,25 +1128,6 @@ fn polygon_abs_area(poly: &[[f32; 2]]) -> f32 {
     0.5 * s.abs()
 }
 
-fn color_arg(v: Option<&Value>, def: [f32; 3]) -> [f32; 3] {
-    let Some(val) = v else { return def };
-    if let Some(s) = val.as_str() {
-        return parse_color(s);
-    }
-    if let Some(arr) = val.as_array() {
-        if arr.len() >= 3 {
-            let r = arr[0].as_f64().unwrap_or(def[0] as f64) as f32;
-            let g = arr[1].as_f64().unwrap_or(def[1] as f64) as f32;
-            let b = arr[2].as_f64().unwrap_or(def[2] as f64) as f32;
-            if r > 1.0 || g > 1.0 || b > 1.0 {
-                return [r / 255.0, g / 255.0, b / 255.0];
-            }
-            return [r, g, b];
-        }
-    }
-    def
-}
-
 fn parse_mask(cmd: &Value) -> BrushMask {
     let sym = cmd.get("sym").and_then(|v| v.as_str()).and_then(|s| s.chars().next()).and_then(|c| {
         let lc = c.to_ascii_lowercase();
@@ -673,7 +1143,16 @@ fn parse_mask(cmd: &Value) -> BrushMask {
         y_range: range("mask_y"),
         z_range: range("mask_z"),
         sym,
+        vert_weights: None,
     }
+}
+
+fn parse_zone_weights_opt(mesh: &crate::mesh::Mesh, cmd: &Value) -> Result<Option<Vec<f32>>, String> {
+    let Some(zspec) = cmd.get("mask_zone").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let feather = nonneg_u32_arg(cmd.get("mask_feather"), 2, "mask_feather")?.min(16);
+    Ok(Some(crate::aaa_modeling::build_zone_weight_mask(mesh, zspec, feather)?))
 }
 
 fn translate_mount_path(raw: &str) -> String {
@@ -1018,25 +1497,36 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
     let r_colliding = if force_render { r } else { nested.unwrap_or(&Value::Null) };
     let mode_s = s1(r_colliding.get("mode"), "shaded");
     if !is_valid_render_mode(mode_s) {
-        return Err(format!("unknown render mode '{mode_s}'; valid modes: shaded, flat, wire, clay, normal, depth, zones, diff, studio, pathtrace"));
+        return Err(format!("unknown render mode '{mode_s}'; valid modes: shaded, toon, flat, wire, clay, normal, uv, depth, zones, diff, studio, pathtrace"));
     }
     let lighting_s = s1(r.get("lighting"), "studio");
     if !is_valid_lighting(lighting_s) {
         return Err(format!("unknown lighting preset '{lighting_s}'; valid: studio, daylight, sunset, miami, night_neon, dramatic"));
     }
+    let mode = RenderMode::from_str(mode_s);
     if let Some(op) = r.get("only_part").or_else(|| r.get("only")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         if !state.scene.parts.contains_key(op) {
             return Err(format!("only_part '{op}' not found in scene"));
         }
     }
-    if let Some(zp) = r.get("zoom_part").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        if !state.scene.parts.contains_key(zp) {
+    let zoom_target_str = if matches!(mode, RenderMode::RigXray) {
+        r.get("zoom_bone").or_else(|| r.get("zoom_part")).and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+    } else {
+        r.get("zoom_part").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+    };
+    if let Some(zp) = zoom_target_str {
+        let is_part = state.scene.parts.contains_key(zp);
+        let is_bone = matches!(mode, RenderMode::RigXray)
+            && state.scene.rig.as_ref().map(|rg| rg.bones.iter().any(|b| b.name == zp)).unwrap_or(false);
+        if !is_part && !is_bone {
+            if matches!(mode, RenderMode::RigXray) {
+                return Err(format!("zoom target '{zp}' not found in scene parts or rig bones"));
+            }
             return Err(format!("zoom_part '{zp}' not found in scene"));
         }
     }
-    let mode = RenderMode::from_str(mode_s);
     let mut warnings = Vec::new();
-    // Default to single-view (sheet=false) for Studio/PathTrace, explicit view/yaw/pitch, region/crop, OR transparent_bg!
+    // Default to single-view (sheet=false) for Studio/PathTrace/LookdevStrip/RigXray, explicit view/yaw/pitch, region/crop, OR transparent_bg!
     let transparent_bg = b1(r.get("transparent_bg").or_else(|| r.get("transparent")), false);
     let raw_region = r.get("region").or_else(|| r.get("crop")).filter(|v| !v.is_null());
     let explicit_view = r.get("view").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
@@ -1046,7 +1536,7 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         || transparent_bg;
     let sheet = match r.get("sheet").and_then(|v| v.as_bool()) {
         Some(b) => b,
-        None => if matches!(mode, RenderMode::Studio | RenderMode::PathTrace) || explicit_view { false } else { default_sheet },
+        None => if matches!(mode, RenderMode::Studio | RenderMode::PathTrace | RenderMode::LookdevStrip | RenderMode::RigXray) || explicit_view { false } else { default_sheet },
     };
     if transparent_bg && sheet {
         warnings.push("inspect 'transparent_bg' applies to single-view renders only (pass sheet=false)".into());
@@ -1204,7 +1694,7 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
         sheet,
         view: view.clone(),
         only_part: r.get("only_part").or_else(|| r.get("only")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
-        zoom_part: r.get("zoom_part").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        zoom_part: zoom_target_str.map(|s| s.to_string()),
         zoom_box,
         show_grid: b1(r.get("grid"), !transparent_bg),
         show_rulers: b1(r.get("rulers"), !transparent_bg),
@@ -1325,7 +1815,7 @@ fn parse_render_opts(state: &ProjectState, cmd: &Value, default_sheet: bool, for
 }
 
 fn attach_optional_render(
-    state: &ProjectState,
+    state: &mut ProjectState,
     cmd: &Value,
     mut resp: Value,
     force_render: bool,
@@ -1335,6 +1825,7 @@ fn attach_optional_render(
     if !want_render {
         return Ok(ExecResult { json: resp, png_bytes: None });
     }
+    sync_dirty_applied_textures(state);
     let tr = Instant::now();
     let (opts, warnings) = parse_render_opts(state, cmd, default_sheet, force_render)?;
     let custom_baseline = if let Some(sname) = cmd.get("snapshot").or_else(|| cmd.get("baseline")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
@@ -1407,11 +1898,8 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
     match action {
         // ==================== PROJECT / UNDO / SNAPSHOT ====================
         "docs" => {
-            let topic = cmd.get("topic").and_then(|v| v.as_str());
-            let query = cmd.get("query").and_then(|v| v.as_str());
-            let target_cmd = cmd.get("command").or_else(|| cmd.get("filter")).and_then(|v| v.as_str());
             Ok(ExecResult {
-                json: crate::docs::query_docs(topic, query, target_cmd),
+                json: crate::docs::query_docs_json(cmd),
                 png_bytes: None,
             })
         }
@@ -1420,16 +1908,38 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let dir = state.projects_dir.clone();
             let pref = state.prefer_projects_dir;
             let sbx = state.strict_sandbox;
+            let prev_suppress = state.suppress_undo;
+            let prev_params = state.script_params.clone();
+            let prev_sdir = state.script_dir.clone();
+            let same_project = state.scene.name == name;
+            let clear_cache = b1(cmd.get("clear_cache"), false);
+            let keep_textures = b1(cmd.get("keep_textures"), false);
             let keep_ref = !b1(cmd.get("clear_ref"), false);
             let keep_prelude = !b1(cmd.get("clear_prelude"), false);
             let old_ref = if keep_ref { state.ref_image.clone() } else { None };
             let old_ref_path = if keep_ref { state.scene.reference_path.clone() } else { None };
             let old_prelude = if keep_prelude { state.scene.script_prelude.clone() } else { String::new() };
+            let old_stage_cache = if same_project && !clear_cache { state.stage_cache.clone() } else { std::collections::BTreeMap::new() };
+            let old_tex = if keep_textures { state.tex_canvases.clone() } else { std::collections::BTreeMap::new() };
+            // Preserve pre-rerun baseline on same project name so `karv.diff()` shows real delta across full script re-runs!
+            let old_baseline = if same_project && !state.scene.parts.is_empty() {
+                Some(crate::scene::DiffBaseline::capture(&state.scene, "prev_run"))
+            } else {
+                None
+            };
             let old_epoch = state.scene_epoch;
             let old_hist = state.history_epoch;
             *state = ProjectState::new(name, dir);
             state.prefer_projects_dir = pref;
             state.strict_sandbox = sbx;
+            state.suppress_undo = prev_suppress;
+            state.script_params = prev_params;
+            state.script_dir = prev_sdir;
+            state.stage_cache = old_stage_cache;
+            state.tex_canvases = old_tex;
+            if let Some(bl) = old_baseline {
+                state.last_baseline = bl;
+            }
             state.scene_epoch = old_epoch.wrapping_add(1);
             state.history_epoch = old_hist;
             state.ref_image = old_ref;
@@ -1439,22 +1949,179 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 "ok": true, "cmd": "new", "project": name,
                 "reference_kept": state.ref_image.is_some(),
                 "prelude_kept": !state.scene.script_prelude.is_empty(),
+                "stage_cache_entries": state.stage_cache.len(),
                 "next_stage": state.scene.plan_stages.first(),
                 "op_ms": ms(t0)
             });
             attach_optional_render(state, cmd, resp, false, true)
         }
+        "stage" => {
+            if let Some((ref cur_st, _)) = state.active_stage {
+                return Err(format!("nested stage() is not allowed: stage '{cur_st}' is still open (call stage_end() first)"));
+            }
+            let name = s1(cmd.get("name"), "").trim().to_string();
+            if name.is_empty() { return Err("stage requires non-empty 'name'".into()); }
+            let key_v = cmd.get("key").or_else(|| cmd.get("deps")).cloned().unwrap_or(Value::Null);
+            let full_key = hash_stage_key(&state.stage_chain_hash, &name, &key_v);
+            if let Some(entry) = state.stage_cache.get(&name).cloned() {
+                if entry.project_name == state.scene.name && entry.cache_key == full_key {
+                    state.scene = entry.scene;
+                    state.tex_canvases = entry.tex_canvases;
+                    state.stage_chain_hash = full_key;
+                    state.active_stage = None;
+                    return Ok(ExecResult {
+                        json: json!({ "ok": true, "cmd": "stage", "name": name, "run": false, "cached": true, "op_ms": ms(t0) }),
+                        png_bytes: None,
+                    });
+                }
+            }
+            state.stage_chain_hash = full_key.clone();
+            state.active_stage = Some((name.clone(), full_key));
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "stage", "name": name, "run": true, "cached": false, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "stage_end" => {
+            let req_name = s1(cmd.get("name"), "").trim().to_string();
+            let Some((st_name, st_key)) = state.active_stage.take() else {
+                return Err("stage_end called without an active stage() miss".into());
+            };
+            if !req_name.is_empty() && req_name != st_name {
+                state.active_stage = Some((st_name.clone(), st_key));
+                return Err(format!("stage_end('{req_name}') does not match active stage '{st_name}'"));
+            }
+            state.stage_cache.insert(st_name.clone(), crate::scene::StageCacheEntry {
+                project_name: state.scene.name.clone(),
+                cache_key: st_key,
+                scene: state.scene.clone(),
+                tex_canvases: state.tex_canvases.clone(),
+            });
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "stage_end", "name": st_name, "cached_stages": state.stage_cache.len(), "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "module_begin" => {
+            if let Some(ref cur_m) = state.active_module {
+                return Err(format!("nested module_begin() is not allowed: module '{}' is still open (call module_end() first)", cur_m.group));
+            }
+            let group = s1(cmd.get("name").filter(|v| !v.is_null()).or_else(|| cmd.get("group")), "").trim().to_string();
+            if group.is_empty() { return Err("module_begin requires non-empty 'name' (group name)".into()); }
+            let prior_parts: std::collections::HashSet<String> = state.scene.parts.iter()
+                .filter(|(_, p)| p.group == group)
+                .map(|(n, _)| n.clone())
+                .collect();
+            let prior_count = prior_parts.len();
+            state.active_module = Some(crate::scene::ActiveModuleState {
+                group: group.clone(),
+                prior_parts,
+                touched_parts: std::collections::HashSet::new(),
+            });
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "module_begin", "group": group, "prior_parts": prior_count, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "module_end" => {
+            let req = s1(cmd.get("name").filter(|v| !v.is_null()).or_else(|| cmd.get("group")), "").trim().to_string();
+            let auto_bind = b1(cmd.get("auto_bind"), false);
+            let Some(m) = state.active_module.take() else {
+                return Err("module_end called without an active module_begin()".into());
+            };
+            if !req.is_empty() && req != m.group {
+                let g = m.group.clone();
+                state.active_module = Some(m);
+                return Err(format!("module_end('{req}') does not match active module '{g}'"));
+            }
+            let mut to_prune: Vec<String> = Vec::new();
+            for old_name in &m.prior_parts {
+                if !m.touched_parts.contains(old_name) && state.scene.parts.contains_key(old_name) {
+                    if !state.scene.parts[old_name].locked {
+                        to_prune.push(old_name.clone());
+                    }
+                }
+            }
+            to_prune.sort();
+            if !to_prune.is_empty() || (auto_bind && state.scene.rig.is_some()) {
+                state.push_undo(&format!("module_end:{}", m.group));
+            }
+            for old_name in &to_prune {
+                state.scene.parts.remove(old_name);
+                state.scene.approved_parts.remove(old_name);
+                if let Some(ref mut rig) = state.scene.rig {
+                    rig.part_bindings.remove(old_name);
+                    rig.floating_parts.retain(|fp| fp != old_name);
+                }
+            }
+            let pruned = to_prune;
+            let mut bound_new = 0usize;
+            if auto_bind && state.scene.rig.is_some() {
+                if let Ok(r) = crate::rig::auto_bind_parts(&mut state.scene, "auto", 0.08, false, false) {
+                    bound_new = r.get("bound_rigid").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+                        + r.get("bound_skinned").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                }
+            }
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "module_end", "group": m.group,
+                    "kept": m.touched_parts.len(), "pruned": pruned, "bound_new": bound_new, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "set_var" => {
+            if let Some(obj) = cmd.get("vars").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    state.scene.vars.insert(k.clone(), v.clone());
+                }
+                return Ok(ExecResult {
+                    json: json!({ "ok": true, "cmd": "set_var", "count": obj.len(), "total_vars": state.scene.vars.len(), "op_ms": ms(t0) }),
+                    png_bytes: None,
+                });
+            }
+            let key = s1(cmd.get("key").filter(|v| !v.is_null()).or_else(|| cmd.get("name")), "").trim().to_string();
+            if key.is_empty() { return Err("set_var requires 'key' and 'value' (or 'vars' dict)".into()); }
+            let val = cmd.get("value").cloned().unwrap_or(Value::Null);
+            state.scene.vars.insert(key.clone(), val.clone());
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "set_var", "key": key, "value": val, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "get_var" => {
+            let key = s1(cmd.get("key").filter(|v| !v.is_null()).or_else(|| cmd.get("name")), "").trim().to_string();
+            if key.is_empty() { return Err("get_var requires 'key'".into()); }
+            let found = state.scene.vars.contains_key(&key);
+            let value = state.scene.vars.get(&key).cloned()
+                .unwrap_or_else(|| cmd.get("default").cloned().unwrap_or(Value::Null));
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "get_var", "key": key, "found": found, "value": value, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "vars" => {
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "vars", "vars": state.scene.vars, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
         "list_parts" | "parts" => {
-            let list: Vec<_> = state.scene.parts.values().map(|p| {
-                let bb = p.mesh.bbox();
-                json!({
-                    "name": p.name, "group": p.group, "visible": p.visible, "locked": p.locked,
-                    "verts": p.mesh.positions.len(), "tris": p.mesh.indices.len(),
-                    "approved": state.scene.approved_parts.contains_key(&p.name),
-                    "min": [round3(bb.min.x), round3(bb.min.y), round3(bb.min.z)],
-                    "max": [round3(bb.max.x), round3(bb.max.y), round3(bb.max.z)],
-                })
-            }).collect();
+            let filter_grp = cmd.get("group").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let filter_pre = cmd.get("prefix").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let list: Vec<_> = state.scene.parts.values()
+                .filter(|p| filter_grp.map(|g| p.group == g).unwrap_or(true))
+                .filter(|p| filter_pre.map(|pr| p.name.starts_with(pr) || glob_match(pr, &p.name)).unwrap_or(true))
+                .map(|p| {
+                    let bb = p.mesh.bbox();
+                    json!({
+                        "name": p.name, "group": p.group, "visible": p.visible, "locked": p.locked,
+                        "verts": p.mesh.positions.len(), "tris": p.mesh.indices.len(),
+                        "approved": state.scene.approved_parts.contains_key(&p.name),
+                        "min": [round3(bb.min.x), round3(bb.min.y), round3(bb.min.z)],
+                        "max": [round3(bb.max.x), round3(bb.max.y), round3(bb.max.z)],
+                    })
+                }).collect();
             Ok(ExecResult {
                 json: json!({ "ok": true, "count": list.len(), "parts": list, "op_ms": ms(t0) }),
                 png_bytes: None,
@@ -1474,23 +2141,27 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             })
         }
         "approve_part" | "lock_part" => {
-            let part_name = s1(cmd.get("part"), "");
-            if part_name.is_empty() || !state.scene.parts.contains_key(part_name) {
-                return Err(format!("part '{part_name}' not found"));
-            }
             let lock_val = if let Some(lv) = cmd.get("lock").or_else(|| cmd.get("locked")) {
                 lv.as_bool().unwrap_or(action == "lock_part")
             } else {
                 action == "lock_part"
             };
             if action == "lock_part" {
-                if let Some(p) = state.scene.parts.get_mut(part_name) { p.locked = lock_val; }
+                let targets = resolve_target_parts_readonly(state, cmd)?;
+                for tn in &targets {
+                    if let Some(p) = state.scene.parts.get_mut(tn) { p.locked = lock_val; }
+                }
                 return Ok(ExecResult {
                     json: json!({
-                        "ok": true, "cmd": "lock_part", "part": part_name, "locked": lock_val, "op_ms": ms(t0)
+                        "ok": true, "cmd": "lock_part", "part": targets.first().cloned().unwrap_or_default(),
+                        "parts": targets, "affected": targets.len(), "locked": lock_val, "op_ms": ms(t0)
                     }),
                     png_bytes: None,
                 });
+            }
+            let part_name = s1(cmd.get("part"), "");
+            if part_name.is_empty() || !state.scene.parts.contains_key(part_name) {
+                return Err(format!("part '{part_name}' not found"));
             }
             if lock_val {
                 if let Some(p) = state.scene.parts.get_mut(part_name) { p.locked = true; }
@@ -1522,6 +2193,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             })
         }
         "save" | "project_save" => {
+            sync_dirty_applied_textures(state);
             let path = if let Some(raw) = cmd.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 resolve_write_path(state, raw, true)?
             } else if let Some(active) = state.active_file.clone() {
@@ -1557,6 +2229,10 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             state.last_baseline = crate::scene::DiffBaseline::capture(&scene, "loaded");
             state.scene = scene;
             state.tex_canvases.clear();
+            state.stage_cache.clear();
+            state.stage_chain_hash.clear();
+            state.active_stage = None;
+            state.active_module = None;
             state.active_file = Some(path.clone());
             state.ref_image = None;
             let mut warnings: Vec<String> = Vec::new();
@@ -1827,6 +2503,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
 
             let cmds = cmd.get("commands").and_then(|v| v.as_array()).ok_or("missing commands array")?;
             let atomic = b1(cmd.get("atomic"), true);
+            let include_results = b1(cmd.get("include_results"), false);
             let pre_scene = Box::new(state.scene.clone());
             let pre_undo = Box::new(state.undo_stack.clone());
             let pre_scene_epoch = state.scene_epoch;
@@ -1847,13 +2524,36 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             } else {
                 None
             };
+            let prev_suppress = state.suppress_undo;
+            if atomic {
+                state.suppress_undo = true;
+            }
             let mut results = Vec::with_capacity(cmds.len());
             let mut errors: Vec<Value> = Vec::new();
+            let mut warnings: Vec<String> = Vec::new();
+            let mut last_png: Option<Vec<u8>> = None;
             for (i, sub) in cmds.iter().enumerate() {
                 match execute(state, sub) {
-                    Ok(r) => results.push(r.json),
+                    Ok(r) => {
+                        if let Some(png) = r.png_bytes {
+                            last_png = Some(png);
+                        }
+                        if let Some(wa) = r.json.get("warnings").and_then(|v| v.as_array()) {
+                            let cname = sub.get("cmd").and_then(|v| v.as_str()).unwrap_or("cmd");
+                            for wv in wa {
+                                if let Some(ws) = wv.as_str() {
+                                    let entry = format!("[step {i} {cname}] {ws}");
+                                    if warnings.len() < 32 && !warnings.contains(&entry) {
+                                        warnings.push(entry);
+                                    }
+                                }
+                            }
+                        }
+                        results.push(r.json);
+                    }
                     Err(e) => {
                         if let Some(bk) = backup {
+                            state.suppress_undo = prev_suppress;
                             let (sc, ul, rd, sn, bl, af, rf, tc, se, he) = *bk;
                             state.scene = sc;
                             state.undo_stack = ul;
@@ -1871,11 +2571,15 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     }
                 }
             }
+            state.suppress_undo = prev_suppress;
             if state.scene_epoch == pre_scene_epoch
                 && state.history_epoch == pre_history_epoch
                 && state.scene.revision != pre_scene.revision
                 && results.len() > 1
             {
+                if !pre_scene.parts.is_empty() {
+                    state.last_baseline = crate::scene::DiffBaseline::capture(&pre_scene, "before_batch");
+                }
                 state.undo_stack = *pre_undo;
                 state.undo_stack.push_back(*pre_scene);
                 while state.undo_stack.len() > 32 {
@@ -1883,7 +2587,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 }
                 state.redo_stack.clear();
             }
-            let resp = json!({
+            let mut resp = json!({
                 "ok": errors.is_empty(),
                 "cmd": "batch",
                 "steps": results.len() + errors.len(),
@@ -1894,6 +2598,13 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 "total_tris": state.scene.total_tris(),
                 "op_ms": ms(t0),
             });
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
+            if include_results { resp["results"] = json!(results); }
+            if cmd.get("render").and_then(|v| v.as_bool()) != Some(true) {
+                if let Some(png) = last_png {
+                    return Ok(ExecResult { json: resp, png_bytes: Some(png) });
+                }
+            }
             attach_optional_render(state, cmd, resp, false, true)
         }
 
@@ -1904,9 +2615,20 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             if let Some(existing) = state.scene.parts.get(&part_name) {
                 if existing.locked { return Err(format!("part '{part_name}' is locked")); }
             }
+            let explicit_group = cmd.get("group").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
             state.push_undo(&format!("clay_init:{part_name}"));
+            let old_mat = state.scene.parts.get(&part_name).map(|p| p.material.clone());
+            let old_grp = state.scene.parts.get(&part_name).map(|p| p.group.clone());
+            let old_uvr = state.scene.parts.get(&part_name).and_then(|p| p.uv_recipe.clone());
             let mut p = Part::new(&part_name, crate::mesh::Mesh::new(), "clay");
             p.sdf = Some(SdfStack::default());
+            if let Some(m) = old_mat { p.material = m; }
+            p.group = explicit_group.or(old_grp).unwrap_or_default();
+            p.uv_recipe = old_uvr;
+            if let Some(ref mut am) = state.active_module {
+                if p.group.is_empty() { p.group = am.group.clone(); }
+                am.touched_parts.insert(part_name.clone());
+            }
             state.scene.parts.insert(part_name.clone(), p);
             Ok(ExecResult {
                 json: json!({ "ok": true, "cmd": "clay_init", "part": part_name, "op_ms": ms(t0) }),
@@ -2101,13 +2823,16 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 let proj = u1(cmd.get("project_iters"), 2) as u32;
                 let bounds = stack.auto_bounds();
                 let mut m = stack.mesh_surface_nets(bounds, res, proj);
-                m.flat_shading = b1(cmd.get("flat"), false);
+                m.flat_shading = b1(cmd.get("flat"), true);
                 if let Some(dt) = cmd.get("decimate_tris").and_then(|v| v.as_u64()) {
                     m.decimate_qem(dt as usize);
                 }
-                part.mesh = m;
-                part.lattice = None;
-                part.handles.clear();
+                let mut b_warns = Vec::new();
+                insert_or_replace_part(state, &part_name, m, "clay", cmd, cmd.get("color").is_some(), false, &mut b_warns)?;
+            } else if let Some(g) = cmd.get("group").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(p) = state.scene.parts.get_mut(&part_name) {
+                    p.group = g.to_string();
+                }
             }
             let resp = json!({ "ok": true, "cmd": "clay_add", "part": part_name, "node_id": node_id, "nodes": node_count, "op_ms": ms(t0) });
             attach_optional_render(state, cmd, resp, false, true)
@@ -2163,8 +2888,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 if chk.locked { return Err(format!("part '{part_name}' is locked")); }
             }
             state.push_undo(&format!("clay_build:{part_name}"));
-            let part = state.scene.parts.get_mut(&part_name).unwrap();
-            let stack = part.sdf.as_ref().unwrap();
+            let stack = state.scene.parts.get(&part_name).unwrap().sdf.as_ref().unwrap().clone();
             let bounds = stack.auto_bounds();
             let mut m = stack.mesh_surface_nets(bounds, res, proj);
             if smooth_iters > 0 {
@@ -2175,13 +2899,14 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             m.flat_shading = flat;
             let (nv, nt) = (m.positions.len(), m.indices.len());
-            part.mesh = m;
-            part.lattice = None;
-            part.handles.clear();
             if nt == 0 || nv == 0 {
                 warnings.push(format!("ZERO_TRIS: clay_build '{part_name}' produced empty geometry (check plane normals / subtract ops!)"));
             }
-            let resp = json!({ "ok": true, "cmd": "clay_build", "part": part_name, "verts": nv, "tris": nt, "warnings": warnings, "op_ms": ms(t0) });
+            insert_or_replace_part(state, &part_name, m, "clay", cmd, false, false, &mut warnings)?;
+            let mut resp = json!({ "ok": true, "cmd": "clay_build", "part": part_name, "verts": nv, "tris": nt, "warnings": warnings, "op_ms": ms(t0) });
+            if let Some(p) = state.scene.parts.get(&part_name) {
+                attach_bbox(&mut resp, &p.mesh);
+            }
             attach_optional_render(state, cmd, resp, false, true)
         }
 
@@ -2206,14 +2931,22 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 s1(cmd.get("kind").or_else(|| cmd.get("shape")), "sphere").to_ascii_lowercase()
             };
             let is_card_kind = matches!(kind.as_str(), "card" | "leaf_card" | "foliage_card");
+            let had_explicit_color = cmd.get("color").filter(|v| !v.is_null()).is_some();
             let color = color_arg_strict(cmd.get("color"), if is_card_kind { [1.0, 1.0, 1.0] } else { [0.82, 0.76, 0.68] }, "color")?;
-            let pos = Vec3::from_arr(f3_strict(cmd.get("pos").or_else(|| cmd.get("center")), [0.0, 0.0, 0.0], "pos", false)?);
-            let rot = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?);
+            let mut pos = Vec3::from_arr(f3_strict(cmd.get("pos").or_else(|| cmd.get("center")), [0.0, 0.0, 0.0], "pos", false)?);
+            let rot = parse_rot_deg(cmd)?;
             let scale = Vec3::from_arr(f3_strict(cmd.get("scale"), [1.0, 1.0, 1.0], "scale", true)?);
             check_nonzero_scale(scale)?;
             let flat = b1(cmd.get("flat"), !is_card_kind);
             let tag = s1(cmd.get("tag"), &kind).to_string();
             let mirror_x = b1(cmd.get("mirror_x"), false);
+            let mut axis_vec_opt: Option<Vec3> = if !is_card_kind {
+                if let Some(av) = cmd.get("axis").filter(|v| v.is_array()) {
+                    let v = Vec3::from_arr(f3_strict(Some(av), [0.0, 1.0, 0.0], "axis", false)?);
+                    if v.len_sq() < 1e-8 { return Err("invalid axis: zero vector".into()); }
+                    Some(v.norm())
+                } else { None }
+            } else { None };
             let mut warnings = Vec::new();
 
             let mut m = match kind.as_str() {
@@ -2285,7 +3018,20 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 "cylinder" | "cyl" | "cone" => {
                     let rb = f1(cmd.get("r_bot").or_else(|| cmd.get("radius")), 0.15);
                     let rt = f1(cmd.get("r_top"), if kind == "cone" { 0.01 } else { rb });
-                    let ch = f1(cmd.get("height"), 0.5);
+                    let from_v = cmd.get("from").filter(|v| !v.is_null()).or_else(|| cmd.get("a").filter(|v| !v.is_null()));
+                    let to_v = cmd.get("to").filter(|v| !v.is_null()).or_else(|| cmd.get("b").filter(|v| !v.is_null()));
+                    let ch = if let (Some(fv), Some(tv)) = (from_v, to_v) {
+                        let pa = Vec3::from_arr(f3_strict(Some(fv), [0.0; 3], "from", false)?);
+                        let pb = Vec3::from_arr(f3_strict(Some(tv), [0.0, 0.5, 0.0], "to", false)?);
+                        let diff = pb - pa;
+                        let len = diff.len();
+                        if len < 1e-5 { return Err(format!("{kind} from and to points coincide")); }
+                        pos = (pa + pb) * 0.5;
+                        axis_vec_opt = Some(diff * (1.0 / len));
+                        len
+                    } else {
+                        f1(cmd.get("height"), 0.5)
+                    };
                     if rb < 0.0 || rt < 0.0 || (rb <= 0.0 && rt <= 0.0) {
                         return Err(format!("invalid {kind} radius (r_bot={rb}, r_top={rt}): radii must be >= 0 and at least one > 0"));
                     }
@@ -2377,7 +3123,15 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     if prof.len() < 2 {
                         return Err("lathe requires at least 2 [radius, y] profile points".into());
                     }
-                    make_lathe(&prof, u1(cmd.get("sides"), 16) as u32, color, b1(cmd.get("cap_bottom"), true), b1(cmd.get("cap_top"), true))
+                    let closed_prof = b1(cmd.get("closed_profile").or_else(|| cmd.get("closed")), false);
+                    crate::mesh::make_lathe_ex(
+                        &prof,
+                        u1(cmd.get("sides"), 16) as u32,
+                        color,
+                        b1(cmd.get("cap_bottom"), true),
+                        b1(cmd.get("cap_top"), true),
+                        closed_prof,
+                    )
                 }
                 "extrude" | "poly" => {
                     let mut poly = Vec::new();
@@ -2471,29 +3225,24 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 }
                 _ => return Err(format!("unknown part kind: {kind}")),
             };
+            if let Some(ax) = axis_vec_opt {
+                crate::mesh::orient_mesh_to_axis(&mut m, ax);
+            }
             m.transform(pos, rot, scale);
             if mirror_x {
                 m.mirror_copy('x');
             }
             m.flat_shading = flat;
-            let skin_snap = snapshot_part_skin(state, &name);
-            restore_part_skin(&mut m, skin_snap);
             let (nv, nt) = (m.positions.len(), m.indices.len());
             if nt == 0 || nv == 0 {
                 warnings.push(format!("ZERO_TRIS: add_part '{name}' ({kind}) produced empty mesh — check schema!"));
             }
             state.push_undo(&format!("add_part:{name}"));
-            let mut p = Part::new(&name, m, tag);
-            p.group = s1(cmd.get("group"), "").to_string();
-            p.parent = s1(cmd.get("parent"), "").to_string();
-            if is_card_kind {
-                p.material.double_sided = true;
+            insert_or_replace_part(state, &name, m, &tag, cmd, had_explicit_color, is_card_kind, &mut warnings)?;
+            let mut resp = json!({ "ok": true, "cmd": "add_part", "part": name, "verts": nv, "tris": nt, "warnings": warnings, "op_ms": ms(t0) });
+            if let Some(p) = state.scene.parts.get(&name) {
+                attach_bbox(&mut resp, &p.mesh);
             }
-            if b1(cmd.get("init_handles"), false) {
-                p.refresh_handles(u1(cmd.get("handle_count"), 16) as usize);
-            }
-            state.scene.parts.insert(name.clone(), p);
-            let resp = json!({ "ok": true, "cmd": "add_part", "part": name, "verts": nv, "tris": nt, "warnings": warnings, "op_ms": ms(t0) });
             attach_optional_render(state, cmd, resp, false, true)
         }
         "tube" | "ribbon" | "spike" => {
@@ -2508,9 +3257,9 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             if let Some(existing) = state.scene.parts.get(&name) {
                 if existing.locked { return Err(format!("part '{name}' is locked")); }
             }
+            let had_explicit_color = cmd.get("color").filter(|v| !v.is_null()).is_some();
             let color = color_arg_strict(cmd.get("color"), [0.78, 0.78, 0.80], "color")?;
             let flat = b1(cmd.get("flat"), true);
-            let group = s1(cmd.get("group"), "").to_string();
             let mirror_x = b1(cmd.get("mirror_x"), false);
             let up_hint = cmd.get("up_hint").and_then(|v| v.as_array()).and_then(|a| {
                 if a.len() >= 3 {
@@ -2628,14 +3377,13 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 m.mirror_copy('x');
             }
             m.compute_normals();
-            let skin_snap = snapshot_part_skin(state, &name);
-            restore_part_skin(&mut m, skin_snap);
             let (nv, nt) = (m.positions.len(), m.indices.len());
             state.push_undo(&format!("{action}:{name}"));
-            let mut p = Part::new(&name, m, action);
-            p.group = group;
-            state.scene.parts.insert(name.clone(), p);
-            let resp = json!({ "ok": true, "cmd": action, "part": name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            let mut warnings = Vec::new();
+            insert_or_replace_part(state, &name, m, action, cmd, had_explicit_color, false, &mut warnings)?;
+            let mut resp = json!({ "ok": true, "cmd": action, "part": name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
+            if let Some(p) = state.scene.parts.get(&name) { attach_bbox(&mut resp, &p.mesh); }
             attach_optional_render(state, cmd, resp, false, true)
         }
         "sweep" => {
@@ -2701,9 +3449,9 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let twist_deg = finite_f1(cmd.get("twist_deg"), 0.0, "twist_deg")?;
             let taper = finite_f1(cmd.get("taper"), 0.0, "taper")?;
             let cap = b1(cmd.get("cap"), closed_profile && !closed_path);
+            let had_explicit_color = cmd.get("color").filter(|v| !v.is_null()).is_some();
             let color = color_arg_strict(cmd.get("color"), [0.78, 0.78, 0.80], "color")?;
             let flat = b1(cmd.get("flat"), false);
-            let group = s1(cmd.get("group"), "").to_string();
             let mirror_x = b1(cmd.get("mirror_x"), false);
 
             let mut m = crate::modeling::build_sweep_mesh(
@@ -2714,21 +3462,17 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 m.mirror_copy('x');
                 m.compute_normals();
             }
-            let skin_snap = snapshot_part_skin(state, &name);
-            restore_part_skin(&mut m, skin_snap);
             let (nv, nt) = (m.positions.len(), m.indices.len());
             state.push_undo(&format!("sweep:{name}"));
-            let mut p = Part::new(&name, m, "sweep");
-            p.group = group;
-            if !closed_profile {
-                p.material.double_sided = true;
-            }
-            state.scene.parts.insert(name.clone(), p);
-            let resp = json!({
+            let mut warnings = Vec::new();
+            insert_or_replace_part(state, &name, m, "sweep", cmd, had_explicit_color, !closed_profile, &mut warnings)?;
+            let mut resp = json!({
                 "ok": true, "cmd": "sweep", "part": name,
                 "verts": nv, "tris": nt, "samples": samples,
                 "closed_path": closed_path, "closed_profile": closed_profile, "op_ms": ms(t0)
             });
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
+            if let Some(p) = state.scene.parts.get(&name) { attach_bbox(&mut resp, &p.mesh); }
             attach_optional_render(state, cmd, resp, false, true)
         }
         "body" | "body_hull" | "silhouette_body" => {
@@ -2791,9 +3535,9 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let sides = pos_usize_arg(cmd.get("sides"), 20, "sides")?.clamp(4, 64);
             let smooth = b1(cmd.get("smooth"), true);
             let cap = b1(cmd.get("cap"), true);
+            let had_explicit_color = cmd.get("color").filter(|v| !v.is_null()).is_some();
             let color = color_arg_strict(cmd.get("color"), [0.78, 0.78, 0.80], "color")?;
             let flat = b1(cmd.get("flat"), false);
-            let group = s1(cmd.get("group"), "").to_string();
             let mirror_x = b1(cmd.get("mirror_x"), false);
             if mirror_x && axis != 'x' {
                 return Err(format!("body mirror_x=true is only valid when axis='x' (axis='{axis}' hulls are already X-symmetric; shift off-center and use mirror_part for left/right pairs)"));
@@ -2806,18 +3550,17 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 m.mirror_copy('x');
                 m.compute_normals();
             }
-            let skin_snap = snapshot_part_skin(state, &name);
-            restore_part_skin(&mut m, skin_snap);
             let (nv, nt) = (m.positions.len(), m.indices.len());
             state.push_undo(&format!("body:{name}"));
-            let mut p = Part::new(&name, m, "body");
-            p.group = group;
-            state.scene.parts.insert(name.clone(), p);
-            let resp = json!({
+            let mut warnings = Vec::new();
+            insert_or_replace_part(state, &name, m, "body", cmd, had_explicit_color, false, &mut warnings)?;
+            let mut resp = json!({
                 "ok": true, "cmd": "body", "part": name,
                 "verts": nv, "tris": nt, "axis": axis.to_string(),
                 "samples": samples, "sides": sides, "op_ms": ms(t0)
             });
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
+            if let Some(p) = state.scene.parts.get(&name) { attach_bbox(&mut resp, &p.mesh); }
             attach_optional_render(state, cmd, resp, false, true)
         }
         "align_part" | "align" | "snap_align" => {
@@ -2825,9 +3568,10 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let target_lc = target_str.to_ascii_lowercase();
             let is_ground = target_lc == "ground" || target_lc == "floor" || target_lc == "y0";
             let is_origin = target_lc == "origin";
+            let socket_target = target_str.strip_prefix("socket:").or_else(|| target_str.strip_prefix("SOCKET:")).map(|s| s.trim());
 
             let mut targets = resolve_target_parts(state, cmd)?;
-            if !is_ground && !is_origin {
+            if !is_ground && !is_origin && socket_target.is_none() {
                 if targets.len() == 1 && targets[0] == target_str {
                     return Err(format!("align_part cannot align '{target_str}' to itself"));
                 }
@@ -2891,13 +3635,13 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 Ok((ax, ay, az, is_center))
             };
 
-            let my_raw = s1(cmd.get("my").filter(|v| !v.is_null()).or_else(|| cmd.get("anchor")), if is_origin { "center" } else { "bottom" });
+            let my_raw = s1(cmd.get("my").filter(|v| !v.is_null()).or_else(|| cmd.get("anchor")), if is_origin || socket_target.is_some() { "center" } else { "bottom" });
             let (mx, my, mz, m_cen) = parse_anchor(my_raw, "my")?;
             let (tx, ty, tz, t_cen) = if let Some(to_v) = cmd.get("to").filter(|v| !v.is_null()).or_else(|| cmd.get("target_anchor")).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                 parse_anchor(to_v, "to")?
             } else if is_ground {
                 (None, Some(1), None, false)
-            } else if is_origin {
+            } else if is_origin || socket_target.is_some() {
                 (None, None, None, true)
             } else {
                 // Natural opposite face: bottom->top, left->right, front->back!
@@ -2906,6 +3650,14 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
 
             let dst_bb = if is_ground || is_origin {
                 crate::math::Aabb { min: Vec3::ZERO, max: Vec3::ZERO }
+            } else if let Some(sname) = socket_target {
+                let rig = state.scene.rig.as_ref().ok_or("align_part target 'socket:...' requires an active rig")?;
+                let sock = rig.sockets.iter().find(|s| s.name == sname)
+                    .ok_or_else(|| format!("socket '{sname}' not found in rig"))?;
+                let bone = rig.bones.iter().find(|b| b.name == sock.bone)
+                    .ok_or_else(|| format!("socket '{sname}' references missing bone '{}'", sock.bone))?;
+                let wp = Vec3::from_arr(bone.head) + Vec3::from_arr(sock.offset);
+                crate::math::Aabb { min: wp, max: wp }
             } else {
                 let tp = state.scene.parts.get(&target_str)
                     .ok_or_else(|| format!("align_part target '{target_str}' not found"))?;
@@ -3002,20 +3754,25 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
         "mirror_part" => {
             let src_name = s1(cmd.get("part").or_else(|| cmd.get("from")), "");
             if src_name.is_empty() { return Err("mirror_part requires part".into()); }
+            let axis = parse_axis_strict(cmd.get("axis"), 'x', "axis")?;
             let dst_name = {
                 let explicit = s1(cmd.get("to").or_else(|| cmd.get("name")), "");
                 if !explicit.is_empty() {
                     explicit.to_string()
-                } else if let Some(stem) = src_name.strip_suffix("_L") {
-                    format!("{stem}_R")
-                } else if let Some(stem) = src_name.strip_suffix("_R") {
-                    format!("{stem}_L")
-                } else if let Some(stem) = src_name.strip_suffix("_l") {
-                    format!("{stem}_r")
-                } else if let Some(stem) = src_name.strip_suffix("_r") {
-                    format!("{stem}_l")
+                } else if axis == 'x' {
+                    if let Some(stem) = src_name.strip_suffix("_L") {
+                        format!("{stem}_R")
+                    } else if let Some(stem) = src_name.strip_suffix("_R") {
+                        format!("{stem}_L")
+                    } else if let Some(stem) = src_name.strip_suffix("_l") {
+                        format!("{stem}_r")
+                    } else if let Some(stem) = src_name.strip_suffix("_r") {
+                        format!("{stem}_l")
+                    } else {
+                        format!("{src_name}_mirror")
+                    }
                 } else {
-                    format!("{src_name}_mirror")
+                    format!("{src_name}_mirror_{axis}")
                 }
             };
             if let Some(existing_dst) = state.scene.parts.get(&dst_name) {
@@ -3024,7 +3781,6 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     return Err(format!("part '{dst_name}' already exists"));
                 }
             }
-            let axis = parse_axis_strict(cmd.get("axis"), 'x', "axis")?;
             let src = state.scene.parts.get(src_name).ok_or_else(|| format!("part '{src_name}' not found"))?.clone();
             let mut copy = src;
             copy.name = dst_name.clone();
@@ -3033,15 +3789,46 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             copy.handles.clear();
             copy.mesh = copy.mesh.mirrored(axis);
             if cmd.get("color").is_some() {
-                copy.mesh.set_color(color_arg(cmd.get("color"), [0.8, 0.8, 0.8]));
+                copy.mesh.set_color(color_arg_strict(cmd.get("color"), [0.8, 0.8, 0.8], "color")?);
             }
             if let Some(g) = cmd.get("group").and_then(|v| v.as_str()) {
                 copy.group = g.to_string();
             }
+            // Remap _L <-> _R skin joints & rigid bone binding when mirroring across X!
+            let mut remapped_bone: Option<String> = None;
+            if axis == 'x' {
+                if let Some(ref rig) = state.scene.rig {
+                    let remap = crate::rig::build_lr_bone_remap(rig);
+                    crate::rig::remap_skin_joints_slice(&mut copy.mesh.skin_joints, 0, &remap);
+                    if let Some(src_bone) = rig.part_bindings.get(src_name) {
+                        if let Some(swapped) = crate::rig::swap_lr_bone_name(src_bone) {
+                            if rig.bones.iter().any(|b| b.name == swapped) {
+                                remapped_bone = Some(swapped);
+                            } else {
+                                remapped_bone = Some(src_bone.clone());
+                            }
+                        } else {
+                            remapped_bone = Some(src_bone.clone());
+                        }
+                    }
+                }
+            }
             state.push_undo(&format!("mirror_part:{src_name}->{dst_name}"));
             let (nv, nt) = (copy.mesh.positions.len(), copy.mesh.indices.len());
+            let mut resp = json!({ "ok": true, "cmd": "mirror_part", "from": src_name, "to": dst_name, "axis": axis.to_string(), "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            attach_bbox(&mut resp, &copy.mesh);
+            if let Some(ref mut am) = state.active_module {
+                if copy.group.is_empty() { copy.group = am.group.clone(); }
+                am.touched_parts.insert(dst_name.clone());
+            }
             state.scene.parts.insert(dst_name.clone(), copy);
-            let resp = json!({ "ok": true, "cmd": "mirror_part", "from": src_name, "to": dst_name, "axis": axis.to_string(), "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            if let Some(rig) = &mut state.scene.rig {
+                if let Some(bn) = remapped_bone {
+                    rig.part_bindings.insert(dst_name.clone(), bn);
+                } else if dst_name != src_name {
+                    rig.part_bindings.remove(&dst_name);
+                }
+            }
             attach_optional_render(state, cmd, resp, false, true)
         }
         "duplicate" | "dup" => {
@@ -3050,17 +3837,23 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             if src_name.is_empty() || dst_name.is_empty() {
                 return Err("duplicate requires part and to/name".into());
             }
+            let def_ow = state.active_module.is_some();
             if let Some(existing_dst) = state.scene.parts.get(&dst_name) {
                 if existing_dst.locked { return Err(format!("destination part '{dst_name}' is locked")); }
-                if !b1(cmd.get("overwrite"), false) {
+                if !b1(cmd.get("overwrite"), def_ow) {
                     return Err(format!("destination part '{dst_name}' already exists (pass overwrite=true to replace)"));
                 }
             }
             let src = state.scene.parts.get(src_name).ok_or_else(|| format!("part '{src_name}' not found"))?.clone();
             let mut copy = src;
             copy.name = dst_name.clone();
-            if b1(cmd.get("mirror_x"), false) {
+            let do_mx = b1(cmd.get("mirror_x"), false);
+            if do_mx {
                 copy.mesh = copy.mesh.mirrored('x');
+                if let Some(ref rig) = state.scene.rig {
+                    let remap = crate::rig::build_lr_bone_remap(rig);
+                    crate::rig::remap_skin_joints_slice(&mut copy.mesh.skin_joints, 0, &remap);
+                }
             }
             if b1(cmd.get("mirror_y"), false) {
                 copy.mesh = copy.mesh.mirrored('y');
@@ -3069,10 +3862,12 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 copy.mesh = copy.mesh.mirrored('z');
             }
             let t = Vec3::from_arr(f3_strict(cmd.get("offset").or_else(|| cmd.get("translate")), [0.0, 0.0, 0.0], "offset", false)?);
-            let r = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?);
+            let r = parse_rot_deg(cmd)?;
             let s = Vec3::from_arr(f3_strict(cmd.get("scale"), [1.0, 1.0, 1.0], "scale", true)?);
             check_nonzero_scale(s)?;
             copy.mesh.transform(t, r, s);
+            copy.handles.clear();
+            copy.lattice = None;
             if cmd.get("color").is_some() {
                 copy.mesh.set_color(color_arg_strict(cmd.get("color"), [0.8, 0.8, 0.8], "color")?);
             }
@@ -3081,8 +3876,13 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             copy.locked = false;
             state.push_undo(&format!("duplicate:{src_name}->{dst_name}"));
+            let mut resp = json!({ "ok": true, "cmd": "duplicate", "from": src_name, "to": dst_name, "op_ms": ms(t0) });
+            attach_bbox(&mut resp, &copy.mesh);
+            if let Some(ref mut am) = state.active_module {
+                if copy.group.is_empty() { copy.group = am.group.clone(); }
+                am.touched_parts.insert(dst_name.clone());
+            }
             state.scene.parts.insert(dst_name.clone(), copy);
-            let resp = json!({ "ok": true, "cmd": "duplicate", "from": src_name, "to": dst_name, "op_ms": ms(t0) });
             attach_optional_render(state, cmd, resp, false, true)
         }
         "merge" | "join" => {
@@ -3103,7 +3903,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let keep = b1(cmd.get("keep"), false);
             let weld_eps = f1(cmd.get("weld"), 0.0);
-            let overwrite = b1(cmd.get("overwrite"), false);
+            let overwrite = b1(cmd.get("overwrite"), state.active_module.is_some());
             if let Some(dst) = state.scene.parts.get(&into) {
                 if dst.locked { return Err(format!("destination part '{into}' is locked")); }
                 if !names.iter().any(|n| n == &into) && !overwrite {
@@ -3171,8 +3971,13 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let mut merged_part = Part::new(&into, merged, "merged");
             merged_part.material = inherited_mat;
             merged_part.group = inherited_grp;
-            state.scene.parts.insert(into.clone(), merged_part);
             let mut resp = json!({ "ok": true, "cmd": "merge", "part": into, "merged": names, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            attach_bbox(&mut resp, &merged_part.mesh);
+            if let Some(ref mut am) = state.active_module {
+                if merged_part.group.is_empty() { merged_part.group = am.group.clone(); }
+                am.touched_parts.insert(into.clone());
+            }
+            state.scene.parts.insert(into.clone(), merged_part);
             if !warnings.is_empty() {
                 resp["warnings"] = json!(warnings);
             }
@@ -3180,18 +3985,30 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
         }
         "mirror" => {
             let name = s1(cmd.get("part"), "");
-            let axis = s1(cmd.get("axis"), "x").chars().next().unwrap_or('x');
+            let axis = parse_axis_strict(cmd.get("axis"), 'x', "axis")?;
             {
                 let chk = state.scene.parts.get(name).ok_or("part not found")?;
                 if chk.locked { return Err(format!("part '{name}' is locked")); }
             }
+            let lr_remap = if axis == 'x' {
+                state.scene.rig.as_ref().map(crate::rig::build_lr_bone_remap)
+            } else {
+                None
+            };
             state.push_undo(&format!("mirror:{name}"));
             let p = state.scene.parts.get_mut(name).unwrap();
+            let old_nv = p.mesh.positions.len();
             p.mesh.mirror_copy(axis);
+            if let Some(ref remap) = lr_remap {
+                if p.mesh.skin_joints.len() > old_nv {
+                    crate::rig::remap_skin_joints_slice(&mut p.mesh.skin_joints, old_nv, remap);
+                }
+            }
             p.lattice = None;
             p.handles.clear();
             let (nv, nt) = (p.mesh.positions.len(), p.mesh.indices.len());
-            let resp = json!({ "ok": true, "cmd": "mirror", "part": name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            let mut resp = json!({ "ok": true, "cmd": "mirror", "part": name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            attach_bbox(&mut resp, &p.mesh);
             attach_optional_render(state, cmd, resp, false, true)
         }
         "symmetrize" => {
@@ -3285,14 +4102,18 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
             });
             let t = Vec3::from_arr(f3_strict(cmd.get("translate").or_else(|| cmd.get("offset")), [0.0, 0.0, 0.0], "translate", false)?);
-            let r = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?);
+            let r = parse_rot_deg(cmd)?;
             let s = Vec3::from_arr(f3_strict(cmd.get("scale"), [1.0, 1.0, 1.0], "scale", true)?);
             check_nonzero_scale(s)?;
             // Compute shared pivot from matching parts (or explicit pivot)
             let mut bb = crate::math::Aabb::empty();
             let mut targets = Vec::new();
             for (k, p) in &state.scene.parts {
-                let hit = if let Some(ref nl) = names_opt { nl.contains(k) } else { !grp.is_empty() && p.group == grp };
+                let hit = if let Some(ref nl) = names_opt {
+                    nl.iter().any(|pat| pat == k || ((pat.contains('*') || pat.contains('?')) && glob_match(pat, k)))
+                } else {
+                    !grp.is_empty() && p.group == grp
+                };
                 if hit {
                     if p.locked { return Err(format!("part '{k}' is locked")); }
                     bb = bb.union(&p.mesh.bbox());
@@ -3322,6 +4143,11 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 if let Some(p) = state.scene.parts.get_mut(k) {
                     for v in &mut p.mesh.positions {
                         *v = (*v - pivot).mul_comp(s).rotate_euler_deg(r) + pivot + t;
+                    }
+                    let inv_s = Vec3::new(1.0 / s.x, 1.0 / s.y, 1.0 / s.z);
+                    for hh in &mut p.handles {
+                        hh.pos = (hh.pos - pivot).mul_comp(s).rotate_euler_deg(r) + pivot + t;
+                        hh.normal = hh.normal.mul_comp(inv_s).rotate_euler_deg(r).norm_or(hh.normal);
                     }
                     p.mesh.transform_morphs(r, s);
                     if s.x * s.y * s.z < 0.0 {
@@ -3366,23 +4192,23 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let sides = u1(cmd.get("sides"), 18) as usize;
             let offset = f1(cmd.get("surface_offset").or_else(|| cmd.get("offset")), 0.002);
             let tilt = f1(cmd.get("tilt_x_deg"), 0.0);
-            let color = color_arg(cmd.get("color"), [0.42, 0.28, 0.18]);
+            let color = color_arg_strict(cmd.get("color"), [0.42, 0.28, 0.18], "color")?;
+            let had_col = cmd.get("color").filter(|v| !v.is_null()).is_some();
             let mut m = make_wrapped_band(&target_mesh, y, height, thickness, sides, offset, tilt, color);
             m.flat_shading = b1(cmd.get("flat"), true);
             let (nv, nt) = (m.positions.len(), m.indices.len());
+            let mut warnings: Vec<String> = Vec::new();
             state.push_undo(&format!("wrap_band:{name}"));
-            state.scene.parts.insert(name.clone(), Part::new(&name, m, "band"));
-            let resp = json!({ "ok": true, "cmd": "wrap_band", "part": name, "target": target_name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            insert_or_replace_part(state, &name, m, "band", cmd, had_col, false, &mut warnings)?;
+            let mut resp = json!({ "ok": true, "cmd": "wrap_band", "part": name, "target": target_name, "verts": nv, "tris": nt, "op_ms": ms(t0) });
+            if let Some(p) = state.scene.parts.get(&name) { attach_bbox(&mut resp, &p.mesh); }
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
             attach_optional_render(state, cmd, resp, false, true)
         }
         "transform" | "move" => {
-            let name = s1(cmd.get("part"), "");
-            {
-                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
-                if chk.locked { return Err(format!("part '{name}' is locked")); }
-            }
+            let targets = resolve_target_parts(state, cmd)?;
             let t = Vec3::from_arr(f3_strict(cmd.get("translate").or_else(|| cmd.get("delta")).or_else(|| cmd.get("offset")), [0.0, 0.0, 0.0], "translate", false)?);
-            let r = Vec3::from_arr(f3_strict(cmd.get("rotate_deg").or_else(|| cmd.get("rot")), [0.0, 0.0, 0.0], "rot", false)?);
+            let r = parse_rot_deg(cmd)?;
             let s = Vec3::from_arr(f3_strict(cmd.get("scale"), [1.0, 1.0, 1.0], "scale", true)?);
             check_nonzero_scale(s)?;
             let around_center = b1(cmd.get("local"), true);
@@ -3392,59 +4218,111 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     .map(|(n, _)| n.clone())
                     .collect()
             } else { Vec::new() };
-            let is_sole_rigged = rigged_parts.len() == 1 && rigged_parts[0] == name;
-            let is_some_rigged = rigged_parts.iter().any(|n| n == name);
-            state.push_undo(&format!("transform:{name}"));
-            let p = state.scene.parts.get_mut(name).unwrap();
-            let c = p.mesh.bbox().center();
-            let pivot = if around_center && (r.len_sq() > 1e-6 || (s - Vec3::ONE).len_sq() > 1e-6) { c } else { Vec3::ZERO };
-            if around_center && (r.len_sq() > 1e-6 || (s - Vec3::ONE).len_sq() > 1e-6) {
-                for v in &mut p.mesh.positions {
-                    *v = (*v - c).mul_comp(s).rotate_euler_deg(r) + c + t;
-                }
-                p.mesh.transform_morphs(r, s);
-                if (s.x * s.y * s.z) < 0.0 {
-                    for tri in &mut p.mesh.indices { tri.swap(1, 2); }
-                }
-                p.mesh.compute_normals();
-            } else {
-                p.mesh.transform(t, r, s);
+            let moved_rigged = rigged_parts.iter().filter(|n| targets.contains(n)).count();
+            let move_all_rigged = !rigged_parts.is_empty() && moved_rigged == rigged_parts.len();
+            let mut union_bb = crate::math::Aabb::empty();
+            for tn in &targets {
+                if let Some(p) = state.scene.parts.get(tn) { union_bb = union_bb.union(&p.mesh.bbox()); }
             }
-            p.lattice = None;
+            let shared_c = if union_bb.is_valid() { union_bb.center() } else { Vec3::ZERO };
+            let pivot = if around_center && (r.len_sq() > 1e-6 || (s - Vec3::ONE).len_sq() > 1e-6) { shared_c } else { Vec3::ZERO };
+            let has_zone_mask = cmd.get("mask_zone").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+            let zone_masks_per_part: Vec<Option<Vec<f32>>> = if has_zone_mask {
+                let mut v = Vec::with_capacity(targets.len());
+                for tn in &targets {
+                    let p = state.scene.parts.get(tn).unwrap();
+                    v.push(parse_zone_weights_opt(&p.mesh, cmd)?);
+                }
+                v
+            } else {
+                vec![None; targets.len()]
+            };
+            state.push_undo(&format!("transform:{}", targets.len()));
+            let inv_s = Vec3::new(1.0 / s.x, 1.0 / s.y, 1.0 / s.z);
+            for (ti, tn) in targets.iter().enumerate() {
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                if let Some(ref zw) = zone_masks_per_part[ti] {
+                    // Masked zone transform: compute pivot over the masked zone itself so scaling/moving waist/hips/bust stays centered!
+                    let mut zbb = crate::math::Aabb::empty();
+                    for (vi, &vp) in p.mesh.positions.iter().enumerate() {
+                        if zw.get(vi).copied().unwrap_or(0.0) > 0.2 { zbb.expand(vp); }
+                    }
+                    let c = if around_center && zbb.is_valid() { zbb.center() } else if around_center { p.mesh.bbox().center() } else { Vec3::ZERO };
+                    for (vi, vp) in p.mesh.positions.iter_mut().enumerate() {
+                        let w = zw.get(vi).copied().unwrap_or(0.0);
+                        if w <= 1e-5 { continue; }
+                        let target_p = (*vp - c).mul_comp(s).rotate_euler_deg(r) + c + t;
+                        *vp = vp.lerp(target_p, w);
+                    }
+                    p.mesh.compute_normals();
+                    p.lattice = None;
+                    p.handles.clear();
+                    continue;
+                }
+                let c = if targets.len() == 1 { p.mesh.bbox().center() } else { shared_c };
+                if around_center && (r.len_sq() > 1e-6 || (s - Vec3::ONE).len_sq() > 1e-6) {
+                    for v in &mut p.mesh.positions {
+                        *v = (*v - c).mul_comp(s).rotate_euler_deg(r) + c + t;
+                    }
+                    for hh in &mut p.handles {
+                        hh.pos = (hh.pos - c).mul_comp(s).rotate_euler_deg(r) + c + t;
+                        hh.normal = hh.normal.mul_comp(inv_s).rotate_euler_deg(r).norm_or(hh.normal);
+                    }
+                    p.mesh.transform_morphs(r, s);
+                    if (s.x * s.y * s.z) < 0.0 {
+                        for tri in &mut p.mesh.indices { tri.swap(1, 2); }
+                    }
+                    p.mesh.compute_normals();
+                } else {
+                    p.mesh.transform(t, r, s);
+                    for hh in &mut p.handles {
+                        hh.pos = hh.pos.mul_comp(s).rotate_euler_deg(r) + t;
+                        hh.normal = hh.normal.mul_comp(inv_s).rotate_euler_deg(r).norm_or(hh.normal);
+                    }
+                }
+                p.lattice = None;
+            }
             let mut rig_moved = false;
             let mut warnings: Vec<String> = Vec::new();
-            if is_sole_rigged && b1(cmd.get("move_rig"), true) {
+            if !has_zone_mask && move_all_rigged && b1(cmd.get("move_rig"), true) {
                 if let Some(ref mut rig) = state.scene.rig {
                     crate::rig::transform_rig(rig, pivot, t, r, s);
                     rig_moved = true;
                 }
-            } else if is_some_rigged {
-                warnings.push(format!("transformed rigged part '{name}' without moving skeleton; call rig_transform if bone alignment changed"));
+            } else if !has_zone_mask && moved_rigged > 0 {
+                warnings.push(format!("transformed {moved_rigged}/{} rigged part(s) without moving skeleton; call rig_transform if bone alignment changed", rigged_parts.len()));
             }
-            let resp = json!({ "ok": true, "cmd": "transform", "part": name, "rig_transformed": rig_moved, "warnings": warnings, "op_ms": ms(t0) });
+            let mut resp = json!({
+                "ok": true, "cmd": "transform", "part": targets.first().cloned().unwrap_or_default(),
+                "parts": targets, "affected": targets.len(), "rig_transformed": rig_moved, "warnings": warnings, "op_ms": ms(t0)
+            });
+            if targets.len() == 1 {
+                if let Some(p) = state.scene.parts.get(&targets[0]) { attach_bbox(&mut resp, &p.mesh); }
+            }
             attach_optional_render(state, cmd, resp, false, true)
         }
         "delete" | "remove" => {
-            let name = s1(cmd.get("part"), "");
-            let Some(chk) = state.scene.parts.get(name) else {
-                return Err(format!("part '{name}' not found"));
-            };
-            if chk.locked { return Err(format!("part '{name}' is locked (unlock with lock_part lock=false)")); }
-            state.push_undo(&format!("delete:{name}"));
-            state.scene.parts.remove(name);
-            state.scene.approved_parts.remove(name);
-            if let Some(ref mut rig) = state.scene.rig {
-                rig.part_bindings.remove(name);
-                rig.floating_parts.retain(|n| n != name);
+            let targets = resolve_target_parts(state, cmd)?;
+            state.push_undo(&format!("delete:{}", targets.len()));
+            for name in &targets {
+                state.scene.parts.remove(name);
+                state.scene.approved_parts.remove(name);
+                if let Some(ref mut rig) = state.scene.rig {
+                    rig.part_bindings.remove(name);
+                    rig.floating_parts.retain(|n| n != name);
+                }
             }
-            let resp = json!({ "ok": true, "cmd": "delete", "part": name, "removed": true, "op_ms": ms(t0) });
+            let resp = json!({
+                "ok": true, "cmd": "delete", "part": targets.first().cloned().unwrap_or_default(),
+                "parts": targets, "removed_count": targets.len(), "removed": true, "op_ms": ms(t0)
+            });
             attach_optional_render(state, cmd, resp, false, true)
         }
         "rename" => {
             let from = s1(cmd.get("part").or_else(|| cmd.get("from")), "");
             let to = s1(cmd.get("to"), "").to_string();
             if to.trim().is_empty() { return Err("rename requires non-empty 'to'".into()); }
-            if !b1(cmd.get("overwrite"), false) && state.scene.parts.contains_key(&to) && to != from {
+            if !b1(cmd.get("overwrite"), state.active_module.is_some()) && state.scene.parts.contains_key(&to) && to != from {
                 return Err(format!("part '{to}' already exists (pass overwrite=true)"));
             }
             let Some(chk) = state.scene.parts.get(from) else { return Err(format!("part '{from}' not found")); };
@@ -3457,6 +4335,9 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             state.push_undo(&format!("rename:{from}->{to}"));
             let mut p = state.scene.parts.remove(from).unwrap();
             p.name = to.clone();
+            if let Some(ref mut am) = state.active_module {
+                am.touched_parts.insert(to.clone());
+            }
             state.scene.parts.insert(to.clone(), p);
             if let Some(iou) = state.scene.approved_parts.remove(from) {
                 state.scene.approved_parts.insert(to.clone(), iou);
@@ -3565,13 +4446,13 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             })
         }
         "visible" => {
-            let name = s1(cmd.get("part"), "");
+            let targets = resolve_target_parts(state, cmd)?;
             let v = b1(cmd.get("visible"), true);
-            let p = state.scene.parts.get_mut(name).ok_or("part not found")?;
-            if p.locked { return Err(format!("part '{name}' is locked")); }
-            p.visible = v;
+            for tn in &targets {
+                if let Some(p) = state.scene.parts.get_mut(tn) { p.visible = v; }
+            }
             Ok(ExecResult {
-                json: json!({ "ok": true, "cmd": "visible", "part": name, "visible": v, "op_ms": ms(t0) }),
+                json: json!({ "ok": true, "cmd": "visible", "part": targets.first().cloned().unwrap_or_default(), "parts": targets, "affected": targets.len(), "visible": v, "op_ms": ms(t0) }),
                 png_bytes: None,
             })
         }
@@ -3600,7 +4481,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             })
         }
         "shade" => {
-            let name = s1(cmd.get("part"), "");
+            let targets = resolve_target_parts(state, cmd)?;
             let norm_target_opt = match cmd.get("normal_target") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => {
@@ -3631,12 +4512,9 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             } else {
                 true
             };
-            if name != "*" && name != "all" {
-                let chk = state.scene.parts.get(name).ok_or("part not found")?;
-                if chk.locked { return Err(format!("part '{name}' is locked")); }
-            }
-            state.push_undo(&format!("shade:{name}"));
-            let apply_shade = |p: &mut Part| {
+            state.push_undo(&format!("shade:{}", targets.len()));
+            for tn in &targets {
+                let p = state.scene.parts.get_mut(tn).unwrap();
                 p.mesh.flat_shading = flat;
                 if let Some(ref nt) = norm_target_opt {
                     if nt.is_empty() || nt == "auto" || nt == "none" {
@@ -3650,34 +4528,16 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     p.mesh.normal_blend = nb;
                 }
                 p.mesh.compute_normals();
-            };
-            if name == "*" || name == "all" {
-                for p in state.scene.parts.values_mut() {
-                    if !p.locked {
-                        apply_shade(p);
-                    }
-                }
-            } else {
-                let p = state.scene.parts.get_mut(name).unwrap();
-                apply_shade(p);
             }
-            let (out_nt, out_nb) = if let Some(p) = state.scene.parts.get(name) {
+            let first_name = targets.first().cloned().unwrap_or_default();
+            let (out_nt, out_nb) = if let Some(p) = state.scene.parts.get(&first_name) {
                 (p.mesh.normal_target.clone(), p.mesh.normal_blend)
-            } else if let Some(ref nt) = norm_target_opt {
-                if nt.is_empty() || nt == "auto" || nt == "none" {
-                    (String::new(), 0.0)
-                } else {
-                    (nt.clone(), norm_blend_opt.unwrap_or(0.75))
-                }
             } else {
                 (String::new(), norm_blend_opt.unwrap_or(0.0))
             };
             let resp = json!({
-                "ok": true,
-                "cmd": "shade",
-                "part": name,
-                "flat": flat,
-                "mode": if flat { "flat" } else { "smooth" },
+                "ok": true, "cmd": "shade", "part": first_name, "parts": targets, "affected": targets.len(),
+                "flat": flat, "mode": if flat { "flat" } else { "smooth" },
                 "normal_target": if out_nt.is_empty() { "auto" } else { out_nt.as_str() },
                 "normal_blend": (out_nb * 1000.0).round() / 1000.0,
                 "op_ms": ms(t0),
@@ -3685,21 +4545,18 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             attach_optional_render(state, cmd, resp, false, true)
         }
         "recolor" => {
-            let name = s1(cmd.get("part"), "");
             if cmd.get("color").is_none() { return Err("recolor requires 'color'".into()); }
             let col = color_arg_strict(cmd.get("color"), [0.8, 0.8, 0.8], "color")?;
-            {
-                let chk = state.scene.parts.get(name).ok_or("part not found")?;
-                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            let targets = resolve_target_parts(state, cmd)?;
+            state.push_undo(&format!("recolor:{}", targets.len()));
+            for tn in &targets {
+                state.scene.parts.get_mut(tn).unwrap().mesh.set_color(col);
             }
-            state.push_undo(&format!("recolor:{name}"));
-            let p = state.scene.parts.get_mut(name).unwrap();
-            p.mesh.set_color(col);
-            let resp = json!({ "ok": true, "cmd": "recolor", "part": name, "op_ms": ms(t0) });
+            let resp = json!({ "ok": true, "cmd": "recolor", "part": targets.first().cloned().unwrap_or_default(), "parts": targets, "affected": targets.len(), "op_ms": ms(t0) });
             attach_optional_render(state, cmd, resp, false, true)
         }
         "subdivide" => {
-            let name = s1(cmd.get("part"), "");
+            let targets = resolve_target_parts(state, cmd)?;
             let req_levels = pos_usize_arg(cmd.get("levels"), 1, "levels")?;
             let levels = req_levels.min(4) as u32;
             let mut warnings: Vec<String> = Vec::new();
@@ -3708,77 +4565,97 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let smooth = b1(cmd.get("smooth"), true);
             let crease_deg = cmd.get("crease_angle_deg").or_else(|| cmd.get("crease_deg")).and_then(|v| v.as_f64()).map(|v| v as f32);
-            {
-                let chk = state.scene.parts.get(name).ok_or("part not found")?;
-                if chk.locked { return Err(format!("part '{name}' is locked")); }
-                const MAX_OP_TRIS: usize = 600_000;
-                let mult = 4usize.saturating_pow(levels);
+            const MAX_OP_TRIS: usize = 600_000;
+            let mult = 4usize.saturating_pow(levels);
+            for tn in &targets {
+                let chk = state.scene.parts.get(tn).unwrap();
                 let est = chk.mesh.indices.len().saturating_mul(mult);
                 if est > MAX_OP_TRIS {
                     return Err(format!(
-                        "subdivide(levels={levels}) on '{name}' ({} tris) would produce ~{est} triangles (safety limit {MAX_OP_TRIS}); reduce levels or decimate first",
+                        "subdivide(levels={levels}) on '{tn}' ({} tris) would produce ~{est} triangles (safety limit {MAX_OP_TRIS}); reduce levels or decimate first",
                         chk.mesh.indices.len()
                     ));
                 }
             }
-            state.push_undo(&format!("subdivide:{name}"));
-            let pre_tex = state.scene.parts.get(name).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
-            let p = state.scene.parts.get_mut(name).unwrap();
-            let had_tex = p.material.has_textures();
-            if had_tex && p.mesh.uvs.len() == p.mesh.positions.len() {
-                if let Some(ref tex) = pre_tex {
-                    crate::import::bake_tex_into_mesh(&mut p.mesh, tex);
+            state.push_undo(&format!("subdivide:{}", targets.len()));
+            let mut total_verts = 0usize;
+            let mut total_tris = 0usize;
+            for tn in &targets {
+                let pre_tex = state.scene.parts.get(tn).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                let had_tex = p.material.has_textures();
+                if had_tex && p.mesh.uvs.len() == p.mesh.positions.len() {
+                    if let Some(ref tex) = pre_tex {
+                        crate::import::bake_tex_into_mesh(&mut p.mesh, tex);
+                    }
                 }
+                if let Some(cd) = crease_deg {
+                    crate::modeling::subdivide_creased(&mut p.mesh, levels, smooth, cd);
+                } else {
+                    p.mesh.subdivide(levels, smooth);
+                }
+                if had_tex && p.mesh.uvs.len() != p.mesh.positions.len() {
+                    p.material.clear_textures();
+                    warnings.push(format!("subdivide on '{tn}' rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps"));
+                }
+                p.lattice = None;
+                p.handles.clear();
+                total_verts += p.mesh.positions.len();
+                total_tris += p.mesh.indices.len();
             }
-            if let Some(cd) = crease_deg {
-                crate::modeling::subdivide_creased(&mut p.mesh, levels, smooth, cd);
-            } else {
-                p.mesh.subdivide(levels, smooth);
-            }
-            if had_tex && p.mesh.uvs.len() != p.mesh.positions.len() {
-                p.material.clear_textures();
-                warnings.push("subdivide rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps".into());
-            }
-            p.lattice = None;
-            p.handles.clear();
-            let resp = json!({ "ok": true, "cmd": "subdivide", "part": name, "levels": levels, "verts": p.mesh.positions.len(), "tris": p.mesh.indices.len(), "crease_angle_deg": crease_deg, "warnings": warnings, "op_ms": ms(t0) });
+            let resp = json!({ "ok": true, "cmd": "subdivide", "part": targets.first().cloned().unwrap_or_default(), "parts": targets, "levels": levels, "verts": total_verts, "tris": total_tris, "crease_angle_deg": crease_deg, "warnings": warnings, "op_ms": ms(t0) });
             attach_optional_render(state, cmd, resp, false, true)
         }
         "decimate" => {
-            let name = s1(cmd.get("part"), "");
-            let target = pos_usize_arg(cmd.get("target_tris"), 200, "target_tris")?;
-            {
-                let chk = state.scene.parts.get(name).ok_or("part not found")?;
-                if chk.locked { return Err(format!("part '{name}' is locked")); }
-            }
-            let skin_snap = snapshot_part_skin(state, name);
-            state.push_undo(&format!("decimate:{name}"));
-            let p = state.scene.parts.get_mut(name).unwrap();
-            let had_uvs = p.mesh.uvs.len() == p.mesh.positions.len() && !p.mesh.uvs.is_empty();
-            let had_tex = p.material.has_textures();
-            let had_morphs = !p.mesh.morph_targets.is_empty();
-            let before = p.mesh.indices.len();
-            // Only weld raw untextured triangle-soup meshes; preserve UV seams & textures when UVs exist!
-            if !had_uvs {
-                let (welded, w_rem) = crate::modeling::weld_positions_for_topology(&p.mesh);
-                if w_rem > 0 {
-                    p.mesh = welded;
+            let targets = resolve_target_parts(state, cmd)?;
+            let ratio_opt = if let Some(rv) = cmd.get("ratio").filter(|v| !v.is_null()) {
+                let r = finite_f1(Some(rv), 0.5, "ratio")?;
+                if r <= 0.01 || r > 1.0 {
+                    return Err(format!("decimate 'ratio' must be in (0.01, 1.0] (got {r})"));
+                }
+                Some(r)
+            } else {
+                None
+            };
+            let target_explicit = pos_usize_arg(cmd.get("target_tris"), 200, "target_tris")?;
+            let snaps: Vec<Option<SkinSnap>> = targets.iter().map(|tn| snapshot_part_skin(state, tn)).collect();
+            state.push_undo(&format!("decimate:{}", targets.len()));
+            let mut before_total = 0usize;
+            let mut after_total = 0usize;
+            let mut all_uvs_preserved = true;
+            let mut warnings: Vec<String> = Vec::new();
+            for (tn, skin_snap) in targets.iter().zip(snaps.into_iter()) {
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                let had_uvs = p.mesh.uvs.len() == p.mesh.positions.len() && !p.mesh.uvs.is_empty();
+                let had_tex = p.material.has_textures();
+                let had_morphs = !p.mesh.morph_targets.is_empty();
+                let part_before = p.mesh.indices.len();
+                before_total += part_before;
+                let part_target = if let Some(r) = ratio_opt {
+                    ((part_before as f32 * r).round() as usize).max(4).min(part_before)
+                } else {
+                    target_explicit
+                };
+                if !had_uvs {
+                    let (welded, w_rem) = crate::modeling::weld_positions_for_topology(&p.mesh);
+                    if w_rem > 0 { p.mesh = welded; }
+                }
+                p.mesh.decimate_qem(part_target);
+                if p.mesh.skin_weights.len() != p.mesh.positions.len() {
+                    restore_part_skin(&mut p.mesh, skin_snap);
+                }
+                p.lattice = None;
+                p.handles.clear();
+                after_total += p.mesh.indices.len();
+                if !(p.mesh.uvs.len() == p.mesh.positions.len() && had_uvs) { all_uvs_preserved = false; }
+                if had_tex && p.mesh.uvs.len() != p.mesh.positions.len() {
+                    p.material.clear_textures();
+                    warnings.push(format!("decimate on '{tn}' rebuilt topology without UVs; detached UV maps"));
+                } else if had_morphs {
+                    warnings.push(format!("decimate on '{tn}' changed mesh topology and cleared morph targets; re-run morph_save if needed"));
                 }
             }
-            p.mesh.decimate_qem(target);
-            if p.mesh.skin_weights.len() != p.mesh.positions.len() {
-                restore_part_skin(&mut p.mesh, skin_snap);
-            }
-            p.lattice = None;
-            p.handles.clear();
-            let mut warnings: Vec<String> = Vec::new();
-            if had_tex && p.mesh.uvs.len() != p.mesh.positions.len() {
-                p.material.clear_textures();
-                warnings.push("decimate rebuilt topology without UVs; detached UV maps".into());
-            } else if had_morphs {
-                warnings.push("decimate changed mesh topology and cleared morph targets; re-run morph_save if needed".into());
-            }
-            let mut resp = json!({ "ok": true, "cmd": "decimate", "part": name, "before_tris": before, "after_tris": p.mesh.indices.len(), "uvs_preserved": p.mesh.uvs.len() == p.mesh.positions.len() && had_uvs, "op_ms": ms(t0) });
+            let mut resp = json!({ "ok": true, "cmd": "decimate", "part": targets.first().cloned().unwrap_or_default(), "parts": targets, "before_tris": before_total, "after_tris": after_total, "uvs_preserved": all_uvs_preserved, "op_ms": ms(t0) });
             if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
             attach_optional_render(state, cmd, resp, false, true)
         }
@@ -3854,6 +4731,8 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 None
             };
 
+            // Flush any edited 2D PBR canvases before snapshotting LOD meshes & textures!
+            sync_dirty_applied_textures(state);
             // Pre-check that keep_in_scene won't overwrite any locked existing *_lod{li} part!
             if keep_in_scene {
                 for (li, &ratio) in ratios.iter().enumerate() {
@@ -3937,7 +4816,8 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             if !staged_inserts.is_empty() {
                 state.push_undo(&format!("make_lods:{prefix}"));
-                for (new_name, part) in staged_inserts {
+                for (new_name, mut part) in staged_inserts {
+                    track_active_module_part(state, &mut part);
                     state.scene.parts.insert(new_name, part);
                 }
             }
@@ -3952,23 +4832,16 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             attach_optional_render(state, cmd, resp, false, false)
         }
         "bake_ao" => {
-            let name = s1(cmd.get("part"), "all");
+            let targets = resolve_target_parts(state, cmd)?;
             let strength = f1(cmd.get("strength"), 0.03);
             let radius = f1(cmd.get("radius"), 0.0);
-            if name != "all" && name != "*" {
-                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
-                if chk.locked { return Err(format!("part '{name}' is locked")); }
-            }
-            state.push_undo(&format!("bake_ao:{name}"));
-            if name == "all" || name == "*" {
-                for p in state.scene.parts.values_mut() {
-                    if !p.locked { bake_vertex_ao(&mut p.mesh, strength, radius); }
+            state.push_undo(&format!("bake_ao:{}", targets.len()));
+            for tn in &targets {
+                if let Some(p) = state.scene.parts.get_mut(tn) {
+                    bake_vertex_ao(&mut p.mesh, strength, radius);
                 }
-            } else {
-                let p = state.scene.parts.get_mut(name).ok_or("part not found")?;
-                bake_vertex_ao(&mut p.mesh, strength, radius);
             }
-            let resp = json!({ "ok": true, "cmd": "bake_ao", "part": name, "op_ms": ms(t0) });
+            let resp = json!({ "ok": true, "cmd": "bake_ao", "part": targets.first().cloned().unwrap_or_default(), "parts": targets, "affected": targets.len(), "op_ms": ms(t0) });
             attach_optional_render(state, cmd, resp, false, true)
         }
 
@@ -4007,8 +4880,12 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     faces_vec = Some(fv);
                 }
                 let pp = PaintParams {
-                    color: color_arg(cmd.get("color"), [0.30, 0.56, 0.84]),
-                    color2: cmd.get("color2").map(|v| color_arg(Some(v), [0.20, 0.40, 0.68])),
+                    color: color_arg_strict(cmd.get("color"), [0.30, 0.56, 0.84], "color")?,
+                    color2: if let Some(v) = cmd.get("color2").filter(|v| !v.is_null()) {
+                        Some(color_arg_strict(Some(v), [0.20, 0.40, 0.68], "color2")?)
+                    } else {
+                        None
+                    },
                     mix_mode: s1(cmd.get("mix_mode").or_else(|| cmd.get("mix")), "random").to_string(),
                     jitter: f1(cmd.get("jitter"), 0.0),
                     hue_jitter: f1(cmd.get("hue_jitter"), 0.0),
@@ -4035,54 +4912,46 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                         )
                     }),
                 };
-                if cmd.get("parts").and_then(|v| v.as_array()).is_none() && part_name != "all" && part_name != "*" {
-                    let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
-                    if chk.locked { return Err(format!("part '{part_name}' is locked")); }
-                }
-                state.push_undo(&format!("paint:{part_name}"));
+                let targets = resolve_target_parts(state, cmd)?;
+                let has_zm = cmd.get("mask_zone").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+                let zms: Vec<Option<Vec<f32>>> = if has_zm {
+                    let mut v = Vec::with_capacity(targets.len());
+                    for pn in &targets {
+                        let pt = state.scene.parts.get(pn).unwrap();
+                        v.push(parse_zone_weights_opt(&pt.mesh, cmd)?);
+                    }
+                    v
+                } else {
+                    vec![None; targets.len()]
+                };
+                state.push_undo(&format!("paint:{}", targets.len()));
                 let mut total_changed = 0usize;
                 let mut low_poly_checker_warns: Vec<String> = Vec::new();
                 let is_checker = pp.mix_mode.eq_ignore_ascii_case("checker");
-                if let Some(parr) = cmd.get("parts").and_then(|v| v.as_array()) {
-                    for pv in parr {
-                        if let Some(pn) = pv.as_str() {
-                            if let Some(pt) = state.scene.parts.get_mut(pn) {
-                                if !pt.locked {
-                                    if is_checker && pt.mesh.indices.len() <= 48 {
-                                        low_poly_checker_warns.push(format!("mix_mode='checker' colors per triangle; part '{pn}' has only {} faces (run subdivide first for square checkerboard tiles)", pt.mesh.indices.len()));
-                                    }
-                                    total_changed += paint_faces_textured(&mut pt.mesh, &pp, &mask);
-                                }
-                            }
+                for (ti, pn) in targets.iter().enumerate() {
+                    if let Some(pt) = state.scene.parts.get_mut(pn) {
+                        if is_checker && pt.mesh.indices.len() <= 48 {
+                            low_poly_checker_warns.push(format!("mix_mode='checker' colors per triangle; part '{pn}' has only {} faces (run subdivide first for square checkerboard tiles)", pt.mesh.indices.len()));
                         }
+                        let mut pm = mask.clone();
+                        pm.vert_weights = zms[ti].clone();
+                        total_changed += paint_faces_textured(&mut pt.mesh, &pp, &pm);
                     }
-                } else if part_name == "all" || part_name == "*" {
-                    for (pn, pt) in state.scene.parts.iter_mut() {
-                        if !pt.locked {
-                            if is_checker && pt.mesh.indices.len() <= 48 {
-                                low_poly_checker_warns.push(format!("mix_mode='checker' colors per triangle; part '{pn}' has only {} faces (run subdivide first for square checkerboard tiles)", pt.mesh.indices.len()));
-                            }
-                            total_changed += paint_faces_textured(&mut pt.mesh, &pp, &mask);
-                        }
-                    }
-                } else {
-                    let pt = state.scene.parts.get_mut(part_name).unwrap();
-                    if is_checker && pt.mesh.indices.len() <= 48 {
-                        low_poly_checker_warns.push(format!("mix_mode='checker' colors per triangle; part '{part_name}' has only {} faces (run subdivide first for square checkerboard tiles)", pt.mesh.indices.len()));
-                    }
-                    total_changed = paint_faces_textured(&mut pt.mesh, &pp, &mask);
                 }
-                let mut resp = json!({ "ok": true, "cmd": "paint", "part": part_name, "changed_faces": total_changed, "jitter": pp.jitter, "op_ms": ms(t0) });
+                let mut resp = json!({ "ok": true, "cmd": "paint", "part": targets.first().cloned().unwrap_or_default(), "parts": targets, "changed_faces": total_changed, "jitter": pp.jitter, "op_ms": ms(t0) });
                 if !low_poly_checker_warns.is_empty() {
                     resp["warnings"] = json!(low_poly_checker_warns);
                 }
                 return attach_optional_render(state, cmd, resp, false, true);
             }
 
-            {
+            let mask_zw = {
                 let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
                 if chk.locked { return Err(format!("part '{part_name}' is locked")); }
-            }
+                parse_zone_weights_opt(&chk.mesh, cmd)?
+            };
+            let mut mask = mask;
+            mask.vert_weights = mask_zw;
             // Validate brush & parameters strictly BEFORE push_undo so failed calls NEVER wipe redo_stack!
             let validated_delta = if matches!(brush.as_str(), "grab" | "pull" | "push") {
                 Some(Vec3::from_arr(f3_strict(cmd.get("delta"), [0.0, 0.0, 0.0], "delta", false)?))
@@ -5157,7 +6026,8 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 if state.scene.parts.get(&part_name).map(|p| p.locked).unwrap_or(false) {
                     return Err(format!("part '{part_name}' is locked"));
                 }
-                let color = color_arg(cmd.get("color"), [0.85, 0.71, 0.60]);
+                let color = color_arg_strict(cmd.get("color"), [0.85, 0.71, 0.60], "color")?;
+                let had_col = cmd.get("color").filter(|v| !v.is_null()).is_some();
                 let flat = b1(cmd.get("flat"), true);
                 let mut mesh = match kind {
                     "extrude" | "polygon" => {
@@ -5193,13 +6063,16 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     }
                 };
                 mesh.flat_shading = flat;
+                let mut warnings: Vec<String> = Vec::new();
                 state.push_undo(&format!("ref_trace_to_3d:{part_name}"));
                 let verts = mesh.positions.len();
                 let tris = mesh.indices.len();
-                state.scene.parts.insert(part_name.clone(), Part::new(part_name.clone(), mesh, "trace"));
+                insert_or_replace_part(state, &part_name, mesh, "trace", cmd, had_col, false, &mut warnings)?;
                 info["built_part"] = json!(part_name);
                 info["verts"] = json!(verts);
                 info["tris"] = json!(tris);
+                if let Some(p) = state.scene.parts.get(&part_name) { attach_bbox(&mut info, &p.mesh); }
+                if !warnings.is_empty() { info["warnings"] = json!(warnings); }
             }
             info["op_ms"] = json!(ms(t0));
             Ok(ExecResult { json: info, png_bytes: None })
@@ -5332,27 +6205,163 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
 
         // ==================== SANDBOXED EMBEDDED PYTHON-STYLE SCRIPT RUNTIME ====================
         "script" | "eval" | "py" => {
-            let raw_code = s1(cmd.get("code"), "");
-            if raw_code.is_empty() { return Err("script requires 'code' string".into()); }
-            let use_prelude = !b1(cmd.get("no_prelude"), false) && !state.scene.script_prelude.is_empty();
-            let (full_code, prelude_lines) = if use_prelude {
-                // Exact number of newline characters preceding `raw_code` in `format!("{prelude}\n{raw_code}")`
-                let pl = state.scene.script_prelude.bytes().filter(|&b| b == b'\n').count() + 1;
-                (format!("{}\n{}", state.scene.script_prelude, raw_code), pl)
+            let no_prelude = b1(cmd.get("no_prelude"), false);
+            let do_rollback = b1(cmd.get("rollback"), true);
+            let prev_params = state.script_params.clone();
+            let prev_sdir = state.script_dir.clone();
+
+            // Load and validate ALL script paths BEFORE mutating state.script_params (zero leak on read error!)
+            let mut entries: Vec<(String, Option<PathBuf>, String)> = Vec::new();
+            if let Some(arr) = cmd.get("paths").and_then(|v| v.as_array()) {
+                if arr.is_empty() {
+                    return Err("script 'paths' array cannot be empty".into());
+                }
+                for (idx, item) in arr.iter().enumerate() {
+                    let raw_p = item.as_str().ok_or_else(|| format!("script paths[{idx}] must be a file path string"))?;
+                    let rp = resolve_read_path(state, raw_p)?;
+                    let src = std::fs::read_to_string(&rp)
+                        .map_err(|e| format!("failed to read script '{}': {e}", rp.display()))?;
+                    entries.push((src, rp.parent().map(|p| p.to_path_buf()), rp.display().to_string()));
+                }
+            } else if let Some(raw_p) = cmd.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                let rp = resolve_read_path(state, raw_p)?;
+                let src = std::fs::read_to_string(&rp)
+                    .map_err(|e| format!("failed to read script '{}': {e}", rp.display()))?;
+                entries.push((src, rp.parent().map(|p| p.to_path_buf()), rp.display().to_string()));
             } else {
-                (raw_code.to_string(), 0)
+                let raw_code = s1(cmd.get("code"), "");
+                if raw_code.is_empty() {
+                    return Err("script requires 'code', 'path', or 'paths'".into());
+                }
+                entries.push((raw_code.to_string(), prev_sdir.clone(), "<inline>".into()));
+            }
+
+            if let Some(pobj) = cmd.get("params").and_then(|v| v.as_object()) {
+                for (k, v) in pobj {
+                    state.script_params.insert(k.clone(), v.clone());
+                }
+            }
+
+            // For multi-file pipelines (`paths[]`), run all files inside one outer atomic transaction!
+            let multi = entries.len() > 1;
+            let outer_bk = if multi && do_rollback {
+                Some((
+                    state.scene.clone(),
+                    state.ref_image.clone(),
+                    state.tex_canvases.clone(),
+                    state.undo_stack.clone(),
+                    state.redo_stack.clone(),
+                    state.snapshots.clone(),
+                    state.last_baseline.clone(),
+                    state.active_file.clone(),
+                    state.scene_epoch,
+                    state.history_epoch,
+                    state.stage_cache.clone(),
+                    state.active_stage.clone(),
+                    state.active_module.clone(),
+                    state.stage_chain_hash.clone(),
+                ))
+            } else {
+                None
             };
-            let sb = py_sandbox::run_script(state, &full_code, prelude_lines)?;
+            if multi {
+                state.stage_chain_hash.clear();
+                state.active_stage = None;
+                state.active_module = None;
+            }
+            let mut all_stdout: Vec<String> = Vec::new();
+            let mut all_warnings: Vec<String> = Vec::new();
+            let mut last_png: Option<Vec<u8>> = None;
+            let mut total_calls = 0usize;
+            let mut files_ran: Vec<String> = Vec::new();
+
+            let mut run_err: Option<String> = None;
+            for (raw_code, sdir, label) in entries {
+                let use_prelude = !no_prelude && !state.scene.script_prelude.is_empty();
+                let (full_code, prelude_lines) = if use_prelude {
+                    let pl = state.scene.script_prelude.bytes().filter(|&b| b == b'\n').count() + 1;
+                    (format!("{}\n{}", state.scene.script_prelude, raw_code), pl)
+                } else {
+                    (raw_code, 0)
+                };
+                state.script_dir = sdir;
+                let opts = py_sandbox::ScriptRunOpts {
+                    rollback: if multi { false } else { do_rollback },
+                    nested: false,
+                    external_tx: multi && do_rollback,
+                };
+                match py_sandbox::run_script_ex(state, &full_code, prelude_lines, opts) {
+                    Ok(sb) => {
+                        for l in sb.stdout {
+                            if all_stdout.len() < 200 { all_stdout.push(l); }
+                        }
+                        for w in sb.warnings {
+                            if all_warnings.len() < 32 && !all_warnings.contains(&w) { all_warnings.push(w); }
+                        }
+                        if let Some(png) = sb.last_png { last_png = Some(png); }
+                        total_calls += sb.calls;
+                        files_ran.push(label);
+                    }
+                    Err(e) => {
+                        run_err = Some(if multi { format!("in '{label}': {e}") } else { e });
+                        break;
+                    }
+                }
+            }
+            state.script_params = prev_params;
+            state.script_dir = prev_sdir;
+
+            if let Some(mut e) = run_err {
+                if let Some((sc, rf, tc, ul, rd, sn, bl, af, se, he, scache, act_st, act_mod, sch)) = outer_bk {
+                    state.scene = sc;
+                    state.ref_image = rf;
+                    state.tex_canvases = tc;
+                    state.undo_stack = ul;
+                    state.redo_stack = rd;
+                    state.snapshots = sn;
+                    state.last_baseline = bl;
+                    state.active_file = af;
+                    state.scene_epoch = se;
+                    state.history_epoch = he;
+                    state.stage_cache = scache;
+                    state.active_stage = act_st;
+                    state.active_module = act_mod;
+                    state.stage_chain_hash = sch;
+                    e.push_str(" (rolled back)");
+                } else {
+                    state.active_stage = None;
+                    state.active_module = None;
+                }
+                return Err(e);
+            }
+            if multi {
+                state.active_stage = None;
+                state.active_module = None;
+            }
+
+            let mut summary = state.scene.summary_json();
+            if let Some(sobj) = summary.as_object_mut() {
+                let tc_list: Vec<Value> = state.tex_canvases.values()
+                    .map(|c| json!({ "name": c.name, "width": c.width, "height": c.height, "dirty": c.dirty }))
+                    .collect();
+                sobj.insert("tex_canvases".into(), json!(tc_list));
+            }
             let mut resp = json!({
                 "ok": true,
                 "cmd": "script",
-                "stdout": sb.stdout,
-                "steps": sb.steps,
-                "engine_calls": sb.calls,
-                "summary": state.scene.summary_json(),
+                "stdout": all_stdout,
+                "steps": total_calls,
+                "engine_calls": total_calls,
+                "summary": summary,
                 "op_ms": ms(t0),
             });
-            if let Some(png) = sb.last_png {
+            if !all_warnings.is_empty() {
+                resp["warnings"] = json!(all_warnings);
+            }
+            if files_ran.len() > 1 || files_ran.first().map(|s| s != "<inline>").unwrap_or(false) {
+                resp["files"] = json!(files_ran);
+            }
+            if let Some(png) = last_png {
                 if let Some(out_path) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                     let resolved = resolve_write_path(state, out_path, false)?;
                     std::fs::write(&resolved, &png).map_err(|e| e.to_string())?;
@@ -5406,36 +6415,894 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             attach_optional_render(state, &local_cmd, resp, true, default_sheet)
         }
 
+        // ==================== PACKAGE C: MATERIAL PALETTE, QUERIES & PARAMETRIC ASSEMBLY ====================
+        "define_material" => {
+            let name = s1(cmd.get("name"), "").trim().to_string();
+            if name.is_empty() { return Err("define_material requires non-empty 'name'".into()); }
+            let preset_opt = cmd.get("preset").or_else(|| cmd.get("type")).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            if let Some(pr) = preset_opt {
+                if !crate::scene::Material::is_valid_preset(pr) {
+                    return Err(format!("unknown material preset '{pr}'"));
+                }
+            }
+            let explicit_col = if let Some(cv) = cmd.get("color").filter(|v| !v.is_null()) {
+                Some(color_arg_strict(Some(cv), [0.8, 0.8, 0.8], "color")?)
+            } else {
+                None
+            };
+            let explicit_sss_col = if let Some(sv) = cmd.get("subsurface_color").or_else(|| cmd.get("sss_color")).filter(|v| !v.is_null()) {
+                Some(color_arg_strict(Some(sv), [0.92, 0.34, 0.22], "subsurface_color")?)
+            } else {
+                None
+            };
+            if let Some(bt) = cmd.get("bump_type").and_then(|x| x.as_str()) {
+                if !is_valid_bump_type(bt) {
+                    return Err(format!("unknown bump_type '{bt}'"));
+                }
+            }
+            let mut m = if let Some(pr) = preset_opt {
+                crate::scene::Material::from_preset(pr)
+            } else {
+                state.scene.materials.get(&name).cloned().unwrap_or_default()
+            };
+            if let Some(v) = cmd.get("metallic").and_then(|x| x.as_f64()) { m.metallic = (v as f32).clamp(0.0, 1.0); }
+            if let Some(v) = cmd.get("roughness").and_then(|x| x.as_f64()) { m.roughness = (v as f32).clamp(0.02, 1.0); }
+            if let Some(v) = cmd.get("opacity").and_then(|x| x.as_f64()) { m.opacity = (v as f32).clamp(0.02, 1.0); }
+            if let Some(v) = cmd.get("ior").and_then(|x| x.as_f64()) { m.ior = (v as f32).clamp(1.0, 2.6); }
+            if let Some(v) = cmd.get("clearcoat").and_then(|x| x.as_f64()) { m.clearcoat = (v as f32).clamp(0.0, 1.0); }
+            if let Some(v) = cmd.get("clearcoat_roughness").and_then(|x| x.as_f64()) { m.clearcoat_roughness = (v as f32).clamp(0.02, 0.9); }
+            if let Some(v) = cmd.get("subsurface").and_then(|x| x.as_f64()) { m.subsurface = (v as f32).clamp(0.0, 1.0); }
+            if let Some(sc) = explicit_sss_col { m.subsurface_color = sc; }
+            if let Some(av) = cmd.get("anisotropy").or_else(|| cmd.get("aniso")).and_then(|x| x.as_f64()) { m.anisotropy = (av as f32).clamp(-0.95, 0.95); }
+            if let Some(rv) = cmd.get("anisotropy_rotation").or_else(|| cmd.get("aniso_rot")).and_then(|x| x.as_f64()) { m.anisotropy_rotation = (rv as f32).rem_euclid(360.0); }
+            if let Some(v) = cmd.get("sheen").and_then(|x| x.as_f64()) { m.sheen = (v as f32).clamp(0.0, 1.0); }
+            if let Some(v) = cmd.get("emissive_strength").and_then(|x| x.as_f64()) { m.emissive_strength = (v as f32).max(0.0); }
+            if let Some(ev) = cmd.get("emissive").filter(|v| !v.is_null()) {
+                m.emissive = color_arg_strict(Some(ev), [1.0, 1.0, 1.0], "emissive")?;
+                if cmd.get("emissive_strength").is_none() && m.emissive_strength <= 0.0 { m.emissive_strength = 1.5; }
+            }
+            if let Some(bt) = cmd.get("bump_type").and_then(|x| x.as_str()) {
+                m.bump_type = if bt.eq_ignore_ascii_case("none") { String::new() } else { bt.to_ascii_lowercase() };
+                if !m.bump_type.is_empty() && cmd.get("bump_strength").is_none() && m.bump_strength <= 1e-4 { m.bump_strength = 0.28; }
+            }
+            if let Some(v) = cmd.get("bump_scale").and_then(|x| x.as_f64()) { m.bump_scale = (v as f32).max(0.1); }
+            if let Some(v) = cmd.get("bump_strength").and_then(|x| x.as_f64()) { m.bump_strength = (v as f32).clamp(0.0, 1.5); }
+            if let Some(v) = cmd.get("normal_scale").and_then(|x| x.as_f64()) { m.normal_scale = (v as f32).clamp(0.0, 4.0); }
+            if let Some(v) = cmd.get("roughness_var").and_then(|x| x.as_f64()) { m.roughness_var = (v as f32).clamp(0.0, 0.5); }
+            if let Some(ds) = cmd.get("double_sided").and_then(|x| x.as_bool()) { m.double_sided = ds; }
+            let tex_opt = cmd.get("tex").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+            let use_preset_col = b1(cmd.get("use_preset_color"), true);
+            state.push_undo(&format!("define_material:{name}"));
+            state.scene.materials.insert(name.clone(), m.clone());
+            if let Some(c) = explicit_col {
+                state.scene.material_colors.insert(name.clone(), c);
+            } else if let Some(pr) = preset_opt {
+                if use_preset_col {
+                    if let Some(pc) = crate::scene::Material::preset_default_color(pr) {
+                        state.scene.material_colors.insert(name.clone(), pc);
+                    } else {
+                        state.scene.material_colors.remove(&name);
+                    }
+                } else {
+                    state.scene.material_colors.remove(&name);
+                }
+            }
+            if let Some(tn) = tex_opt {
+                state.scene.material_tex.insert(name.clone(), tn);
+            } else if preset_opt.is_some() || cmd.get("tex").map(|v| v.is_null() || v.as_str() == Some("")).unwrap_or(false) {
+                state.scene.material_tex.remove(&name);
+            }
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "define_material", "name": name,
+                    "material": m, "color": state.scene.material_colors.get(&name),
+                    "tex": state.scene.material_tex.get(&name), "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "set_group" => {
+            let new_group = s1(cmd.get("to").or_else(|| cmd.get("group")), "").to_string();
+            let has_explicit_part = cmd.get("part").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
+                || cmd.get("parts").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+            let targets = if cmd.get("to").is_some() {
+                if !has_explicit_part && cmd.get("group").and_then(|v| v.as_str()).map(|s| s.trim().is_empty()).unwrap_or(true) {
+                    return Err("set_group requires 'part', 'parts', or source 'group' (with 'to')".into());
+                }
+                resolve_target_parts(state, cmd)?
+            } else {
+                if !has_explicit_part {
+                    return Err("set_group requires explicit 'part' or 'parts' when setting 'group' (pass part='all' explicitly to reassign all parts)".into());
+                }
+                let mut sel_cmd = cmd.clone();
+                if let Some(obj) = sel_cmd.as_object_mut() { obj.remove("group"); }
+                resolve_target_parts(state, &sel_cmd)?
+            };
+            state.push_undo(&format!("set_group:{new_group}"));
+            for tn in &targets {
+                if let Some(p) = state.scene.parts.get_mut(tn) {
+                    p.group = new_group.clone();
+                }
+            }
+            Ok(ExecResult {
+                json: json!({ "ok": true, "cmd": "set_group", "group": new_group, "parts": targets, "affected": targets.len(), "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "bbox" => {
+            let targets = resolve_target_parts_readonly(state, cmd)?;
+            let mut bb = crate::math::Aabb::empty();
+            let mut verts = 0usize;
+            let mut tris = 0usize;
+            for tn in &targets {
+                if let Some(p) = state.scene.parts.get(tn) {
+                    bb = bb.union(&p.mesh.bbox());
+                    verts += p.mesh.positions.len();
+                    tris += p.mesh.indices.len();
+                }
+            }
+            if !bb.is_valid() {
+                return Err("bbox target(s) contain no geometry".into());
+            }
+            let c = bb.center();
+            let s = bb.size();
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "bbox",
+                    "part": if targets.len() == 1 { json!(targets[0]) } else { Value::Null },
+                    "parts": targets,
+                    "min": [round3(bb.min.x), round3(bb.min.y), round3(bb.min.z)],
+                    "max": [round3(bb.max.x), round3(bb.max.y), round3(bb.max.z)],
+                    "center": [round3(c.x), round3(c.y), round3(c.z)],
+                    "size": [round3(s.x), round3(s.y), round3(s.z)],
+                    "verts": verts, "tris": tris, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "part_info" => {
+            let pname = s1(cmd.get("part"), "");
+            let p = state.scene.parts.get(pname).ok_or_else(|| format!("part '{pname}' not found"))?;
+            let rigid_bone = state.scene.rig.as_ref().and_then(|r| r.part_bindings.get(pname).cloned());
+            let zones_map: serde_json::Map<String, Value> = p.mesh.zones.iter()
+                .map(|(k, v)| (k.clone(), json!(v.len())))
+                .collect();
+            let mut resp = json!({
+                "ok": true, "cmd": "part_info", "part": p.name, "group": p.group, "parent": p.parent,
+                "kind": p.tag, "visible": p.visible, "locked": p.locked,
+                "approved": state.scene.approved_parts.contains_key(&p.name),
+                "verts": p.mesh.positions.len(), "tris": p.mesh.indices.len(),
+                "has_uvs": !p.mesh.uvs.is_empty() && p.mesh.uvs.len() == p.mesh.positions.len(),
+                "uv_recipe": p.uv_recipe,
+                "zones": zones_map,
+                "flat_shading": p.mesh.flat_shading,
+                "normal_target": if p.mesh.normal_target.is_empty() { "auto" } else { p.mesh.normal_target.as_str() },
+                "normal_blend": p.mesh.normal_blend,
+                "material": p.material,
+                "morphs": p.mesh.morph_targets.keys().collect::<Vec<_>>(),
+                "has_skin": !p.mesh.skin_joints.is_empty(),
+                "rigid_bone": rigid_bone,
+                "handle_count": p.handles.len(),
+                "has_lattice": p.lattice.is_some(),
+                "has_sdf": p.sdf.is_some(),
+                "op_ms": ms(t0),
+            });
+            attach_bbox(&mut resp, &p.mesh);
+            Ok(ExecResult { json: resp, png_bytes: None })
+        }
+        "bone_pos" => {
+            let bname = s1(cmd.get("bone").or_else(|| cmd.get("name")), "");
+            let posed = b1(cmd.get("posed"), !state.scene.active_pose.is_empty());
+            let rig = state.scene.rig.as_ref().ok_or("no rig in scene; call rig_template first")?;
+            let bi = rig.bones.iter().position(|b| b.name == bname)
+                .ok_or_else(|| format!("bone '{bname}' not found in rig"))?;
+            let b = &rig.bones[bi];
+            let (head, tail) = if posed && !state.scene.active_pose.is_empty() {
+                let xforms = crate::rig::compute_bone_transforms(rig, &state.scene.active_pose);
+                let xf = xforms[bi];
+                (xf.world_head, xf.world_tail)
+            } else {
+                (Vec3::from_arr(b.head), Vec3::from_arr(b.tail))
+            };
+            let mid = (head + tail) * 0.5;
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "bone_pos", "bone": bname, "parent": b.parent, "posed": posed,
+                    "head": [round4(head.x), round4(head.y), round4(head.z)],
+                    "tail": [round4(tail.x), round4(tail.y), round4(tail.z)],
+                    "mid": [round4(mid.x), round4(mid.y), round4(mid.z)],
+                    "length": round4(head.dist(tail)), "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "socket_pos" => {
+            let sname = s1(cmd.get("socket").or_else(|| cmd.get("name")), "");
+            let posed = b1(cmd.get("posed"), !state.scene.active_pose.is_empty());
+            let rig = state.scene.rig.as_ref().ok_or("no rig in scene; call rig_template first")?;
+            let sock = rig.sockets.iter().find(|s| s.name == sname)
+                .ok_or_else(|| format!("socket '{sname}' not found in rig"))?;
+            let bi = rig.bones.iter().position(|b| b.name == sock.bone)
+                .ok_or_else(|| format!("socket '{sname}' references missing bone '{}'", sock.bone))?;
+            let rest_pos = Vec3::from_arr(rig.bones[bi].head) + Vec3::from_arr(sock.offset);
+            let world_pos = if posed && !state.scene.active_pose.is_empty() {
+                let xforms = crate::rig::compute_bone_transforms(rig, &state.scene.active_pose);
+                xforms[bi].transform_point(rest_pos)
+            } else {
+                rest_pos
+            };
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "socket_pos", "socket": sname, "bone": sock.bone, "posed": posed,
+                    "pos": [round4(world_pos.x), round4(world_pos.y), round4(world_pos.z)],
+                    "offset": sock.offset, "rot_deg": sock.rot_deg, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "surface_point" => {
+            let target_name = s1(cmd.get("target").or_else(|| cmd.get("part")), "");
+            let tp = state.scene.parts.get(target_name).ok_or_else(|| format!("target part '{target_name}' not found"))?;
+            if tp.mesh.indices.is_empty() { return Err(format!("target part '{target_name}' has no geometry")); }
+            let bvh = crate::modeling::MeshBvh::build(&tp.mesh);
+            let (hit_p, hit_n, dist, hit_col) = if let Some(rf_v) = cmd.get("ray_from").filter(|v| !v.is_null()) {
+                let ro = Vec3::from_arr(f3_strict(Some(rf_v), [0.0; 3], "ray_from", false)?);
+                let rd = Vec3::from_arr(f3_strict(cmd.get("ray_dir").or_else(|| cmd.get("dir")), [0.0, -1.0, 0.0], "ray_dir", false)?).norm_or(Vec3::new(0.0, -1.0, 0.0));
+                let (t_hit, hit_pos, nrm, col) = bvh.raycast(ro, rd, 1e6).ok_or("surface_point raycast missed target mesh")?;
+                (hit_pos, nrm, t_hit, col)
+            } else {
+                let pt = Vec3::from_arr(f3_strict(cmd.get("point").or_else(|| cmd.get("pos")), tp.mesh.bbox().center().to_arr(), "point", false)?);
+                let (d_sq, cp, cn, col) = bvh.closest(pt).ok_or("surface_point closest query failed")?;
+                (cp, cn, d_sq.sqrt(), col)
+            };
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "surface_point", "target": target_name,
+                    "pos": [round4(hit_p.x), round4(hit_p.y), round4(hit_p.z)],
+                    "normal": [round4(hit_n.x), round4(hit_n.y), round4(hit_n.z)],
+                    "color": [round3(hit_col[0]), round3(hit_col[1]), round3(hit_col[2])],
+                    "dist": round4(dist), "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "attach_to_socket" => {
+            let sname = s1(cmd.get("socket"), "").trim().to_string();
+            if sname.is_empty() { return Err("attach_to_socket requires 'socket'".into()); }
+            let (sock_bone, sock_world, sock_rot) = {
+                let rig = state.scene.rig.as_ref().ok_or("no rig in scene; call rig_template first")?;
+                let sock = rig.sockets.iter().find(|s| s.name == sname)
+                    .ok_or_else(|| format!("socket '{sname}' not found in rig"))?;
+                let bone = rig.bones.iter().find(|b| b.name == sock.bone)
+                    .ok_or_else(|| format!("socket '{sname}' references missing bone '{}'", sock.bone))?;
+                (sock.bone.clone(), Vec3::from_arr(bone.head) + Vec3::from_arr(sock.offset), Vec3::from_arr(sock.rot_deg))
+            };
+            let targets = resolve_target_parts(state, cmd)?;
+            let anchor = s1(cmd.get("anchor").or_else(|| cmd.get("my")), "center").trim().to_ascii_lowercase();
+            let extra_off = Vec3::from_arr(f3_strict(cmd.get("offset"), [0.0; 3], "offset", false)?);
+            let extra_rot = parse_rot_deg(cmd)?;
+            let total_rot = sock_rot + extra_rot;
+            let do_bind = b1(cmd.get("bind"), true);
+            let mut src_bb = crate::math::Aabb::empty();
+            for tn in &targets {
+                if let Some(p) = state.scene.parts.get(tn) { src_bb = src_bb.union(&p.mesh.bbox()); }
+            }
+            if !src_bb.is_valid() { return Err("attach_to_socket target part(s) have no geometry".into()); }
+            let c = src_bb.center();
+            let src_anchor = match anchor.as_str() {
+                "bottom" | "bot" | "-y" => Vec3::new(c.x, src_bb.min.y, c.z),
+                "top" | "+y" => Vec3::new(c.x, src_bb.max.y, c.z),
+                "left" | "-x" => Vec3::new(src_bb.min.x, c.y, c.z),
+                "right" | "+x" => Vec3::new(src_bb.max.x, c.y, c.z),
+                "back" | "-z" => Vec3::new(c.x, c.y, src_bb.min.z),
+                "front" | "+z" => Vec3::new(c.x, c.y, src_bb.max.z),
+                "origin" => Vec3::ZERO,
+                _ => c,
+            };
+            let dst = sock_world + extra_off;
+            state.push_undo(&format!("attach_to_socket:{sname}"));
+            for tn in &targets {
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                for v in &mut p.mesh.positions {
+                    *v = (*v - src_anchor).rotate_euler_deg(total_rot) + dst;
+                }
+                for hh in &mut p.handles {
+                    hh.pos = (hh.pos - src_anchor).rotate_euler_deg(total_rot) + dst;
+                    hh.normal = hh.normal.rotate_euler_deg(total_rot).norm_or(hh.normal);
+                }
+                p.mesh.transform_morphs(total_rot, Vec3::ONE);
+                p.mesh.compute_normals();
+                p.lattice = None;
+            }
+            if do_bind {
+                for tn in &targets {
+                    crate::rig::bind_part_rigid(&mut state.scene, tn, &sock_bone)?;
+                }
+            }
+            let resp = json!({
+                "ok": true, "cmd": "attach_to_socket", "socket": sname, "bone": sock_bone,
+                "parts": targets, "world_pos": [round4(dst.x), round4(dst.y), round4(dst.z)],
+                "rot_deg": [round3(total_rot.x), round3(total_rot.y), round3(total_rot.z)],
+                "bound": do_bind, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+
+        // ==================== AAA MODELING: ZONES, CURVE SCULPT, ARAP, SUBDIVIDE_ZONE, FIT_2D, INFLATE, HAIR, CLOTH ====================
+        "zone_set" => {
+            let part_name = s1(cmd.get("part"), "");
+            let zone_name = s1(cmd.get("zone").or_else(|| cmd.get("name")), "").trim().to_string();
+            if zone_name.is_empty() { return Err("zone_set requires non-empty 'zone' name".into()); }
+            let mode = s1(cmd.get("mode"), "replace").trim().to_ascii_lowercase();
+            if !matches!(mode.as_str(), "replace" | "add" | "remove" | "clear") {
+                return Err(format!("unknown zone_set mode '{mode}'; valid: replace, add, remove, clear"));
+            }
+            let sym_ax = cmd.get("sym").and_then(|v| v.as_str()).and_then(|s| s.chars().next()).and_then(|c| {
+                let lc = c.to_ascii_lowercase();
+                if matches!(lc, 'x' | 'y' | 'z') { Some(lc) } else { None }
+            });
+            let (nv, selected, sym_selected) = {
+                let p = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if p.locked { return Err(format!("part '{part_name}' is locked")); }
+                let nv = p.mesh.positions.len();
+                let mut sel: Vec<u32> = Vec::new();
+                let mut ssel: Vec<u32> = Vec::new();
+                if mode != "clear" {
+                    let has_verts = cmd.get("verts").and_then(|v| v.as_array()).is_some();
+                    let box_min = cmd.get("box_min").filter(|v| !v.is_null()).map(|v| f3_strict(Some(v), [-1e6; 3], "box_min", false)).transpose()?;
+                    let box_max = cmd.get("box_max").filter(|v| !v.is_null()).map(|v| f3_strict(Some(v), [1e6; 3], "box_max", false)).transpose()?;
+                    let center = cmd.get("center").or_else(|| cmd.get("pos")).filter(|v| !v.is_null()).map(|v| f3_strict(Some(v), [0.0; 3], "center", false)).transpose()?;
+                    let radius = finite_f1(cmd.get("radius"), 0.15, "radius")?;
+                    let parse_r = |k: &str| -> Result<Option<[f32; 2]>, String> {
+                        let Some(v) = cmd.get(k).filter(|v| !v.is_null()) else { return Ok(None); };
+                        let a = v.as_array().filter(|a| a.len() >= 2).ok_or_else(|| format!("zone_set '{k}' expects [min, max]"))?;
+                        let lo = a[0].as_f64().ok_or("range min must be number")? as f32;
+                        let hi = a[1].as_f64().ok_or("range max must be number")? as f32;
+                        Ok(Some([lo.min(hi), lo.max(hi)]))
+                    };
+                    let xr = parse_r("x_range")?;
+                    let yr = parse_r("y_range")?;
+                    let zr = parse_r("z_range")?;
+                    if has_verts {
+                        for item in cmd.get("verts").unwrap().as_array().unwrap() {
+                            if let Some(i) = item.as_u64() {
+                                if (i as usize) < nv { sel.push(i as u32); }
+                            }
+                        }
+                    } else {
+                        let matches_pt = |vp: Vec3| -> bool {
+                            if let Some(b0) = box_min {
+                                if vp.x < b0[0] || vp.y < b0[1] || vp.z < b0[2] { return false; }
+                            }
+                            if let Some(b1) = box_max {
+                                if vp.x > b1[0] || vp.y > b1[1] || vp.z > b1[2] { return false; }
+                            }
+                            if let Some(c) = center {
+                                if vp.dist(Vec3::from_arr(c)) > radius { return false; }
+                            }
+                            if let Some([lo, hi]) = xr { if vp.x < lo || vp.x > hi { return false; } }
+                            if let Some([lo, hi]) = yr { if vp.y < lo || vp.y > hi { return false; } }
+                            if let Some([lo, hi]) = zr { if vp.z < lo || vp.z > hi { return false; } }
+                            true
+                        };
+                        for (vi, &vp) in p.mesh.positions.iter().enumerate() {
+                            if matches_pt(vp) { sel.push(vi as u32); }
+                            if let Some(ax) = sym_ax {
+                                if matches_pt(vp.mirror_axis(ax)) { ssel.push(vi as u32); }
+                            }
+                        }
+                    }
+                }
+                (nv, sel, ssel)
+            };
+            state.push_undo(&format!("zone_set:{part_name}:{zone_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            let apply_zone = |zones: &mut std::collections::BTreeMap<String, Vec<u32>>, zname: &str, ids: &[u32]| -> usize {
+                match mode.as_str() {
+                    "clear" => { zones.remove(zname); 0 }
+                    "add" => {
+                        let e = zones.entry(zname.to_string()).or_default();
+                        e.extend_from_slice(ids);
+                        e.sort_unstable();
+                        e.dedup();
+                        e.len()
+                    }
+                    "remove" => {
+                        let rem: std::collections::HashSet<u32> = ids.iter().copied().collect();
+                        if let Some(e) = zones.get_mut(zname) {
+                            e.retain(|v| !rem.contains(v));
+                            let len = e.len();
+                            if len == 0 { zones.remove(zname); }
+                            len
+                        } else { 0 }
+                    }
+                    _ => {
+                        let mut v = ids.to_vec();
+                        v.sort_unstable();
+                        v.dedup();
+                        let len = v.len();
+                        if len == 0 { zones.remove(zname); } else { zones.insert(zname.to_string(), v); }
+                        len
+                    }
+                }
+            };
+            let cnt = apply_zone(&mut p.mesh.zones, &zone_name, &selected);
+            let mut sym_zone_out: Option<String> = None;
+            if let Some(ax) = sym_ax {
+                if !sym_selected.is_empty() || mode == "clear" {
+                    let target_sym = if ax == 'x' {
+                        crate::rig::swap_lr_bone_name(&zone_name).unwrap_or_else(|| zone_name.clone())
+                    } else {
+                        zone_name.clone()
+                    };
+                    if target_sym == zone_name {
+                        let mut merged = selected.clone();
+                        merged.extend_from_slice(&sym_selected);
+                        let _ = apply_zone(&mut p.mesh.zones, &zone_name, &merged);
+                    } else {
+                        let _ = apply_zone(&mut p.mesh.zones, &target_sym, &sym_selected);
+                        sym_zone_out = Some(target_sym);
+                    }
+                }
+            }
+            let final_cnt = p.mesh.zones.get(&zone_name).map(|v| v.len()).unwrap_or(cnt);
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "zone_set", "part": part_name, "zone": zone_name,
+                    "sym_zone": sym_zone_out, "mode": mode, "zone_verts": final_cnt, "total_verts": nv,
+                    "zone_count": p.mesh.zones.len(), "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "zone_from_bones" => {
+            let part_name = s1(cmd.get("part"), "");
+            let min_w = finite_f1(cmd.get("min_weight"), 0.25, "min_weight")?;
+            let clear_ex = b1(cmd.get("clear_existing").or_else(|| cmd.get("clear")), false);
+            let rig_clone = state.scene.rig.clone().ok_or("no rig in scene; call rig_template first")?;
+            {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+            }
+            let mut work = state.scene.parts.get(part_name).unwrap().mesh.clone();
+            let summary = crate::aaa_modeling::populate_zones_from_bones(&mut work, &rig_clone, min_w, clear_ex)?;
+            state.push_undo(&format!("zone_from_bones:{part_name}"));
+            state.scene.parts.get_mut(part_name).unwrap().mesh = work;
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "zone_from_bones", "part": part_name,
+                    "zones_created": summary.len(), "zones": summary, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "zone_list" => {
+            let part_name = s1(cmd.get("part"), "");
+            let p = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+            let mut zones_json = serde_json::Map::new();
+            for (zn, vs) in &p.mesh.zones {
+                let mut zbb = crate::math::Aabb::empty();
+                for &vi in vs {
+                    if let Some(&vp) = p.mesh.positions.get(vi as usize) { zbb.expand(vp); }
+                }
+                zones_json.insert(zn.clone(), json!({
+                    "verts": vs.len(),
+                    "min": if zbb.is_valid() { [round3(zbb.min.x), round3(zbb.min.y), round3(zbb.min.z)] } else { [0.0; 3] },
+                    "max": if zbb.is_valid() { [round3(zbb.max.x), round3(zbb.max.y), round3(zbb.max.z)] } else { [0.0; 3] },
+                    "center": if zbb.is_valid() { let c = zbb.center(); [round3(c.x), round3(c.y), round3(c.z)] } else { [0.0; 3] },
+                }));
+            }
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "zone_list", "part": part_name,
+                    "zone_count": zones_json.len(), "zones": zones_json, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "sculpt_curve" => {
+            let part_name = s1(cmd.get("part"), "");
+            let pts_arr = cmd.get("points").or_else(|| cmd.get("pts")).and_then(|v| v.as_array())
+                .ok_or("sculpt_curve requires 'points': [[x,y,z], ...]")?;
+            let mut pts = Vec::with_capacity(pts_arr.len());
+            for (i, item) in pts_arr.iter().enumerate() {
+                pts.push(Vec3::from_arr(f3_strict(Some(item), [0.0; 3], &format!("points[{i}]"), false)?));
+            }
+            let mode = crate::aaa_modeling::CurveSculptMode::from_str(s1(cmd.get("mode"), "crease_clean"))?;
+            let width_m = finite_f1(cmd.get("width_m").or_else(|| cmd.get("width")), 0.015, "width_m")?;
+            let depth_m = finite_f1(cmd.get("depth_m").or_else(|| cmd.get("depth")).or_else(|| cmd.get("height_m")), 0.005, "depth_m")?;
+            let snap = b1(cmd.get("snap_to_surface").or_else(|| cmd.get("snap")), true);
+            let taper = b1(cmd.get("taper_ends"), true);
+            let samples = pos_usize_arg(cmd.get("samples"), 48, "samples")?.clamp(8, 256);
+            let pinch = finite_f1(cmd.get("pinch"), 0.2, "pinch")?;
+            let sym = cmd.get("sym").and_then(|v| v.as_str()).and_then(|s| s.chars().next()).and_then(|c| {
+                let lc = c.to_ascii_lowercase();
+                if matches!(lc, 'x' | 'y' | 'z') { Some(lc) } else { None }
+            });
+            let mut work = {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+                chk.mesh.clone()
+            };
+            let zw = parse_zone_weights_opt(&work, cmd)?;
+            let changed = crate::aaa_modeling::sculpt_curve_mesh(
+                &mut work, &pts, mode, width_m, depth_m, snap, taper, samples, pinch, sym, zw.as_deref()
+            )?;
+            state.push_undo(&format!("sculpt_curve:{part_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            p.mesh = work;
+            p.lattice = None;
+            let resp = json!({
+                "ok": true, "cmd": "sculpt_curve", "part": part_name,
+                "mode": s1(cmd.get("mode"), "crease_clean"), "changed_verts": changed, "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "deform_arap" => {
+            let part_name = s1(cmd.get("part"), "");
+            let h_arr = cmd.get("handles").and_then(|v| v.as_array())
+                .ok_or("deform_arap requires 'handles': [{pos, target|delta, rot_deg?, radius?, fixed?}, ...]")?;
+            let mut handles = Vec::with_capacity(h_arr.len());
+            for (i, hv) in h_arr.iter().enumerate() {
+                let obj = hv.as_object().ok_or_else(|| format!("handles[{i}] must be an object"))?;
+                let pos = Vec3::from_arr(f3_strict(obj.get("pos"), [0.0; 3], &format!("handles[{i}].pos"), false)?);
+                let fixed = b1(obj.get("fixed"), false);
+                let target = if let Some(tv) = obj.get("target").filter(|v| !v.is_null()) {
+                    Vec3::from_arr(f3_strict(Some(tv), pos.to_arr(), &format!("handles[{i}].target"), false)?)
+                } else if let Some(dv) = obj.get("delta").filter(|v| !v.is_null()) {
+                    pos + Vec3::from_arr(f3_strict(Some(dv), [0.0; 3], &format!("handles[{i}].delta"), false)?)
+                } else {
+                    pos
+                };
+                let rot_deg = Vec3::from_arr(f3_strict(
+                    obj.get("rot_deg").or_else(|| obj.get("rotate_deg")).or_else(|| obj.get("rot")),
+                    [0.0; 3], &format!("handles[{i}].rot_deg"), false
+                )?);
+                let radius = finite_f1(obj.get("radius"), 0.14, &format!("handles[{i}].radius"))?.max(1e-3);
+                handles.push(crate::aaa_modeling::ArapHandle { pos, target, rot_deg, radius, fixed });
+            }
+            let iters = pos_usize_arg(cmd.get("iterations").or_else(|| cmd.get("iters")), 6, "iterations")?.clamp(1, 20);
+            let rigidity = finite_f1(cmd.get("rigidity"), 0.85, "rigidity")?;
+            let sym = cmd.get("sym").and_then(|v| v.as_str()).and_then(|s| s.chars().next()).and_then(|c| {
+                let lc = c.to_ascii_lowercase();
+                if matches!(lc, 'x' | 'y' | 'z') { Some(lc) } else { None }
+            });
+            let mut work = {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+                chk.mesh.clone()
+            };
+            let zw = parse_zone_weights_opt(&work, cmd)?;
+            let changed = crate::aaa_modeling::deform_arap_mesh(&mut work, &handles, iters, rigidity, sym, zw.as_deref())?;
+            state.push_undo(&format!("deform_arap:{part_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            p.mesh = work;
+            p.lattice = None;
+            let mut resp = json!({
+                "ok": true, "cmd": "deform_arap", "part": part_name,
+                "handles": handles.len(), "changed_verts": changed, "op_ms": ms(t0)
+            });
+            attach_bbox(&mut resp, &p.mesh);
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "subdivide_zone" => {
+            let part_name = s1(cmd.get("part"), "");
+            let levels = pos_usize_arg(cmd.get("levels"), 1, "levels")?.clamp(1, 2);
+            let smooth = b1(cmd.get("smooth"), true);
+            let zone_spec_opt: Option<String> = if let Some(zs) = cmd.get("zone").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                Some(zs.trim().to_string())
+            } else if let Some(arr) = cmd.get("zones").and_then(|v| v.as_array()) {
+                let joined: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                if joined.is_empty() { None } else { Some(joined.join(",")) }
+            } else {
+                None
+            };
+            let box_min = cmd.get("box_min").filter(|v| !v.is_null()).map(|v| f3_strict(Some(v), [-1e6; 3], "box_min", false)).transpose()?;
+            let box_max = cmd.get("box_max").filter(|v| !v.is_null()).map(|v| f3_strict(Some(v), [1e6; 3], "box_max", false)).transpose()?;
+            let center = cmd.get("center").or_else(|| cmd.get("pos")).filter(|v| !v.is_null()).map(|v| f3_strict(Some(v), [0.0; 3], "center", false)).transpose()?;
+            let radius = finite_f1(cmd.get("radius"), 0.2, "radius")?;
+            if zone_spec_opt.is_none() && box_min.is_none() && box_max.is_none() && center.is_none() {
+                return Err("subdivide_zone requires 'zone'/'zones', 'box_min'+'box_max', or 'center'+'radius'".into());
+            }
+            let mut work = {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+                chk.mesh.clone()
+            };
+            let before_tris = work.indices.len();
+            let mut split_total = 0usize;
+            for _ in 0..levels {
+                let z_mask = if let Some(ref zs) = zone_spec_opt {
+                    Some(crate::aaa_modeling::build_zone_weight_mask(&work, zs, 0)?)
+                } else {
+                    None
+                };
+                let mut sel = vec![false; work.indices.len()];
+                for (ti, &[a, b, c]) in work.indices.iter().enumerate() {
+                    let hit = if let Some(ref zm) = z_mask {
+                        zm[a as usize] > 0.5 || zm[b as usize] > 0.5 || zm[c as usize] > 0.5
+                    } else {
+                        let cen = (work.positions[a as usize] + work.positions[b as usize] + work.positions[c as usize]) * (1.0 / 3.0);
+                        let mut ok = true;
+                        if let Some(b0) = box_min { if cen.x < b0[0] || cen.y < b0[1] || cen.z < b0[2] { ok = false; } }
+                        if let Some(b1) = box_max { if cen.x > b1[0] || cen.y > b1[1] || cen.z > b1[2] { ok = false; } }
+                        if let Some(cc) = center { if cen.dist(Vec3::from_arr(cc)) > radius { ok = false; } }
+                        ok
+                    };
+                    sel[ti] = hit;
+                }
+                split_total += crate::aaa_modeling::subdivide_selected_tris(&mut work, &sel, smooth)?;
+            }
+            state.push_undo(&format!("subdivide_zone:{part_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            p.mesh = work;
+            p.lattice = None;
+            p.handles.clear();
+            let resp = json!({
+                "ok": true, "cmd": "subdivide_zone", "part": part_name,
+                "levels": levels, "selected_tris_split": split_total,
+                "before_tris": before_tris, "after_tris": p.mesh.indices.len(),
+                "verts": p.mesh.positions.len(), "op_ms": ms(t0)
+            });
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "fit_2d" => {
+            let part_name = s1(cmd.get("part"), "");
+            let mut landmarks = Vec::new();
+            if let Some(lm_obj) = cmd.get("landmarks").and_then(|v| v.as_object()) {
+                for (name, val) in lm_obj {
+                    let obj = val.as_object().ok_or_else(|| format!("fit_2d landmark '{name}' must be an object"))?;
+                    let src_hint = obj.get("src").or_else(|| obj.get("from")).filter(|v| !v.is_null())
+                        .map(|v| f3_strict(Some(v), [0.0; 3], &format!("landmarks.{name}.src"), false).map(Vec3::from_arr))
+                        .transpose()?;
+                    let parse_p2 = |k: &str| -> Result<Option<[f32; 2]>, String> {
+                        let Some(v) = obj.get(k).filter(|v| !v.is_null()) else { return Ok(None); };
+                        let a = v.as_array().filter(|a| a.len() >= 2).ok_or_else(|| format!("landmarks.{name}.{k} expects [a, b]"))?;
+                        let x = a[0].as_f64().ok_or("landmark coord must be number")? as f32;
+                        let y = a[1].as_f64().ok_or("landmark coord must be number")? as f32;
+                        if !x.is_finite() || !y.is_finite() { return Err("landmark coord must be finite".into()); }
+                        Ok(Some([x, y]))
+                    };
+                    landmarks.push(crate::aaa_modeling::Landmark2D {
+                        name: name.clone(),
+                        src_hint,
+                        front_xy: parse_p2("front")?,
+                        side_zy: parse_p2("side")?,
+                    });
+                }
+            }
+            let front_sil = cmd.get("front_silhouette").filter(|v| !v.is_null()).map(|v| parse_pts2(Some(v))).transpose()?;
+            let side_sil = cmd.get("side_silhouette").filter(|v| !v.is_null()).map(|v| parse_pts2(Some(v))).transpose()?;
+            let preserve_details = finite_f1(cmd.get("preserve_details"), 0.85, "preserve_details")?;
+            let strength = finite_f1(cmd.get("strength"), 1.0, "strength")?;
+            let sym = cmd.get("sym").and_then(|v| v.as_str()).and_then(|s| s.chars().next()).and_then(|c| {
+                let lc = c.to_ascii_lowercase();
+                if matches!(lc, 'x' | 'y' | 'z') { Some(lc) } else { None }
+            });
+            let mut work = {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+                chk.mesh.clone()
+            };
+            let zw = parse_zone_weights_opt(&work, cmd)?;
+            let mut report = crate::aaa_modeling::fit_2d_mesh(
+                &mut work, &landmarks, front_sil.as_deref(), side_sil.as_deref(),
+                preserve_details, strength, sym, zw.as_deref(),
+            )?;
+            state.push_undo(&format!("fit_2d:{part_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            p.mesh = work;
+            p.lattice = None;
+            report["ok"] = json!(true);
+            report["cmd"] = json!("fit_2d");
+            report["part"] = json!(part_name);
+            attach_bbox(&mut report, &p.mesh);
+            report["op_ms"] = json!(ms(t0));
+            attach_optional_render(state, cmd, report, false, true)
+        }
+        "inflate_2d_shape" => {
+            let name = s1(cmd.get("name").or_else(|| cmd.get("part")), "inflated_shape").trim().to_string();
+            if name.is_empty() { return Err("inflate_2d_shape requires non-empty 'name'".into()); }
+            if state.scene.parts.get(&name).map(|p| p.locked).unwrap_or(false) {
+                return Err(format!("part '{name}' is locked"));
+            }
+            let canvas_name = cmd.get("mask_canvas").or_else(|| cmd.get("canvas")).or_else(|| cmd.get("tex"))
+                .and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+            let poly_pts = cmd.get("points").or_else(|| cmd.get("pts")).filter(|v| !v.is_null())
+                .map(|v| parse_pts2(Some(v))).transpose()?;
+            let size_xy = match cmd.get("size") {
+                Some(v) if v.is_array() => {
+                    let a = v.as_array().unwrap();
+                    let w = a.first().and_then(|x| x.as_f64()).unwrap_or(0.5) as f32;
+                    let h = a.get(1).and_then(|x| x.as_f64()).unwrap_or(w as f64) as f32;
+                    [w, h]
+                }
+                Some(v) if v.is_number() => { let s = v.as_f64().unwrap_or(0.5) as f32; [s, s] }
+                _ => [finite_f1(cmd.get("width"), 0.5, "width")?, finite_f1(cmd.get("height"), 0.5, "height")?],
+            };
+            let thickness_m = finite_f1(cmd.get("thickness_m").or_else(|| cmd.get("thickness")), 0.02, "thickness_m")?;
+            let profile = s1(cmd.get("profile"), "pillow");
+            let res = pos_usize_arg(cmd.get("res"), 48, "res")?.clamp(16, 128);
+            let relief_m = finite_f1(cmd.get("relief_m").or_else(|| cmd.get("relief")), 0.008, "relief_m")?;
+            let bend_curve: Option<Vec<Vec3>> = if let Some(arr) = cmd.get("bend_curve").or_else(|| cmd.get("curve")).and_then(|v| v.as_array()) {
+                let mut v = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    v.push(Vec3::from_arr(f3_strict(Some(item), [0.0; 3], &format!("bend_curve[{i}]"), false)?));
+                }
+                Some(v)
+            } else { None };
+            let color = color_arg_strict(cmd.get("color"), [0.80, 0.78, 0.74], "color")?;
+            let had_col = cmd.get("color").filter(|v| !v.is_null()).is_some();
+            let canvas_opt = if let Some(cn) = canvas_name {
+                Some(state.tex_canvases.get(cn).ok_or_else(|| format!("mask_canvas '{cn}' not found"))?.clone())
+            } else { None };
+            let mut mesh = crate::aaa_modeling::inflate_2d_shape_mesh(
+                canvas_opt.as_deref(), poly_pts.as_deref(), size_xy, thickness_m, profile, res, relief_m, bend_curve.as_deref(), color,
+            )?;
+            mesh.flat_shading = b1(cmd.get("flat"), false);
+            let (nv, nt) = (mesh.positions.len(), mesh.indices.len());
+            let mut warnings: Vec<String> = Vec::new();
+            state.push_undo(&format!("inflate_2d_shape:{name}"));
+            insert_or_replace_part(state, &name, mesh, "inflate_2d", cmd, had_col, false, &mut warnings)?;
+            let mut resp = json!({
+                "ok": true, "cmd": "inflate_2d_shape", "part": name, "profile": profile,
+                "verts": nv, "tris": nt, "op_ms": ms(t0)
+            });
+            if let Some(p) = state.scene.parts.get(&name) { attach_bbox(&mut resp, &p.mesh); }
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "hair_groom" | "fur_groom" => {
+            let name = s1(cmd.get("name").or_else(|| cmd.get("part")), "hair_groom").trim().to_string();
+            if name.is_empty() { return Err(format!("{action} requires non-empty 'name'")); }
+            if state.scene.parts.get(&name).map(|p| p.locked).unwrap_or(false) {
+                return Err(format!("part '{name}' is locked"));
+            }
+            let scalp_name = s1(cmd.get("scalp_part").or_else(|| cmd.get("scalp")).or_else(|| cmd.get("target")), "");
+            let scalp_mesh = state.scene.parts.get(scalp_name)
+                .ok_or_else(|| format!("scalp_part '{scalp_name}' not found"))?.mesh.clone();
+            let scalp_zone = cmd.get("scalp_zone").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+            let g_arr = cmd.get("guides").and_then(|v| v.as_array())
+                .ok_or("hair_groom requires 'guides': [{points: [[x,y,z],...], width?, clump?, layers?, curl?}, ...]")?;
+            let mut guides = Vec::with_capacity(g_arr.len());
+            for (gi, gv) in g_arr.iter().enumerate() {
+                let obj = gv.as_object().ok_or_else(|| format!("guides[{gi}] must be an object"))?;
+                let pa = obj.get("points").and_then(|v| v.as_array())
+                    .ok_or_else(|| format!("guides[{gi}] requires 'points' array"))?;
+                let mut pts = Vec::with_capacity(pa.len());
+                for (pi, pv) in pa.iter().enumerate() {
+                    pts.push(Vec3::from_arr(f3_strict(Some(pv), [0.0; 3], &format!("guides[{gi}].points[{pi}]"), false)?));
+                }
+                guides.push(crate::aaa_modeling::HairGuide {
+                    points: pts,
+                    width: finite_f1(obj.get("width"), 0.032, "guide.width")?,
+                    clump: finite_f1(obj.get("clump"), 0.65, "guide.clump")?,
+                    layers: nonneg_u32_arg(obj.get("layers"), 2, "guide.layers")?.clamp(1, 5),
+                    curl: finite_f1(obj.get("curl"), 0.0, "guide.curl")?,
+                });
+            }
+            let card_count = pos_usize_arg(cmd.get("card_count").or_else(|| cmd.get("count")), 96, "card_count")?.clamp(4, 1200);
+            let use_tubes = s1(cmd.get("style"), "cards").trim().eq_ignore_ascii_case("tubes");
+            let segs = pos_usize_arg(cmd.get("segments").or_else(|| cmd.get("segs")), 10, "segments")?.clamp(3, 24);
+            let gravity = finite_f1(cmd.get("gravity"), 0.25, "gravity")?;
+            let flyaways = finite_f1(cmd.get("flyaways"), 0.12, "flyaways")?;
+            let seed = nonneg_u32_arg(cmd.get("seed"), 7, "seed")? as u64;
+            let root_col = color_arg_strict(cmd.get("root_color").or_else(|| cmd.get("color")), [0.16, 0.10, 0.07], "color")?;
+            let tip_col = color_arg_strict(cmd.get("tip_color").or_else(|| cmd.get("color")), [0.28, 0.18, 0.12], "tip_color")?;
+            let had_col = cmd.get("color").or_else(|| cmd.get("root_color")).filter(|v| !v.is_null()).is_some();
+            let (mesh, strands) = crate::aaa_modeling::build_hair_groom_mesh(
+                &scalp_mesh, scalp_zone, &guides, card_count, use_tubes, segs, gravity, flyaways, seed, root_col, tip_col,
+            )?;
+            let (nv, nt) = (mesh.positions.len(), mesh.indices.len());
+            let mut warnings: Vec<String> = Vec::new();
+            state.push_undo(&format!("{action}:{name}"));
+            insert_or_replace_part(state, &name, mesh, action, cmd, had_col, true, &mut warnings)?;
+            if let Some(tc) = cmd.get("texture_canvas").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                apply_tex_to_part_inline(state, &name, tc, None, had_col)?;
+            }
+            let mut rig_transferred = false;
+            if b1(cmd.get("transfer_rig"), false) && state.scene.rig.is_some() {
+                let k = (nonneg_u32_arg(cmd.get("k"), 6, "k")? as usize).clamp(1, 16);
+                let si = (nonneg_u32_arg(cmd.get("smooth_iters"), 2, "smooth_iters")? as usize).min(8);
+                if let Err(e) = crate::rig::transfer_skin_weights(&mut state.scene, &[name.clone()], &[scalp_name.to_string()], k, si, None) {
+                    warnings.push(format!("transfer_rig skipped: {e}"));
+                } else {
+                    rig_transferred = true;
+                }
+            }
+            let mut resp = json!({
+                "ok": true, "cmd": action, "part": name, "scalp_part": scalp_name,
+                "strands": strands, "style": if use_tubes { "tubes" } else { "cards" },
+                "verts": nv, "tris": nt, "rig_transferred": rig_transferred, "op_ms": ms(t0)
+            });
+            if let Some(p) = state.scene.parts.get(&name) { attach_bbox(&mut resp, &p.mesh); }
+            if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "cloth_fit" | "cloth_drape" => {
+            let part_name = s1(cmd.get("part"), "");
+            let mut target_names: Vec<String> = Vec::new();
+            if let Some(t) = cmd.get("target").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                target_names.push(t.to_string());
+            }
+            if let Some(arr) = cmd.get("targets").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        if !target_names.iter().any(|x| x == s) { target_names.push(s.to_string()); }
+                    }
+                }
+            }
+            if target_names.is_empty() {
+                return Err(format!("{action} requires 'target' (or 'targets' array)"));
+            }
+            let mut target_merged = crate::mesh::Mesh::new();
+            for tn in &target_names {
+                let tp = state.scene.parts.get(tn).ok_or_else(|| format!("target part '{tn}' not found"))?;
+                target_merged.merge(&tp.mesh);
+            }
+            let offset_mm = finite_f1(cmd.get("offset_mm").or_else(|| cmd.get("offset")), 3.5, "offset_mm")?;
+            let stiffness = finite_f1(cmd.get("stiffness"), 0.5, "stiffness")?;
+            let drape_steps = nonneg_u32_arg(cmd.get("drape_steps").or_else(|| cmd.get("steps")), 24, "drape_steps")? as usize;
+            let gravity = finite_f1(cmd.get("gravity"), 0.008, "gravity")?;
+            let pin_zone = cmd.get("pin_zone").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+            let pin_top_pct = finite_f1(cmd.get("pin_top_pct"), 0.12, "pin_top_pct")?;
+            let mut work = {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+                chk.mesh.clone()
+            };
+            let mut report = crate::aaa_modeling::cloth_fit_mesh(
+                &mut work, &target_merged, offset_mm, stiffness, drape_steps, gravity, pin_zone, pin_top_pct,
+            )?;
+            let mut warnings: Vec<String> = Vec::new();
+            state.push_undo(&format!("{action}:{part_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            p.mesh = work;
+            p.lattice = None;
+            let mut rig_transferred = false;
+            if b1(cmd.get("transfer_rig"), false) && state.scene.rig.is_some() {
+                let k = (nonneg_u32_arg(cmd.get("k"), 6, "k")? as usize).clamp(1, 16);
+                let si = (nonneg_u32_arg(cmd.get("smooth_iters"), 2, "smooth_iters")? as usize).min(8);
+                if let Err(e) = crate::rig::transfer_skin_weights(&mut state.scene, &[part_name.to_string()], &target_names, k, si, None) {
+                    warnings.push(format!("transfer_rig skipped: {e}"));
+                } else {
+                    rig_transferred = true;
+                }
+            }
+            report["ok"] = json!(true);
+            report["cmd"] = json!(action);
+            report["part"] = json!(part_name);
+            report["targets"] = json!(target_names);
+            report["rig_transferred"] = json!(rig_transferred);
+            if let Some(p) = state.scene.parts.get(part_name) { attach_bbox(&mut report, &p.mesh); }
+            if !warnings.is_empty() { report["warnings"] = json!(warnings); }
+            report["op_ms"] = json!(ms(t0));
+            attach_optional_render(state, cmd, report, false, true)
+        }
+
         // ==================== v7.0 PBR MATERIALS, AAA MODELING, MORPHS, RIGGING & ANIMATION ====================
         "set_material" | "material" | "mat" => {
-            let part_s = s1(cmd.get("part"), "");
-            let grp = s1(cmd.get("group"), "");
-            let parts_arr: Option<Vec<String>> = cmd.get("parts").and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
-            let wildcard = part_s == "all" || part_s == "*" || !grp.is_empty();
-            let mut targets: Vec<String> = Vec::new();
-            if let Some(list) = parts_arr {
-                for n in list {
-                    let chk = state.scene.parts.get(&n).ok_or_else(|| format!("part '{n}' not found"))?;
-                    if chk.locked { return Err(format!("part '{n}' is locked")); }
-                    targets.push(n);
-                }
-            } else if part_s == "all" || part_s == "*" {
-                targets = state.scene.parts.iter().filter(|(_, p)| !p.locked).map(|(n, _)| n.clone()).collect();
-            } else if !part_s.is_empty() {
-                let chk = state.scene.parts.get(part_s).ok_or_else(|| format!("part '{part_s}' not found"))?;
-                if chk.locked { return Err(format!("part '{part_s}' is locked")); }
-                targets.push(part_s.to_string());
-            } else if !grp.is_empty() {
-                targets = state.scene.parts.iter().filter(|(_, p)| p.group == grp && !p.locked).map(|(n, _)| n.clone()).collect();
-            }
-            if targets.is_empty() {
-                if wildcard {
+            let wildcard = matches!(cmd.get("part").and_then(|v| v.as_str()), Some("all" | "*"))
+                || cmd.get("group").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+            let targets = match resolve_target_parts(state, cmd) {
+                Ok(t) => t,
+                Err(_) if wildcard => {
                     return Ok(ExecResult { json: json!({ "ok": true, "cmd": "set_material", "affected": 0, "op_ms": ms(t0) }), png_bytes: None });
                 }
-                return Err("set_material requires part, parts[], group, or 'all'".into());
+                Err(e) => return Err(e),
+            };
+            let mat_ref_opt = cmd.get("material").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+            let mut pal_mat_opt: Option<(crate::scene::Material, Option<[f32; 3]>, Option<String>)> = None;
+            let mut preset_opt = cmd.get("preset").or_else(|| cmd.get("type")).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            if let Some(mref) = mat_ref_opt {
+                if let Some(pm) = state.scene.materials.get(mref).cloned() {
+                    pal_mat_opt = Some((pm, state.scene.material_colors.get(mref).copied(), state.scene.material_tex.get(mref).cloned()));
+                } else if crate::scene::Material::is_valid_preset(mref) {
+                    preset_opt = Some(mref);
+                } else {
+                    return Err(format!("unknown material '{mref}': define with define_material() or use a built-in preset"));
+                }
             }
-            let preset_opt = cmd.get("preset").or_else(|| cmd.get("type")).and_then(|v| v.as_str());
             if let Some(pr) = preset_opt {
                 if !crate::scene::Material::is_valid_preset(pr) {
                     return Err(format!(
@@ -5469,12 +7336,15 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 }
             }
             let use_preset_col = b1(cmd.get("use_preset_color"), false);
+            let explicit_tex_opt = cmd.get("tex").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| s.to_string());
             state.push_undo(&format!("set_material:{}", targets.len()));
             let mut applied_sample = crate::scene::Material::default();
             for tn in &targets {
                 let p = state.scene.parts.get_mut(tn).unwrap();
                 if let Some(c) = explicit_col {
                     p.mesh.set_color(c);
+                } else if let Some((_, Some(pc), _)) = &pal_mat_opt {
+                    p.mesh.set_color(*pc);
                 } else if use_preset_col {
                     if let Some(pr) = preset_opt {
                         if let Some(pc) = crate::scene::Material::preset_default_color(pr) {
@@ -5483,7 +7353,16 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     }
                 }
                 let clear_tex = b1(cmd.get("clear_textures"), false);
-                let mut m = if let Some(pr) = preset_opt {
+                let mut m = if let Some((ref pm_base, _, _)) = pal_mat_opt {
+                    let mut pm = pm_base.clone();
+                    if !clear_tex && pm.albedo_tex.is_none() {
+                        pm.albedo_tex = p.material.albedo_tex.clone();
+                        pm.mr_tex = p.material.mr_tex.clone();
+                        pm.normal_tex = p.material.normal_tex.clone();
+                        pm.emissive_tex = p.material.emissive_tex.clone();
+                    }
+                    pm
+                } else if let Some(pr) = preset_opt {
                     let mut pm = crate::scene::Material::from_preset(pr);
                     let is_em_preset = matches!(pr.trim().to_ascii_lowercase().as_str(), "emissive" | "glow" | "neon");
                     // Preserve imported/authored PBR textures on preset change unless caller explicitly passes clear_textures=true!
@@ -5555,7 +7434,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                             }
                         }
                     } else {
-                        m.emissive = color_arg(Some(ev), [1.0, 1.0, 1.0]);
+                        m.emissive = color_arg_strict(Some(ev), [1.0, 1.0, 1.0], "emissive")?;
                     }
                     if cmd.get("emissive_strength").is_none() && m.emissive_strength <= 0.0 {
                         m.emissive_strength = 1.5;
@@ -5577,6 +7456,15 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 if let Some(ds) = cmd.get("double_sided").and_then(|x| x.as_bool()) { m.double_sided = ds; }
                 applied_sample = m.clone();
                 p.material = m;
+            }
+            let tex_to_bind = explicit_tex_opt.or_else(|| pal_mat_opt.as_ref().and_then(|(_, _, t)| t.clone()));
+            if let Some(ref tname) = tex_to_bind {
+                for tn in &targets {
+                    apply_tex_to_part_inline(state, tn, tname, None, explicit_col.is_some())?;
+                }
+                if let Some(p) = targets.first().and_then(|tn| state.scene.parts.get(tn)) {
+                    applied_sample = p.material.clone();
+                }
             }
             let mut warnings: Vec<String> = Vec::new();
             if let Some(rv) = cmd.get("roughness").and_then(|x| x.as_f64()) {
@@ -5673,6 +7561,8 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             new_part.group = s1(cmd.get("group"), &pa.group).to_string();
             let (nv, nt) = (new_part.mesh.positions.len(), new_part.mesh.indices.len());
+            let mut new_part = new_part;
+            track_active_module_part(state, &mut new_part);
             state.scene.parts.insert(to_name.clone(), new_part);
             if to_name != a_name {
                 if let (Some(bn), Some(rig)) = (rigid_bone_a, &mut state.scene.rig) {
@@ -5690,7 +7580,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             attach_optional_render(state, cmd, resp, false, true)
         }
         "bevel" => {
-            let name = s1(cmd.get("part"), "");
+            let targets = resolve_target_parts(state, cmd)?;
             let width = f1(cmd.get("width").or_else(|| cmd.get("amount")), 0.015);
             if !width.is_finite() || width <= 0.0 {
                 return Err(format!("invalid bevel width {width}: must be > 0"));
@@ -5703,56 +7593,70 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let angle_deg = f1(cmd.get("angle_deg").or_else(|| cmd.get("angle")), 32.0);
             let clamp_overlap = b1(cmd.get("clamp_overlap"), true);
-            {
-                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
-                if chk.locked { return Err(format!("part '{name}' is locked")); }
-                const MAX_OP_TRIS: usize = 600_000;
+            const MAX_OP_TRIS: usize = 600_000;
+            for tn in &targets {
+                let chk = state.scene.parts.get(tn).unwrap();
                 let est = chk.mesh.indices.len().saturating_mul(1 + segments * 2);
                 if est > MAX_OP_TRIS {
                     return Err(format!(
-                        "bevel(segments={segments}) on '{name}' ({} tris) could exceed ~{est} triangles (safety limit {MAX_OP_TRIS}); decimate first or reduce segments",
+                        "bevel(segments={segments}) on '{tn}' ({} tris) could exceed ~{est} triangles (safety limit {MAX_OP_TRIS}); decimate first or reduce segments",
                         chk.mesh.indices.len()
                     ));
                 }
             }
-            let skin_snap = snapshot_part_skin(state, name);
-            let pre_tex = state.scene.parts.get(name).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
-            let mut src = state.scene.parts.get(name).unwrap().mesh.clone();
-            let had_uvs = !src.uvs.is_empty();
-            let had_tex = state.scene.parts.get(name).unwrap().material.has_textures();
-            let had_morphs = !src.morph_targets.is_empty();
-            if had_tex && src.uvs.len() == src.positions.len() {
-                if let Some(ref tex) = pre_tex {
-                    crate::import::bake_tex_into_mesh(&mut src, tex);
+            let mut staged: Vec<(String, crate::mesh::Mesh, bool, Value)> = Vec::with_capacity(targets.len());
+            for tn in &targets {
+                let skin_snap = snapshot_part_skin(state, tn);
+                let pre_tex = state.scene.parts.get(tn).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
+                let mut src = state.scene.parts.get(tn).unwrap().mesh.clone();
+                let had_uvs = !src.uvs.is_empty();
+                let had_tex = state.scene.parts.get(tn).unwrap().material.has_textures();
+                let had_morphs = !src.morph_targets.is_empty();
+                if had_tex && src.uvs.len() == src.positions.len() {
+                    if let Some(ref tex) = pre_tex {
+                        crate::import::bake_tex_into_mesh(&mut src, tex);
+                    }
                 }
+                let info = crate::modeling::bevel_mesh(&mut src, width, segments, angle_deg, clamp_overlap)?;
+                restore_part_skin(&mut src, skin_snap);
+                if (had_uvs && src.uvs.is_empty()) || (had_morphs && src.morph_targets.is_empty()) {
+                    warnings.push(if had_tex {
+                        format!("bevel on '{tn}' rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps")
+                    } else {
+                        format!("bevel on '{tn}' changed mesh topology and cleared UVs/morph targets; re-run uv_unwrap / morph_save if needed")
+                    });
+                }
+                staged.push((tn.clone(), src, had_tex, info));
             }
-            let mut info = crate::modeling::bevel_mesh(&mut src, width, segments, angle_deg, clamp_overlap)?;
-            restore_part_skin(&mut src, skin_snap);
-            if (had_uvs && src.uvs.is_empty()) || (had_morphs && src.morph_targets.is_empty()) {
-                warnings.push(if had_tex {
-                    "bevel rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps".into()
-                } else {
-                    "bevel changed mesh topology and cleared UVs/morph targets; re-run uv_unwrap / morph_save if needed".into()
-                });
+            state.push_undo(&format!("bevel:{}", targets.len()));
+            let mut last_info = json!({ "ok": true, "cmd": "bevel" });
+            let mut total_verts = 0usize;
+            let mut total_tris = 0usize;
+            for (tn, mesh, _, info) in staged {
+                let p = state.scene.parts.get_mut(&tn).unwrap();
+                p.mesh = mesh;
+                if p.mesh.uvs.is_empty() && p.material.has_textures() {
+                    p.material.clear_textures();
+                }
+                p.lattice = None;
+                p.handles.clear();
+                total_verts += p.mesh.positions.len();
+                total_tris += p.mesh.indices.len();
+                last_info = info;
             }
-            state.push_undo(&format!("bevel:{name}"));
-            let p = state.scene.parts.get_mut(name).unwrap();
-            p.mesh = src;
-            if p.mesh.uvs.is_empty() && p.material.has_textures() {
-                p.material.clear_textures();
-            }
-            p.lattice = None;
-            p.handles.clear();
-            info["part"] = json!(name);
-            info["warnings"] = json!(warnings);
-            info["op_ms"] = json!(ms(t0));
-            attach_optional_render(state, cmd, info, false, true)
+            last_info["part"] = json!(targets.first().cloned().unwrap_or_default());
+            last_info["parts"] = json!(targets);
+            last_info["verts"] = json!(total_verts);
+            last_info["tris"] = json!(total_tris);
+            last_info["warnings"] = json!(warnings);
+            last_info["op_ms"] = json!(ms(t0));
+            attach_optional_render(state, cmd, last_info, false, true)
         }
         "cut_mesh" | "tailor_cut" => {
             let src_name = s1(cmd.get("part"), "");
             let dst_opt = cmd.get("to").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
             let dst_name = dst_opt.unwrap_or(src_name).to_string();
-            let overwrite = b1(cmd.get("overwrite"), false);
+            let overwrite = b1(cmd.get("overwrite"), state.active_module.is_some());
             let src_part = state.scene.parts.get(src_name).ok_or_else(|| format!("part '{src_name}' not found"))?.clone();
             if dst_opt.is_none() && src_part.locked {
                 return Err(format!("part '{src_name}' is locked"));
@@ -5878,6 +7782,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     hp.group = new_part.group.clone();
                     hp.material = new_part.material.clone();
                     hp.material.clear_textures();
+                    track_active_module_part(state, &mut hp);
                     state.scene.parts.insert(hp_name.clone(), hp);
                     emitted_hem_tris = ht;
                     emitted_hem_part = Some(hp_name.clone());
@@ -5896,7 +7801,6 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let out_verts = new_part.mesh.positions.len();
             let out_tris = new_part.mesh.indices.len();
-            state.scene.parts.insert(dst_name.clone(), new_part);
             let mut resp = json!({
                 "ok": true,
                 "cmd": "cut_mesh",
@@ -5909,58 +7813,78 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 "hem_part": emitted_hem_part,
                 "op_ms": ms(t0),
             });
+            attach_bbox(&mut resp, &new_part.mesh);
+            if let Some(ref mut am) = state.active_module {
+                if new_part.group.is_empty() { new_part.group = am.group.clone(); }
+                am.touched_parts.insert(dst_name.clone());
+                if let Some(ref hp) = emitted_hem_part { am.touched_parts.insert(hp.clone()); }
+            }
+            state.scene.parts.insert(dst_name.clone(), new_part);
+            if dst_name != src_name {
+                if let Some(ref mut rig) = state.scene.rig {
+                    if let Some(bn) = rig.part_bindings.get(src_name).cloned() {
+                        rig.part_bindings.insert(dst_name.clone(), bn);
+                    }
+                }
+            }
             if !warnings.is_empty() {
                 resp["warnings"] = json!(warnings);
             }
             attach_optional_render(state, cmd, resp, false, true)
         }
         "shell" | "solidify" => {
-            let name = s1(cmd.get("part"), "");
+            let targets = resolve_target_parts(state, cmd)?;
             let thickness = f1(cmd.get("thickness"), 0.02);
             if !thickness.is_finite() || thickness.abs() < 1e-6 {
                 return Err(format!("invalid shell thickness {thickness}: must be non-zero"));
             }
             let offset = f1(cmd.get("offset"), 0.0);
-            {
-                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
-                if chk.locked { return Err(format!("part '{name}' is locked")); }
-            }
-            let skin_snap = snapshot_part_skin(state, name);
-            let pre_tex = state.scene.parts.get(name).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
-            let mut src = state.scene.parts.get(name).unwrap().mesh.clone();
-            let had_uvs = !src.uvs.is_empty();
-            let had_tex = state.scene.parts.get(name).unwrap().material.has_textures();
-            let had_morphs = !src.morph_targets.is_empty();
-            if had_tex && src.uvs.len() == src.positions.len() {
-                if let Some(ref tex) = pre_tex {
-                    crate::import::bake_tex_into_mesh(&mut src, tex);
-                }
-            }
-            let open_edges = crate::modeling::count_open_edges(&src);
-            let mut out_mesh = crate::modeling::shell_mesh(&src, thickness, offset)?;
-            restore_part_skin(&mut out_mesh, skin_snap);
-            state.push_undo(&format!("shell:{name}"));
-            let p = state.scene.parts.get_mut(name).unwrap();
-            p.mesh = out_mesh;
-            if p.mesh.uvs.is_empty() && p.material.has_textures() {
-                p.material.clear_textures();
-            }
-            p.lattice = None;
-            p.handles.clear();
             let mut warnings: Vec<String> = Vec::new();
-            if open_edges == 0 {
-                warnings.push(format!("part '{name}' is already a closed solid (0 open edges); shell created an internal hollow cavity"));
+            let mut staged: Vec<(String, crate::mesh::Mesh)> = Vec::with_capacity(targets.len());
+            for tn in &targets {
+                let skin_snap = snapshot_part_skin(state, tn);
+                let pre_tex = state.scene.parts.get(tn).and_then(|p| p.material.albedo_tex.clone()).and_then(|k| state.scene.textures.get(&k).cloned());
+                let mut src = state.scene.parts.get(tn).unwrap().mesh.clone();
+                let had_uvs = !src.uvs.is_empty();
+                let had_tex = state.scene.parts.get(tn).unwrap().material.has_textures();
+                let had_morphs = !src.morph_targets.is_empty();
+                if had_tex && src.uvs.len() == src.positions.len() {
+                    if let Some(ref tex) = pre_tex {
+                        crate::import::bake_tex_into_mesh(&mut src, tex);
+                    }
+                }
+                let open_edges = crate::modeling::count_open_edges(&src);
+                let mut out_mesh = crate::modeling::shell_mesh(&src, thickness, offset)?;
+                restore_part_skin(&mut out_mesh, skin_snap);
+                if open_edges == 0 {
+                    warnings.push(format!("part '{tn}' is already a closed solid (0 open edges); shell created an internal hollow cavity"));
+                }
+                if (had_uvs && out_mesh.uvs.is_empty()) || (had_morphs && out_mesh.morph_targets.is_empty()) {
+                    warnings.push(if had_tex {
+                        format!("shell on '{tn}' rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps")
+                    } else {
+                        format!("shell on '{tn}' changed mesh topology and cleared UVs/morph targets; re-run uv_unwrap / morph_save if needed")
+                    });
+                }
+                staged.push((tn.clone(), out_mesh));
             }
-            if (had_uvs && p.mesh.uvs.is_empty()) || (had_morphs && p.mesh.morph_targets.is_empty()) {
-                warnings.push(if had_tex {
-                    "shell rebuilt topology without UVs; baked albedo texture to vertex colors and detached UV maps".into()
-                } else {
-                    "shell changed mesh topology and cleared UVs/morph targets; re-run uv_unwrap / morph_save if needed".into()
-                });
+            state.push_undo(&format!("shell:{}", targets.len()));
+            let mut total_verts = 0usize;
+            let mut total_tris = 0usize;
+            for (tn, out_mesh) in staged {
+                let p = state.scene.parts.get_mut(&tn).unwrap();
+                p.mesh = out_mesh;
+                if p.mesh.uvs.is_empty() && p.material.has_textures() {
+                    p.material.clear_textures();
+                }
+                p.lattice = None;
+                p.handles.clear();
+                total_verts += p.mesh.positions.len();
+                total_tris += p.mesh.indices.len();
             }
             let resp = json!({
-                "ok": true, "cmd": "shell", "part": name,
-                "verts": p.mesh.positions.len(), "tris": p.mesh.indices.len(),
+                "ok": true, "cmd": "shell", "part": targets.first().cloned().unwrap_or_default(), "parts": targets,
+                "verts": total_verts, "tris": total_tris,
                 "warnings": warnings, "op_ms": ms(t0)
             });
             attach_optional_render(state, cmd, resp, false, true)
@@ -6057,6 +7981,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             np.lattice = None;
             np.handles.clear();
             let (nv, nt) = (np.mesh.positions.len(), np.mesh.indices.len());
+            track_active_module_part(state, &mut np);
             state.scene.parts.insert(to_name.clone(), np);
             let resp = json!({ "ok": true, "cmd": "array", "part": to_name, "count": count, "verts": nv, "tris": nt, "warnings": warnings, "op_ms": ms(t0) });
             attach_optional_render(state, cmd, resp, false, true)
@@ -6195,7 +8120,8 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             }
             let total_tris: usize = spawned.iter().map(|p| p.mesh.indices.len()).sum();
             state.push_undo(&format!("array_curve:{prefix}"));
-            for sp in spawned {
+            for mut sp in spawned {
+                track_active_module_part(state, &mut sp);
                 state.scene.parts.insert(sp.name.clone(), sp);
             }
             let resp = json!({
@@ -6208,7 +8134,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
         "uv_unwrap" => {
             let mode = s1(cmd.get("mode"), "box");
             if !is_valid_uv_mode(mode) {
-                return Err(format!("unknown uv_unwrap mode '{mode}'; valid: atlas, smart, world_box, slope, roof, box, triplanar, spherical, cylindrical, planar, planar_x, planar_y, planar_z, top, front, side"));
+                return Err(format!("unknown uv_unwrap mode '{mode}'; valid: atlas, smart, world_box, head_cyl, face, lscm, conformal, zone_atlas, zones, slope, roof, box, triplanar, spherical, cylindrical, planar, planar_x, planar_y, planar_z, top, front, side"));
             }
             let targets = resolve_target_parts(state, cmd)?;
             let uv_opts = parse_uv_options(cmd, mode);
@@ -6217,6 +8143,12 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             for tn in &targets {
                 let p = state.scene.parts.get_mut(tn).unwrap();
                 crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uv_opts);
+                p.uv_recipe = Some(crate::scene::UvRecipe {
+                    mode: uv_opts.mode.clone(), tile_size: uv_opts.tile_size,
+                    scale_u: uv_opts.scale_u, scale_v: uv_opts.scale_v,
+                    offset_u: uv_opts.offset_u, offset_v: uv_opts.offset_v,
+                    rotate_deg: uv_opts.rotate_deg, flip_u: uv_opts.flip_u, flip_v: uv_opts.flip_v,
+                });
                 uv_verts += p.mesh.uvs.len();
             }
             let resp = json!({
@@ -6251,20 +8183,12 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             attach_optional_render(state, cmd, resp, false, false)
         }
         "paint_wear" | "cavity_wear" => {
-            let part_s = s1(cmd.get("part"), "all");
-            let cavity_col = color_arg(cmd.get("cavity_color"), [0.06, 0.05, 0.05]);
+            let cavity_col = color_arg_strict(cmd.get("cavity_color"), [0.06, 0.05, 0.05], "cavity_color")?;
             let cavity_str = f1(cmd.get("cavity_strength"), 0.38);
-            let edge_col = color_arg(cmd.get("edge_color"), [0.82, 0.84, 0.86]);
+            let edge_col = color_arg_strict(cmd.get("edge_color"), [0.82, 0.84, 0.86], "edge_color")?;
             let edge_str = f1(cmd.get("edge_strength"), 0.28);
-            let targets: Vec<String> = if part_s == "all" || part_s == "*" {
-                state.scene.parts.iter().filter(|(_, p)| !p.locked).map(|(n, _)| n.clone()).collect()
-            } else if let Some(chk) = state.scene.parts.get(part_s) {
-                if chk.locked { return Err(format!("part '{part_s}' is locked")); }
-                vec![part_s.to_string()]
-            } else {
-                return Err(format!("part '{part_s}' not found"));
-            };
-            state.push_undo(&format!("paint_wear:{part_s}"));
+            let targets = resolve_target_parts(state, cmd)?;
+            state.push_undo(&format!("paint_wear:{}", targets.len()));
             let mut affected = 0usize;
             for tn in &targets {
                 let p = state.scene.parts.get_mut(tn).unwrap();
@@ -6274,7 +8198,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             attach_optional_render(state, cmd, resp, false, false)
         }
         "displace_detail" => {
-            let name = s1(cmd.get("part"), "");
+            let targets = resolve_target_parts(state, cmd)?;
             let detail_type = s1(cmd.get("detail_type").or_else(|| cmd.get("kind")), "rock");
             if !is_valid_detail_type(detail_type) {
                 return Err(format!(
@@ -6284,15 +8208,27 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let scale = f1(cmd.get("scale"), 12.0);
             let strength = f1(cmd.get("strength"), 0.012);
             let seed = u1(cmd.get("seed"), 1);
-            {
-                let chk = state.scene.parts.get(name).ok_or_else(|| format!("part '{name}' not found"))?;
-                if chk.locked { return Err(format!("part '{name}' is locked")); }
+            let has_zm = cmd.get("mask_zone").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+            let zms: Vec<Option<Vec<f32>>> = if has_zm {
+                let mut v = Vec::with_capacity(targets.len());
+                for tn in &targets { v.push(parse_zone_weights_opt(&state.scene.parts.get(tn).unwrap().mesh, cmd)?); }
+                v
+            } else { vec![None; targets.len()] };
+            state.push_undo(&format!("displace_detail:{}", targets.len()));
+            let mut nv = 0usize;
+            for (ti, tn) in targets.iter().enumerate() {
+                let p = state.scene.parts.get_mut(tn).unwrap();
+                let orig = if zms[ti].is_some() { Some(p.mesh.positions.clone()) } else { None };
+                nv += crate::modeling::displace_detail(&mut p.mesh, detail_type, scale, strength, seed);
+                if let (Some(orig_pos), Some(zw)) = (orig, &zms[ti]) {
+                    for (vi, vp) in p.mesh.positions.iter_mut().enumerate() {
+                        *vp = orig_pos[vi].lerp(*vp, zw.get(vi).copied().unwrap_or(0.0));
+                    }
+                    p.mesh.compute_normals();
+                }
+                p.lattice = None;
             }
-            state.push_undo(&format!("displace_detail:{name}"));
-            let p = state.scene.parts.get_mut(name).unwrap();
-            let nv = crate::modeling::displace_detail(&mut p.mesh, detail_type, scale, strength, seed);
-            p.lattice = None;
-            let resp = json!({ "ok": true, "cmd": "displace_detail", "part": name, "detail_type": detail_type, "verts": nv, "op_ms": ms(t0) });
+            let resp = json!({ "ok": true, "cmd": "displace_detail", "part": targets.first().cloned().unwrap_or_default(), "parts": targets, "detail_type": detail_type, "verts": nv, "op_ms": ms(t0) });
             attach_optional_render(state, cmd, resp, false, true)
         }
         "place_on" | "snap_to_surface" => {
@@ -6331,9 +8267,10 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let tmpl_name = s1(cmd.get("part").or_else(|| cmd.get("template")), "");
             let target_name = s1(cmd.get("target"), "");
             let merge = b1(cmd.get("merge"), false);
-            let explicit_prefix = cmd.get("prefix").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let explicit_prefix = cmd.get("prefix").or_else(|| cmd.get("to")).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
             let default_merged_prefix = format!("{tmpl_name}_scattered");
             let prefix = explicit_prefix.unwrap_or(if merge { default_merged_prefix.as_str() } else { tmpl_name });
+            let clean_old = b1(cmd.get("clean_old"), false);
             let max_cap = if merge { 2000 } else { 500 };
             let req_count = pos_usize_arg(cmd.get("count"), 12, "count")?;
             let count = req_count.min(max_cap);
@@ -6367,6 +8304,15 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 None | Some(Value::Null) => None,
                 Some(_) => Some(parse_range2("y_range", [0.0, 0.0])?),
             };
+            let box_min = if let Some(v) = cmd.get("box_min").filter(|v| !v.is_null()) {
+                Some(f3_strict(Some(v), [-1e6; 3], "box_min", false)?)
+            } else { None };
+            let box_max = if let Some(v) = cmd.get("box_max").filter(|v| !v.is_null()) {
+                Some(f3_strict(Some(v), [1e6; 3], "box_max", false)?)
+            } else { None };
+            if box_min.is_some() != box_max.is_some() {
+                return Err("scatter_on 'box_min' and 'box_max' must be provided together".into());
+            }
             let yaw_jitter = finite_f1(cmd.get("yaw_jitter_deg"), 180.0, "yaw_jitter_deg")?;
             let align_normal = b1(cmd.get("align_normal"), true);
             let (up_axis, up_sign) = parse_signed_axis_strict(cmd.get("up_axis"), ('y', 1.0), "up_axis")?;
@@ -6403,6 +8349,8 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 normal_min_y,
                 normal_max_y,
                 y_range,
+                box_min,
+                box_max,
                 sink,
                 offset,
                 group,
@@ -6412,7 +8360,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             };
             let (spawned, placed_count) = crate::modeling::scatter_on_target(&tmpl, &target_mesh, &opts)?;
             if placed_count < count {
-                warnings.push(format!("scatter_on placed {placed_count}/{count} instances (constrained by min_dist/y_range/normal filters)"));
+                warnings.push(format!("scatter_on placed {placed_count}/{count} instances (constrained by min_dist/y_range/box/normal filters)"));
             }
             let created_names: Vec<String> = spawned.iter().map(|p| p.name.clone()).collect();
             for cn in &created_names {
@@ -6421,7 +8369,19 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 }
             }
             state.push_undo(&format!("scatter_on:{prefix}"));
-            for sp in spawned {
+            if clean_old && !merge {
+                let stale_prefix = format!("{prefix}_");
+                let stale: Vec<String> = state.scene.parts.iter()
+                    .filter(|(k, p)| !p.locked && k.starts_with(&stale_prefix) && k[stale_prefix.len()..].chars().all(|c| c.is_ascii_digit()))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for sk in stale { state.scene.parts.remove(&sk); }
+            }
+            for mut sp in spawned {
+                if let Some(ref mut am) = state.active_module {
+                    if sp.group.is_empty() { sp.group = am.group.clone(); }
+                    am.touched_parts.insert(sp.name.clone());
+                }
                 state.scene.parts.insert(sp.name.clone(), sp);
             }
             let resp = json!({
@@ -6521,8 +8481,52 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let floor_y = cmd.get("floor_y").and_then(|v| v.as_f64()).map(|v| v as f32);
             let fingers = b1(cmd.get("fingers").or_else(|| cmd.get("hands")), false)
                 || preset.to_ascii_lowercase().contains("finger");
-            let rig = crate::rig::build_rig_template(&state.scene, preset, auto_fit, floor_y, fingers);
+            let preserve_custom = b1(cmd.get("preserve_custom"), false);
+            let keep_sockets = b1(cmd.get("keep_sockets"), preserve_custom);
+            let fit_mode = s1(cmd.get("fit_mode"), "auto").trim().to_ascii_lowercase();
+            if !matches!(fit_mode.as_str(), "auto" | "bbox" | "topology" | "topo") {
+                return Err(format!("unknown rig_template fit_mode '{fit_mode}'; valid: auto, bbox, topology"));
+            }
+            let mut rig = crate::rig::build_rig_template_ex(&state.scene, preset, auto_fit, floor_y, fingers, &fit_mode);
+            let mut preserved_bones = 0usize;
+            let mut preserved_sockets = 0usize;
+            if let Some(ref old_rig) = state.scene.rig {
+                if preserve_custom {
+                    let mut new_names: std::collections::HashSet<String> = rig.bones.iter().map(|b| b.name.clone()).collect();
+                    for ob in &old_rig.bones {
+                        if !new_names.contains(&ob.name) {
+                            let mut b = ob.clone();
+                            if let Some(ref pn) = b.parent {
+                                if !new_names.contains(pn) { b.parent = rig.bones.first().map(|rb| rb.name.clone()); }
+                            }
+                            new_names.insert(b.name.clone());
+                            rig.bones.push(b);
+                            preserved_bones += 1;
+                        }
+                    }
+                    for (pn, bn) in &old_rig.part_bindings {
+                        if rig.bones.iter().any(|b| &b.name == bn) {
+                            rig.part_bindings.entry(pn.clone()).or_insert_with(|| bn.clone());
+                        }
+                    }
+                }
+                if keep_sockets {
+                    for os in &old_rig.sockets {
+                        if !rig.sockets.iter().any(|s| s.name == os.name) && rig.bones.iter().any(|b| b.name == os.bone) {
+                            rig.sockets.push(os.clone());
+                            preserved_sockets += 1;
+                        }
+                    }
+                }
+            }
             let bone_names: Vec<String> = rig.bones.iter().map(|b| b.name.clone()).collect();
+            let mut bone_positions = serde_json::Map::new();
+            for b in &rig.bones {
+                bone_positions.insert(b.name.clone(), json!({
+                    "head": [round3(b.head[0]), round3(b.head[1]), round3(b.head[2])],
+                    "tail": [round3(b.tail[0]), round3(b.tail[1]), round3(b.tail[2])],
+                }));
+            }
             let floating_cnt = rig.floating_parts.len();
             let excluded_non_env = crate::rig::non_env_excluded_parts(&state.scene, &rig.floating_parts);
             let mut warnings: Vec<String> = Vec::new();
@@ -6542,8 +8546,10 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let resp = json!({
                 "ok": true, "cmd": "rig_template", "preset": preset, "fingers": fingers,
                 "bone_count": bone_names.len(), "floating_parts_count": floating_cnt,
-                "excluded_non_env_count": excluded_non_env.len(), "warnings": warnings,
-                "bones": bone_names, "op_ms": ms(t0)
+                "excluded_non_env_count": excluded_non_env.len(),
+                "preserved_custom_bones": preserved_bones, "preserved_sockets": preserved_sockets,
+                "warnings": warnings, "bones": bone_names, "bone_positions": bone_positions,
+                "op_ms": ms(t0)
             });
             attach_optional_render(state, cmd, resp, false, false)
         }
@@ -6802,32 +8808,39 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             })
         }
         "rig_bind_part" => {
+            if let Some(sname) = cmd.get("socket").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if b1(cmd.get("snap"), false) {
+                    let mut fwd = cmd.clone();
+                    if let Some(o) = fwd.as_object_mut() {
+                        o.remove("snap");
+                        o.remove("bone");
+                    }
+                    fwd["cmd"] = json!("attach_to_socket");
+                    fwd["bind"] = json!(true);
+                    return execute(state, &fwd);
+                }
+                let sock_bone = {
+                    let rig = state.scene.rig.as_ref().ok_or("no rig in scene; call rig_template first")?;
+                    rig.sockets.iter().find(|s| s.name == sname)
+                        .ok_or_else(|| format!("socket '{sname}' not found in rig"))?
+                        .bone.clone()
+                };
+                let targets = resolve_target_parts(state, cmd)?;
+                state.push_undo(&format!("rig_bind_part:socket:{sname}"));
+                for tn in &targets {
+                    crate::rig::bind_part_rigid(&mut state.scene, tn, &sock_bone)?;
+                }
+                return Ok(ExecResult {
+                    json: json!({ "ok": true, "cmd": "rig_bind_part", "socket": sname, "bone": sock_bone, "bound_parts": targets.len(), "parts": targets, "op_ms": ms(t0) }),
+                    png_bytes: None,
+                });
+            }
             let bone = s1(cmd.get("bone"), "");
-            let part_s = s1(cmd.get("part"), "");
-            let grp = s1(cmd.get("group"), "");
-            let parts_arr: Option<Vec<String>> = cmd.get("parts").and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
             if !bone.is_empty() {
                 let bone_ok = state.scene.rig.as_ref().map(|r| r.bones.iter().any(|b| b.name == bone)).unwrap_or(false);
                 if !bone_ok { return Err(format!("bone '{bone}' not found in rig")); }
             }
-            let targets: Vec<String> = if let Some(list) = parts_arr {
-                let mut v = Vec::new();
-                for n in list {
-                    let chk = state.scene.parts.get(&n).ok_or_else(|| format!("part '{n}' not found"))?;
-                    if chk.locked { return Err(format!("part '{n}' is locked")); }
-                    v.push(n);
-                }
-                v
-            } else if !part_s.is_empty() {
-                let chk = state.scene.parts.get(part_s).ok_or_else(|| format!("part '{part_s}' not found"))?;
-                if chk.locked { return Err(format!("part '{part_s}' is locked")); }
-                vec![part_s.to_string()]
-            } else if !grp.is_empty() {
-                state.scene.parts.iter().filter(|(_, p)| p.group == grp && !p.locked).map(|(n, _)| n.clone()).collect()
-            } else {
-                return Err("rig_bind_part requires part, parts[], or group".into());
-            };
+            let targets = resolve_target_parts(state, cmd)?;
             state.push_undo(&format!("rig_bind_part:{bone}"));
             let mut bound = 0usize;
             for tn in &targets {
@@ -6835,7 +8848,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 bound += 1;
             }
             Ok(ExecResult {
-                json: json!({ "ok": true, "cmd": "rig_bind_part", "bone": bone, "bound_parts": bound, "op_ms": ms(t0) }),
+                json: json!({ "ok": true, "cmd": "rig_bind_part", "bone": bone, "bound_parts": bound, "parts": targets, "op_ms": ms(t0) }),
                 png_bytes: None,
             })
         }
@@ -6912,26 +8925,30 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             attach_optional_render(state, cmd, report, false, false)
         }
         "rig_skin_part" => {
-            let part_name = s1(cmd.get("part"), "");
+            let targets = resolve_target_parts(state, cmd)?;
             let mode = s1(cmd.get("mode"), "joints");
             let joint_radius = f1(cmd.get("joint_blend").or_else(|| cmd.get("joint_radius")), 0.18);
             let restrict: Option<Vec<String>> = cmd.get("bones").and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
             let rig_clone = state.scene.rig.clone().ok_or("no rig initialized")?;
-            let mut work_mesh = {
-                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
-                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
-                chk.mesh.clone()
-            };
-            let skinned_verts = crate::rig::skin_mesh_to_bones(&mut work_mesh, &rig_clone, restrict.as_deref(), mode, joint_radius)?;
-            state.push_undo(&format!("rig_skin_part:{part_name}"));
-            let p = state.scene.parts.get_mut(part_name).unwrap();
-            p.mesh = work_mesh;
-            if let Some(ref mut r) = state.scene.rig {
-                r.part_bindings.remove(part_name);
+            let mut staged: Vec<(String, crate::mesh::Mesh, usize)> = Vec::with_capacity(targets.len());
+            for tn in &targets {
+                let mut wm = state.scene.parts.get(tn).unwrap().mesh.clone();
+                let sv = crate::rig::skin_mesh_to_bones(&mut wm, &rig_clone, restrict.as_deref(), mode, joint_radius)?;
+                staged.push((tn.clone(), wm, sv));
+            }
+            state.push_undo(&format!("rig_skin_part:{}", targets.len()));
+            let mut total_skinned = 0usize;
+            for (tn, wm, sv) in staged {
+                let p = state.scene.parts.get_mut(&tn).unwrap();
+                p.mesh = wm;
+                if let Some(ref mut r) = state.scene.rig {
+                    r.part_bindings.remove(&tn);
+                }
+                total_skinned += sv;
             }
             Ok(ExecResult {
-                json: json!({ "ok": true, "cmd": "rig_skin_part", "part": part_name, "mode": mode, "skinned_verts": skinned_verts, "op_ms": ms(t0) }),
+                json: json!({ "ok": true, "cmd": "rig_skin_part", "part": targets.first().cloned().unwrap_or_default(), "parts": targets, "mode": mode, "skinned_verts": total_skinned, "op_ms": ms(t0) }),
                 png_bytes: None,
             })
         }
@@ -7043,6 +9060,52 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let resp = json!({ "ok": true, "cmd": "pose_reset", "op_ms": ms(t0) });
             attach_optional_render(state, cmd, resp, false, false)
         }
+        "rig_apply_pose_as_rest" | "pose_to_rest" => {
+            if state.scene.rig.is_none() {
+                return Err("no rig in scene; call rig_template first".into());
+            }
+            state.push_undo("rig_apply_pose_as_rest");
+            let mut resp = crate::rig::apply_pose_as_rest(&mut state.scene)?;
+            resp["op_ms"] = json!(ms(t0));
+            attach_optional_render(state, cmd, resp, false, true)
+        }
+        "rig_inspect" | "rig_xray" => {
+            let w = (u1(cmd.get("width"), 1280) as u32).clamp(320, 2560);
+            let h = (u1(cmd.get("height"), 720) as u32).clamp(240, 2048);
+            let zoom_target = cmd.get("zoom_bone")
+                .or_else(|| cmd.get("zoom_part"))
+                .or_else(|| cmd.get("zoom"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            if let Some(zt) = zoom_target {
+                let is_part = state.scene.parts.contains_key(zt);
+                let is_bone = state.scene.rig.as_ref().map(|rg| rg.bones.iter().any(|b| b.name == zt)).unwrap_or(false);
+                if !is_part && !is_bone {
+                    return Err(format!("rig_inspect zoom target '{zt}' not found in rig bones or scene parts"));
+                }
+            }
+            let show_labels = b1(cmd.get("labels"), true);
+            let (fb, mut meta) = crate::render::render_rig_xray_sheet(&state.scene, w, h, zoom_target, show_labels);
+            let png = encode_png_bytes(fb.w, fb.h, &fb.rgba)?;
+            let out_s = s1(cmd.get("out"), "");
+            let mut out_path = None;
+            if !out_s.is_empty() {
+                let op = resolve_write_path(state, out_s, false)?;
+                std::fs::write(&op, &png).map_err(|e| format!("write failed: {e}"))?;
+                out_path = Some(op.display().to_string());
+            }
+            meta["ok"] = json!(true);
+            meta["cmd"] = json!("rig_inspect");
+            meta["width"] = json!(fb.w);
+            meta["height"] = json!(fb.h);
+            meta["out"] = json!(out_path);
+            meta["op_ms"] = json!(ms(t0));
+            if b1(cmd.get("include_base64"), false) {
+                meta["png_base64"] = json!(base64_encode(&png));
+            }
+            Ok(ExecResult { json: meta, png_bytes: Some(png) })
+        }
         "anim_create" => {
             let name = s1(cmd.get("name"), "clip").to_string();
             let duration = f1(cmd.get("duration"), 1.0).max(0.05);
@@ -7112,6 +9175,72 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             let total_kf = clip.keyframes.len();
             Ok(ExecResult {
                 json: json!({ "ok": true, "cmd": "anim_keyframe", "clip": clip_name, "added": added, "total_keyframes": total_kf, "op_ms": ms(t0) }),
+                png_bytes: None,
+            })
+        }
+        "anim_get" => {
+            let clip_name = s1(cmd.get("clip").or_else(|| cmd.get("name")), "");
+            let clip = state.scene.animations.get(clip_name)
+                .ok_or_else(|| format!("animation clip '{clip_name}' not found"))?;
+            let bone_filter = cmd.get("bone").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let t_min = cmd.get("time_min").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let t_max = cmd.get("time_max").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let mut kfs: Vec<Value> = clip.keyframes.iter()
+                .filter(|k| bone_filter.map(|bf| k.bone == bf).unwrap_or(true))
+                .filter(|k| t_min.map(|lo| k.time >= lo - 1e-4).unwrap_or(true))
+                .filter(|k| t_max.map(|hi| k.time <= hi + 1e-4).unwrap_or(true))
+                .map(|k| json!({ "time": k.time, "bone": k.bone, "rot_deg": k.rot_deg, "pos": k.pos, "scale": k.scale }))
+                .collect();
+            kfs.sort_by(|a, b| {
+                a["time"].as_f64().unwrap_or(0.0).total_cmp(&b["time"].as_f64().unwrap_or(0.0))
+                    .then_with(|| a["bone"].as_str().unwrap_or("").cmp(b["bone"].as_str().unwrap_or("")))
+            });
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "anim_get", "clip": clip.name, "duration": clip.duration,
+                    "fps": clip.fps, "looping": clip.looping, "keyframe_count": kfs.len(),
+                    "keyframes": kfs, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
+        "anim_delete_keyframe" => {
+            let clip_name = s1(cmd.get("clip").or_else(|| cmd.get("name")), "");
+            if !state.scene.animations.contains_key(clip_name) {
+                return Err(format!("animation clip '{clip_name}' not found"));
+            }
+            let bone_filter = cmd.get("bone").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+            let parse_opt_time = |k: &str| -> Result<Option<f32>, String> {
+                match cmd.get(k) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => Ok(Some(finite_f1(Some(v), 0.0, k)?)),
+                }
+            };
+            let exact_t = parse_opt_time("time")?;
+            let t_min = parse_opt_time("time_min")?;
+            let t_max = parse_opt_time("time_max")?;
+            if bone_filter.is_none() && exact_t.is_none() && t_min.is_none() && t_max.is_none() {
+                return Err("anim_delete_keyframe requires at least one filter ('bone', 'time', 'time_min', or 'time_max')".into());
+            }
+            state.push_undo(&format!("anim_delete_keyframe:{clip_name}"));
+            let clip = state.scene.animations.get_mut(clip_name).unwrap();
+            let before = clip.keyframes.len();
+            clip.keyframes.retain(|k| {
+                let bm = bone_filter.as_deref().map(|bf| k.bone == bf).unwrap_or(true);
+                let tm = if let Some(et) = exact_t {
+                    (k.time - et).abs() < 1e-3
+                } else {
+                    t_min.map(|lo| k.time >= lo - 1e-4).unwrap_or(true)
+                        && t_max.map(|hi| k.time <= hi + 1e-4).unwrap_or(true)
+                };
+                !(bm && tm)
+            });
+            let removed = before - clip.keyframes.len();
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "anim_delete_keyframe", "clip": clip_name,
+                    "removed": removed, "remaining_keyframes": clip.keyframes.len(), "op_ms": ms(t0)
+                }),
                 png_bytes: None,
             })
         }
@@ -7302,6 +9431,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             })
         }
         "anim_sheet" => {
+            sync_dirty_applied_textures(state);
             let clip_name = s1(cmd.get("clip").or_else(|| cmd.get("name")), "");
             let clip = state.scene.animations.get(clip_name).ok_or_else(|| format!("animation clip '{clip_name}' not found"))?.clone();
             let req_frames = u1(cmd.get("frames"), 8) as usize;
@@ -7321,12 +9451,19 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                 return Err(format!("unknown render mode '{mode_s}'"));
             }
             let mode = RenderMode::from_str(mode_s);
+            let lighting = s1(cmd.get("lighting"), "studio");
+            if !is_valid_lighting(lighting) {
+                return Err(format!("unknown lighting preset '{lighting}'"));
+            }
+            let samples = pos_usize_arg(cmd.get("samples").or_else(|| cmd.get("spp")), 24, "samples")?.clamp(1, 512) as u32;
+            let max_bounces = pos_usize_arg(cmd.get("bounces").or_else(|| cmd.get("max_bounces")), 5, "bounces")?.clamp(1, 12) as u32;
+            let denoise = b1(cmd.get("denoise"), true);
             let show_skeleton = b1(cmd.get("skeleton"), false);
             let floor_y = f1(cmd.get("floor_y"), crate::rig::default_char_floor_y(&state.scene));
             let pw = u1(cmd.get("width"), 260) as u32;
             let ph = u1(cmd.get("height"), 260) as u32;
             let (png, mut meta) = crate::rig::render_anim_sheet(
-                &state.scene, &clip, frames, view, yaw, pitch, mode, show_skeleton, floor_y, pw, ph
+                &state.scene, &clip, frames, view, yaw, pitch, mode, lighting, samples, max_bounces, denoise, show_skeleton, floor_y, pw, ph
             )?;
             if let Some(out_path) = cmd.get("out").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 let resolved = resolve_write_path(state, out_path, false)?;
@@ -7340,6 +9477,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             Ok(ExecResult { json: meta, png_bytes: Some(png) })
         }
         "anim_video" | "turntable" => {
+            sync_dirty_applied_textures(state);
             let turntable = action == "turntable" || b1(cmd.get("turntable"), false);
             let clip_name = s1(cmd.get("clip").or_else(|| cmd.get("name")), "");
             let clip_opt = if !clip_name.is_empty() {
@@ -7643,6 +9781,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
 
         // ==================== EXTERNAL IMPORT (.glb / .gltf / .obj / .stl) & REPAIR ====================
         "import_mesh" | "import" | "load_mesh" | "import_glb" | "import_obj" | "import_stl" => {
+            let local_bk = if state.suppress_undo { Some(state.scene.clone()) } else { None };
             state.push_undo("import_mesh");
             match crate::import::cmd_import_mesh(state, cmd) {
                 Ok(mut resp) => {
@@ -7650,7 +9789,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     attach_optional_render(state, cmd, resp, false, true)
                 }
                 Err(e) => {
-                    state.undo();
+                    if let Some(bk) = local_bk { state.scene = bk; } else { state.undo(); }
                     Err(e)
                 }
             }
@@ -7661,6 +9800,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
             Ok(ExecResult { json: resp, png_bytes: None })
         }
         "mesh_repair" => {
+            let local_bk = if state.suppress_undo { Some(state.scene.clone()) } else { None };
             state.push_undo("mesh_repair");
             match crate::import::cmd_mesh_repair(state, cmd) {
                 Ok(mut resp) => {
@@ -7668,12 +9808,13 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     attach_optional_render(state, cmd, resp, false, true)
                 }
                 Err(e) => {
-                    state.undo();
+                    if let Some(bk) = local_bk { state.scene = bk; } else { state.undo(); }
                     Err(e)
                 }
             }
         }
         "split_islands" => {
+            let local_bk = if state.suppress_undo { Some(state.scene.clone()) } else { None };
             state.push_undo("split_islands");
             match crate::import::cmd_split_islands(state, cmd) {
                 Ok(mut resp) => {
@@ -7681,12 +9822,13 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     attach_optional_render(state, cmd, resp, false, true)
                 }
                 Err(e) => {
-                    state.undo();
+                    if let Some(bk) = local_bk { state.scene = bk; } else { state.undo(); }
                     Err(e)
                 }
             }
         }
         "bake_textures" => {
+            let local_bk = if state.suppress_undo { Some(state.scene.clone()) } else { None };
             state.push_undo("bake_textures");
             match crate::import::cmd_bake_textures(state, cmd) {
                 Ok(mut resp) => {
@@ -7694,7 +9836,7 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
                     attach_optional_render(state, cmd, resp, false, true)
                 }
                 Err(e) => {
-                    state.undo();
+                    if let Some(bk) = local_bk { state.scene = bk; } else { state.undo(); }
                     Err(e)
                 }
             }
@@ -7702,8 +9844,9 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
 
         // ==================== EXPORT (.glb / .obj / .stl) ====================
         "export" => {
-            let path_str = s1(cmd.get("path"), "");
-            if path_str.is_empty() { return Err("export requires path".into()); }
+            sync_dirty_applied_textures(state);
+            let path_str = s1(cmd.get("path").or_else(|| cmd.get("out")), "");
+            if path_str.is_empty() { return Err("export requires path (or out)".into()); }
             let path = resolve_write_path(state, path_str, false)?;
             let fmt = s1(cmd.get("format"), "").to_ascii_lowercase();
             let ext = if !fmt.is_empty() {
@@ -7771,14 +9914,34 @@ fn execute_inner(state: &mut ProjectState, cmd: &Value) -> Result<ExecResult, St
 }
 
 fn resolve_target_parts_readonly(state: &ProjectState, cmd: &Value) -> Result<Vec<String>, String> {
+    let collect_pat = |pat: &str, out: &mut Vec<String>| -> Result<(), String> {
+        if pat == "all" || pat == "*" {
+            for k in state.scene.parts.keys() {
+                if !out.contains(k) { out.push(k.clone()); }
+            }
+        } else if pat.contains('*') || pat.contains('?') {
+            let mut matched = 0usize;
+            for k in state.scene.parts.keys() {
+                if glob_match(pat, k) {
+                    if !out.contains(k) { out.push(k.clone()); }
+                    matched += 1;
+                }
+            }
+            if matched == 0 {
+                return Err(format!("no parts matched pattern '{pat}'"));
+            }
+        } else if state.scene.parts.contains_key(pat) {
+            if !out.iter().any(|x| x == pat) { out.push(pat.to_string()); }
+        } else {
+            return Err(format!("part '{pat}' not found"));
+        }
+        Ok(())
+    };
     if let Some(arr) = cmd.get("parts").and_then(|v| v.as_array()) {
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
             let n = item.as_str().ok_or("parts[] entries must be strings")?;
-            if !state.scene.parts.contains_key(n) {
-                return Err(format!("part '{n}' not found"));
-            }
-            out.push(n.to_string());
+            collect_pat(n, &mut out)?;
         }
         if out.is_empty() { return Err("parts[] is empty".into()); }
         return Ok(out);
@@ -7792,23 +9955,41 @@ fn resolve_target_parts_readonly(state: &ProjectState, cmd: &Value) -> Result<Ve
         return Ok(out);
     }
     let part_s = s1(cmd.get("part"), "all");
-    if part_s == "all" || part_s == "*" {
-        Ok(state.scene.parts.keys().cloned().collect())
-    } else if state.scene.parts.contains_key(part_s) {
-        Ok(vec![part_s.to_string()])
-    } else {
-        Err(format!("part '{part_s}' not found"))
-    }
+    let mut out = Vec::new();
+    collect_pat(part_s, &mut out)?;
+    Ok(out)
 }
 
 fn resolve_target_parts(state: &ProjectState, cmd: &Value) -> Result<Vec<String>, String> {
+    let collect_pat = |pat: &str, out: &mut Vec<String>| -> Result<(), String> {
+        if pat == "all" || pat == "*" {
+            for (k, p) in &state.scene.parts {
+                if !p.locked && !out.contains(k) { out.push(k.clone()); }
+            }
+        } else if pat.contains('*') || pat.contains('?') {
+            let mut matched = 0usize;
+            for (k, p) in &state.scene.parts {
+                if glob_match(pat, k) {
+                    matched += 1;
+                    if !p.locked && !out.contains(k) { out.push(k.clone()); }
+                }
+            }
+            if matched == 0 {
+                return Err(format!("no parts matched pattern '{pat}'"));
+            }
+        } else if let Some(chk) = state.scene.parts.get(pat) {
+            if chk.locked { return Err(format!("part '{pat}' is locked")); }
+            if !out.iter().any(|x| x == pat) { out.push(pat.to_string()); }
+        } else {
+            return Err(format!("part '{pat}' not found"));
+        }
+        Ok(())
+    };
     if let Some(arr) = cmd.get("parts").and_then(|v| v.as_array()) {
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
             let n = item.as_str().ok_or("parts[] entries must be strings")?;
-            let p = state.scene.parts.get(n).ok_or_else(|| format!("part '{n}' not found"))?;
-            if p.locked { return Err(format!("part '{n}' is locked")); }
-            out.push(n.to_string());
+            collect_pat(n, &mut out)?;
         }
         if out.is_empty() { return Err("parts[] is empty".into()); }
         return Ok(out);
@@ -7822,14 +10003,9 @@ fn resolve_target_parts(state: &ProjectState, cmd: &Value) -> Result<Vec<String>
         return Ok(out);
     }
     let part_s = s1(cmd.get("part"), "all");
-    if part_s == "all" || part_s == "*" {
-        Ok(state.scene.parts.iter().filter(|(_, p)| !p.locked).map(|(n, _)| n.clone()).collect())
-    } else if let Some(chk) = state.scene.parts.get(part_s) {
-        if chk.locked { return Err(format!("part '{part_s}' is locked")); }
-        Ok(vec![part_s.to_string()])
-    } else {
-        Err(format!("part '{part_s}' not found"))
-    }
+    let mut out = Vec::new();
+    collect_pat(part_s, &mut out)?;
+    Ok(out)
 }
 
 fn parse_uv_options(cmd: &Value, mode: &str) -> crate::modeling::UvOptions {
@@ -7852,7 +10028,13 @@ fn parse_uv_options(cmd: &Value, mode: &str) -> crate::modeling::UvOptions {
     let safe_sc = |v: f32| if v.abs() < 1e-4 { if v < 0.0 { -1e-4 } else { 1e-4 } } else { v };
     let off = parse_vec2(cmd.get("uv_offset").or_else(|| cmd.get("offset")), [0.0, 0.0]);
     let tile_size = f1(cmd.get("tile_size"), 1.0).max(1e-3);
-    let rotate_deg = f1(cmd.get("uv_rotate_deg").or_else(|| cmd.get("rotate_deg")), 0.0);
+    let rotate_deg = f1(
+        cmd.get("uv_rotate_deg")
+            .or_else(|| cmd.get("rotate_deg"))
+            .or_else(|| cmd.get("rot_deg"))
+            .or_else(|| cmd.get("angle_deg")),
+        0.0,
+    );
     let flip_u = b1(cmd.get("flip_u"), false);
     let flip_v = b1(cmd.get("flip_v"), false);
     crate::modeling::UvOptions {
@@ -7886,7 +10068,7 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
     use crate::tex2d::{
         DrawStyle, NormalFormat, ScalarBlend, TexCanvas, arc_path, build_text_path, circle_path,
         ellipse_path, fbm_tile, parse_blend_mode, parse_color_val, parse_svg_path, poly_to_path,
-        render_uv_guide, round_rect_path, voronoi_tile,
+        render_uv_guide_ex, round_rect_path, voronoi_tile,
     };
 
     let tex_name = || s1(cmd.get("name").or_else(|| cmd.get("tex")), "").to_string();
@@ -7952,7 +10134,7 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
             let bg_e = parse_color_val(cmd.get("emissive")).map(|c| [c[0], c[1], c[2]]).unwrap_or([0.0; 3]);
             let canvas = TexCanvas::new(&name, w, h, tile, bg, bg_h, bg_r, bg_m, bg_e)?;
             let (cw, ch) = (canvas.width, canvas.height);
-            state.tex_canvases.insert(name.clone(), canvas);
+            state.tex_canvases.insert(name.clone(), std::sync::Arc::new(canvas));
             Ok(ExecResult {
                 json: json!({ "ok": true, "cmd": "tex_new", "name": name, "width": cw, "height": ch, "tile": tile, "op_ms": ms(t0) }),
                 png_bytes: None,
@@ -7968,11 +10150,11 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
             let img = load_image_rgba(&path)?;
             let channel = s1(cmd.get("channel"), "albedo");
             let tile = b1(cmd.get("tile"), true);
-            if let Some(existing) = state.tex_canvases.get_mut(&name) {
-                existing.load_channel_rgba(img.width, img.height, &img.rgba, channel)?;
+            if let Some(existing_arc) = state.tex_canvases.get_mut(&name) {
+                std::sync::Arc::make_mut(existing_arc).load_channel_rgba(img.width, img.height, &img.rgba, channel)?;
             } else {
                 let c = TexCanvas::from_loaded_image(&name, img.width, img.height, &img.rgba, tile, channel)?;
-                state.tex_canvases.insert(name.clone(), c);
+                state.tex_canvases.insert(name.clone(), std::sync::Arc::new(c));
             }
             let c = state.tex_canvases.get(&name).unwrap();
             Ok(ExecResult {
@@ -7985,7 +10167,17 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
             if part_s.is_empty() { return Err("tex_uv_guide requires 'part'".into()); }
             let p = state.scene.parts.get(part_s).ok_or_else(|| format!("part '{part_s}' not found"))?;
             let sz = u1(cmd.get("size").or_else(|| cmd.get("width")), 512) as u32;
-            let (w, h, rgba) = render_uv_guide(&p.mesh, sz)?;
+            let bg = s1(cmd.get("background").or_else(|| cmd.get("bg")), "none");
+            let show_zones = b1(cmd.get("show_zones").or_else(|| cmd.get("zones")), true);
+            let canvas_name = s1(cmd.get("canvas").or_else(|| cmd.get("tex")), "");
+            let canvas_arc = if !canvas_name.is_empty() {
+                Some(state.tex_canvases.get(canvas_name)
+                    .ok_or_else(|| format!("texture canvas '{canvas_name}' not found"))?
+                    .clone())
+            } else {
+                None
+            };
+            let (w, h, rgba) = render_uv_guide_ex(&p.mesh, sz, bg, canvas_arc.as_deref(), show_zones)?;
             let png = encode_png_bytes(w, h, &rgba)?;
             let out_s = s1(cmd.get("out"), "");
             let mut out_path = None;
@@ -7994,17 +10186,51 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                 std::fs::write(&op, &png).map_err(|e| format!("write failed: {e}"))?;
                 out_path = Some(op.display().to_string());
             }
-            let mut resp = json!({ "ok": true, "cmd": "tex_uv_guide", "part": part_s, "width": w, "height": h, "out": out_path, "op_ms": ms(t0) });
+            let mut resp = json!({
+                "ok": true, "cmd": "tex_uv_guide", "part": part_s,
+                "background": bg, "show_zones": show_zones, "zones": p.mesh.zones.len(),
+                "width": w, "height": h, "out": out_path, "op_ms": ms(t0),
+            });
             if b1(cmd.get("include_base64"), false) {
                 resp["png_base64"] = json!(crate::io::base64_encode(&png));
             }
             Ok(ExecResult { json: resp, png_bytes: Some(png) })
         }
+        "tex_from_part" => {
+            let name = tex_name();
+            let part_s = s1(cmd.get("part"), "");
+            if name.is_empty() || part_s.is_empty() {
+                return Err("tex_from_part requires 'name' and 'part'".into());
+            }
+            let tile = b1(cmd.get("tile"), false);
+            let p = state.scene.parts.get(part_s).ok_or_else(|| format!("part '{part_s}' not found"))?;
+            let alb_k = p.material.albedo_tex.clone();
+            let nrm_k = p.material.normal_tex.clone();
+            let orm_k = p.material.mr_tex.clone();
+            let em_k = p.material.emissive_tex.clone();
+            let canvas = TexCanvas::from_scene_textures(
+                &name, &state.scene,
+                alb_k.as_deref(), nrm_k.as_deref(), orm_k.as_deref(), em_k.as_deref(),
+                tile,
+            )?;
+            let (cw, ch, ha, he) = (canvas.width, canvas.height, canvas.has_alpha, canvas.has_emissive);
+            state.tex_canvases.insert(name.clone(), std::sync::Arc::new(canvas));
+            Ok(ExecResult {
+                json: json!({
+                    "ok": true, "cmd": "tex_from_part", "name": name, "part": part_s,
+                    "width": cw, "height": ch, "has_alpha": ha, "has_emissive": he, "op_ms": ms(t0)
+                }),
+                png_bytes: None,
+            })
+        }
         "tex_apply" => {
             let name = tex_name();
             if name.is_empty() { return Err("tex_apply requires 'name' (or 'tex')".into()); }
-            if !state.tex_canvases.contains_key(&name) {
-                return Err(format!("texture canvas '{name}' not found (create with tex_new or tex_load)"));
+            let has_canvas = state.tex_canvases.contains_key(&name);
+            let scene_alb_key = format!("tex:{name}:albedo");
+            let has_scene_tex = state.scene.textures.contains_key(&scene_alb_key);
+            if !has_canvas && !has_scene_tex {
+                return Err(format!("texture '{name}' not found in canvases or saved scene textures (create with tex_new/tex_load or recover with tex_from_part)"));
             }
             let explicit_uv_mode = cmd.get("uv_mode").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
             if let Some(um) = explicit_uv_mode {
@@ -8028,10 +10254,24 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
             let alpha_mode_ov = cmd.get("alpha_mode").and_then(|v| v.as_str());
             // Push undo BEFORE mutating scene.textures or parts so undo restores everything atomically!
             state.push_undo(&format!("tex_apply:{name}"));
-            let (k_alb, k_nrm, k_orm, k_em, has_alpha) = {
-                let canvas = state.tex_canvases.get_mut(&name).unwrap();
+            let (k_alb, k_nrm, k_orm, k_em, has_alpha) = if has_canvas {
+                let canvas = std::sync::Arc::make_mut(state.tex_canvases.get_mut(&name).unwrap());
                 let (ka, kn, ko, ke) = canvas.register_into_scene(&mut state.scene)?;
                 (ka, kn, ko, ke, canvas.has_alpha)
+            } else {
+                let kn = format!("tex:{name}:normal");
+                let ko = format!("tex:{name}:orm");
+                let ke = format!("tex:{name}:emissive");
+                let ha = state.scene.textures.get(&scene_alb_key)
+                    .map(|t| t.rgba.iter().skip(3).step_by(4).any(|&a| a < 250))
+                    .unwrap_or(false);
+                (
+                    scene_alb_key,
+                    if state.scene.textures.contains_key(&kn) { kn } else { String::new() },
+                    if state.scene.textures.contains_key(&ko) { ko } else { String::new() },
+                    if state.scene.textures.contains_key(&ke) { Some(ke) } else { None },
+                    ha,
+                )
             };
             let has_uv_xform = cmd.get("uv_scale").is_some()
                 || cmd.get("scale").is_some()
@@ -8039,6 +10279,8 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                 || cmd.get("offset").is_some()
                 || cmd.get("uv_rotate_deg").is_some()
                 || cmd.get("rotate_deg").is_some()
+                || cmd.get("rot_deg").is_some()
+                || cmd.get("angle_deg").is_some()
                 || cmd.get("flip_u").is_some()
                 || cmd.get("flip_v").is_some();
             let mut unwrapped = 0usize;
@@ -8047,10 +10289,18 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                 if let Some(um) = explicit_uv_mode {
                     let uv_opts = parse_uv_options(cmd, um);
                     crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uv_opts);
+                    p.uv_recipe = Some(crate::scene::UvRecipe {
+                        mode: uv_opts.mode, tile_size: uv_opts.tile_size, scale_u: uv_opts.scale_u, scale_v: uv_opts.scale_v,
+                        offset_u: uv_opts.offset_u, offset_v: uv_opts.offset_v, rotate_deg: uv_opts.rotate_deg, flip_u: uv_opts.flip_u, flip_v: uv_opts.flip_v,
+                    });
                     unwrapped += 1;
                 } else if p.mesh.uvs.len() != p.mesh.positions.len() {
                     let uv_opts = parse_uv_options(cmd, "world_box");
                     crate::modeling::uv_unwrap_mesh_ex(&mut p.mesh, &uv_opts);
+                    p.uv_recipe = Some(crate::scene::UvRecipe {
+                        mode: uv_opts.mode, tile_size: uv_opts.tile_size, scale_u: uv_opts.scale_u, scale_v: uv_opts.scale_v,
+                        offset_u: uv_opts.offset_u, offset_v: uv_opts.offset_v, rotate_deg: uv_opts.rotate_deg, flip_u: uv_opts.flip_u, flip_v: uv_opts.flip_v,
+                    });
                     unwrapped += 1;
                 } else {
                     p.mesh.resolve_periodic_uvs();
@@ -8074,9 +10324,9 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                     p.mesh.face_colors.clear();
                 }
                 p.material.albedo_tex = Some(k_alb.clone());
-                p.material.normal_tex = Some(k_nrm.clone());
+                p.material.normal_tex = if k_nrm.is_empty() { None } else { Some(k_nrm.clone()) };
                 p.material.normal_scale = n_scale;
-                p.material.mr_tex = Some(k_orm.clone());
+                p.material.mr_tex = if k_orm.is_empty() { None } else { Some(k_orm.clone()) };
                 p.material.roughness = rough_mul;
                 p.material.metallic = metal_mul;
                 p.material.bump_type.clear();
@@ -8110,6 +10360,132 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
             }
             attach_optional_render(state, cmd, resp, false, false)
         }
+        "tex_displace" => {
+            let part_name = s1(cmd.get("part"), "");
+            let cname = s1(cmd.get("canvas").or_else(|| cmd.get("tex")).or_else(|| cmd.get("name")), "");
+            if part_name.is_empty() || cname.is_empty() {
+                return Err("tex_displace requires 'part' and 'canvas' (or 'tex')".into());
+            }
+            let canvas_arc = state.tex_canvases.get(cname)
+                .ok_or_else(|| format!("texture canvas '{cname}' not found"))?.clone();
+            let channel = s1(cmd.get("channel"), "height");
+            let strength_m = finite_f1(cmd.get("strength_m").or_else(|| cmd.get("strength")), 0.005, "strength_m")?;
+            let mid_level = finite_f1(cmd.get("mid_level"), 0.5, "mid_level")?;
+            let adaptive_subdiv = b1(cmd.get("adaptive_subdiv"), false);
+            let max_levels = nonneg_u32_arg(cmd.get("max_levels").or_else(|| cmd.get("levels")), 1, "max_levels")?.clamp(1, 2);
+            let grad_thr = finite_f1(cmd.get("grad_threshold"), 0.08, "grad_threshold")?;
+            let mask_zone = cmd.get("mask_zone").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+            let mask_feather = nonneg_u32_arg(cmd.get("mask_feather"), 2, "mask_feather")?.min(16);
+            let mut work = {
+                let chk = state.scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+                if chk.locked { return Err(format!("part '{part_name}' is locked")); }
+                chk.mesh.clone()
+            };
+            let mut report = crate::aaa_modeling::tex_displace_mesh(
+                &mut work, &canvas_arc, channel, strength_m, mid_level, adaptive_subdiv, max_levels, grad_thr, mask_zone, mask_feather,
+            )?;
+            state.push_undo(&format!("tex_displace:{part_name}"));
+            let p = state.scene.parts.get_mut(part_name).unwrap();
+            p.mesh = work;
+            p.lattice = None;
+            p.handles.clear();
+            report["ok"] = json!(true);
+            report["cmd"] = json!("tex_displace");
+            report["part"] = json!(part_name);
+            report["canvas"] = json!(cname);
+            report["op_ms"] = json!(ms(t0));
+            attach_optional_render(state, cmd, report, false, true)
+        }
+        "tex_zone_mask" => {
+            let name = tex_name();
+            let part_s = s1(cmd.get("part"), "");
+            if name.is_empty() || part_s.is_empty() {
+                return Err("tex_zone_mask requires 'name' (canvas) and 'part'".into());
+            }
+            if !state.tex_canvases.contains_key(&name) {
+                return Err(format!("texture canvas '{name}' not found (create with tex_new first)"));
+            }
+            let zspec = if let Some(zs) = cmd.get("zone").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                zs.trim().to_string()
+            } else if let Some(arr) = cmd.get("zones").and_then(|v| v.as_array()) {
+                arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")
+            } else {
+                return Err("tex_zone_mask requires 'zone' (or 'zones')".into());
+            };
+            let mask_name = s1(cmd.get("mask_name"), &zspec).trim().to_string();
+            let feather = nonneg_u32_arg(cmd.get("feather").or_else(|| cmd.get("mask_feather")), 1, "feather")?.min(16);
+            let blur_px = finite_f1(cmd.get("blur_px").or_else(|| cmd.get("blur")), 0.0, "blur_px")?;
+            let pad = nonneg_u32_arg(cmd.get("padding").or_else(|| cmd.get("pad")), 4, "padding")?;
+            let write_ch = cmd.get("channel").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            let mut canvas_arc = state.tex_canvases.remove(&name).unwrap();
+            let res = std::sync::Arc::make_mut(&mut canvas_arc).bake_zone_mask_from_mesh(
+                &state.scene, part_s, &zspec, &mask_name, feather, blur_px, pad, write_ch,
+            );
+            state.tex_canvases.insert(name, canvas_arc);
+            let mut report = res?;
+            report["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: report, png_bytes: None })
+        }
+        "tex_project_multiview" => {
+            let name = tex_name();
+            if name.is_empty() { return Err("tex_project_multiview requires destination canvas 'name'".into()); }
+            if !state.tex_canvases.contains_key(&name) {
+                return Err(format!("destination texture canvas '{name}' not found (create with tex_new first)"));
+            }
+            let targets = resolve_target_parts_readonly(state, cmd)?;
+            let mut bb = crate::math::Aabb::empty();
+            for tn in &targets {
+                if let Some(p) = state.scene.parts.get(tn) { bb = bb.union(&p.mesh.bbox()); }
+            }
+            if !bb.is_valid() { return Err("tex_project_multiview target parts have no geometry".into()); }
+            let def_sz = (bb.size().len() * 0.65).max(0.05);
+            let views_arr = cmd.get("views").and_then(|v| v.as_array())
+                .ok_or("tex_project_multiview requires 'views': [{decal, view?, dir?, origin?, size?, mirror_x?, opacity?}, ...]")?;
+            let mut parsed_views = Vec::with_capacity(views_arr.len());
+            for (vi, vv) in views_arr.iter().enumerate() {
+                let obj = vv.as_object().ok_or_else(|| format!("views[{vi}] must be an object"))?;
+                let dname = s1(obj.get("decal").or_else(|| obj.get("source")).or_else(|| obj.get("canvas")), "");
+                if dname.is_empty() { return Err(format!("views[{vi}] requires 'decal' canvas name")); }
+                let decal_c = state.tex_canvases.get(dname)
+                    .ok_or_else(|| format!("views[{vi}] decal canvas '{dname}' not found"))?.as_ref().clone();
+                let view_str = s1(obj.get("view"), "front").trim().to_ascii_lowercase();
+                let def_dir = match view_str.as_str() {
+                    "back" | "-z" => [0.0f32, 0.0, 1.0],
+                    "right" | "+x" => [-1.0, 0.0, 0.0],
+                    "left" | "-x" => [1.0, 0.0, 0.0],
+                    "top" | "+y" => [0.0, -1.0, 0.0],
+                    "bottom" | "-y" => [0.0, 1.0, 0.0],
+                    _ => [0.0, 0.0, -1.0],
+                };
+                let dir = Vec3::from_arr(f3_strict(obj.get("dir"), def_dir, "dir", false)?);
+                let origin = Vec3::from_arr(f3_strict(obj.get("origin").or_else(|| obj.get("pos")), bb.center().to_arr(), "origin", false)?);
+                let up = Vec3::from_arr(f3_strict(obj.get("up"), [0.0, 1.0, 0.0], "up", false)?);
+                let (pw, ph) = match obj.get("size") {
+                    Some(v) if v.is_array() => {
+                        let a = v.as_array().unwrap();
+                        let w0 = a.first().and_then(|x| x.as_f64()).unwrap_or(def_sz as f64) as f32;
+                        let h0 = a.get(1).and_then(|x| x.as_f64()).unwrap_or(w0 as f64) as f32;
+                        (w0, h0)
+                    }
+                    Some(v) if v.is_number() => { let s = v.as_f64().unwrap() as f32; (s, s) }
+                    _ => (finite_f1(obj.get("width"), def_sz, "width")?, finite_f1(obj.get("height"), def_sz, "height")?),
+                };
+                let mirror_x = b1(obj.get("mirror_x"), false);
+                let v_op = finite_f1(obj.get("opacity"), 1.0, "opacity")?;
+                parsed_views.push((decal_c, origin, dir, up, pw, ph, mirror_x, v_op));
+            }
+            let blend_power = finite_f1(cmd.get("blend_power"), 3.0, "blend_power")?;
+            let opacity = finite_f1(cmd.get("opacity").or_else(|| cmd.get("alpha")), 1.0, "opacity")?;
+            let pad = nonneg_u32_arg(cmd.get("padding").or_else(|| cmd.get("pad")), 4, "padding")?;
+            let mut canvas_arc = state.tex_canvases.remove(&name).unwrap();
+            let res = std::sync::Arc::make_mut(&mut canvas_arc).project_multiview_from_mesh(
+                &state.scene, &targets, &mut parsed_views, blend_power, opacity, pad,
+            );
+            state.tex_canvases.insert(name, canvas_arc);
+            let mut report = res?;
+            report["op_ms"] = json!(ms(t0));
+            Ok(ExecResult { json: report, png_bytes: None })
+        }
         "tex_bake_mesh" => {
             let name = tex_name();
             if name.is_empty() { return Err("tex_bake_mesh requires 'name'".into()); }
@@ -8123,12 +10499,18 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
             let write_ao = b1(cmd.get("write_ao"), true);
             let curv_ch = cmd.get("curvature_channel").or_else(|| cmd.get("curv_channel")).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
             let grad_ch = cmd.get("gradient_channel").or_else(|| cmd.get("grad_channel")).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let bake_thickness = b1(cmd.get("bake_thickness"), true);
+            let thickness_dist = cmd.get("thickness_dist").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v as f32);
+            let thick_ch = cmd.get("thickness_channel").or_else(|| cmd.get("thick_channel")).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
             let padding = nonneg_u32_arg(cmd.get("padding").or_else(|| cmd.get("pad")), 8, "padding")?;
             let contrast = finite_f1(cmd.get("curvature_contrast").or_else(|| cmd.get("contrast")), 1.0, "curvature_contrast")?;
             let seed = nonneg_u32_arg(cmd.get("seed"), 1, "seed")?;
-            let mut canvas = state.tex_canvases.remove(&name).unwrap();
-            let res = canvas.bake_from_mesh(&state.scene, &targets, ao_rays, ao_dist, self_only, write_ao, curv_ch, grad_ch, padding, contrast, seed);
-            state.tex_canvases.insert(name, canvas);
+            let mut canvas_arc = state.tex_canvases.remove(&name).unwrap();
+            let res = std::sync::Arc::make_mut(&mut canvas_arc).bake_from_mesh(
+                &state.scene, &targets, ao_rays, ao_dist, self_only, write_ao, curv_ch, grad_ch,
+                bake_thickness, thickness_dist, thick_ch, padding, contrast, seed,
+            );
+            state.tex_canvases.insert(name, canvas_arc);
             let mut report = res?;
             report["op_ms"] = json!(ms(t0));
             Ok(ExecResult { json: report, png_bytes: None })
@@ -8207,20 +10589,21 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                 other => return Err(format!("unknown tex_project blend '{other}'; valid: replace, add, sub, mul, max, min")),
             };
             let padding = nonneg_u32_arg(cmd.get("padding").or_else(|| cmd.get("pad")), 4, "padding")?;
+            let mirror_x = b1(cmd.get("mirror_x"), false);
             let project_height = cmd.get("project_height").and_then(|v| v.as_bool());
             let project_rough = cmd.get("project_rough").and_then(|v| v.as_bool());
             let project_metallic = cmd.get("project_metallic").and_then(|v| v.as_bool());
             let project_emissive = cmd.get("project_emissive").and_then(|v| v.as_bool());
 
-            let mut canvas = state.tex_canvases.remove(&name).unwrap();
-            let mut decal_canvas = state.tex_canvases.remove(&decal_name).unwrap();
-            let res = canvas.project_decal_from_mesh(
-                &mut decal_canvas, &state.scene, &targets, origin, dir, up,
+            let mut canvas_arc = state.tex_canvases.remove(&name).unwrap();
+            let mut decal_arc = state.tex_canvases.remove(&decal_name).unwrap();
+            let res = std::sync::Arc::make_mut(&mut canvas_arc).project_decal_from_mesh(
+                std::sync::Arc::make_mut(&mut decal_arc), &state.scene, &targets, origin, dir, up,
                 proj_w, proj_h, max_angle_deg, opacity, blend,
-                project_height, project_rough, project_metallic, project_emissive, padding,
+                project_height, project_rough, project_metallic, project_emissive, mirror_x, padding,
             );
-            state.tex_canvases.insert(decal_name, decal_canvas);
-            state.tex_canvases.insert(name, canvas);
+            state.tex_canvases.insert(decal_name, decal_arc);
+            state.tex_canvases.insert(name, canvas_arc);
             let mut report = res?;
             report["op_ms"] = json!(ms(t0));
             Ok(ExecResult { json: report, png_bytes: None })
@@ -8228,8 +10611,10 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
         _ => {
             let name = tex_name();
             if name.is_empty() { return Err(format!("{action} requires 'name'")); }
-            let canvas = state.tex_canvases.get_mut(&name)
-                .ok_or_else(|| format!("texture canvas '{name}' not found (create with tex_new first)"))?;
+            let canvas = std::sync::Arc::make_mut(
+                state.tex_canvases.get_mut(&name)
+                    .ok_or_else(|| format!("texture canvas '{name}' not found (create with tex_new first)"))?
+            );
 
             match action {
                 "tex_transform" => {
@@ -8239,7 +10624,14 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                     } else {
                         (f1(cmd.get("tx").or_else(|| cmd.get("x")), 0.0), f1(cmd.get("ty").or_else(|| cmd.get("y")), 0.0))
                     };
-                    let rot = f1(cmd.get("rotate_deg").or_else(|| cmd.get("angle")), 0.0);
+                    let rot = f1(
+                        cmd.get("rotate_deg")
+                            .or_else(|| cmd.get("rot_deg"))
+                            .or_else(|| cmd.get("angle_deg"))
+                            .or_else(|| cmd.get("angle"))
+                            .or_else(|| cmd.get("rot")),
+                        0.0,
+                    );
                     let (sx, sy) = match cmd.get("scale") {
                         Some(v) if v.is_array() => {
                             let a = v.as_array().unwrap();
@@ -8335,6 +10727,16 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                     Ok(ExecResult { json: json!({ "ok": true, "cmd": "tex_path", "name": name }), png_bytes: None })
                 }
                 "tex_rect" | "tex_round_rect" => {
+                    if cmd.get("rect").is_none()
+                        && cmd.get("h").is_none()
+                        && cmd.get("rect_height").is_none()
+                        && cmd.get("height").and_then(|v| v.as_f64()).map(|v| v > 1.0).unwrap_or(false)
+                    {
+                        return Err(format!(
+                            "{action}: 'height' is the PBR elevation [0..1] (got {}); use 'h' (or 'rect_height') for rectangle pixel height, and 'pbr_height' for PBR elevation",
+                            cmd.get("height").unwrap()
+                        ));
+                    }
                     let (x, y, w, h) = if let Some(r) = cmd.get("rect").and_then(|v| v.as_array()) {
                         (r.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
                          r.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
@@ -8578,7 +10980,7 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                     canvas.bake(n_str, n_fmt, smooth_h, ao_str, ao_rad, ao_alb, grain, bleed);
                     let (sa, sh) = (round4(canvas.seam_error_albedo), round4(canvas.seam_error_height));
                     let (he, ha, nf, ab) = (canvas.has_emissive, canvas.has_alpha, canvas.normal_format.as_str().to_string(), canvas.last_alpha_bleed);
-                    state.tex_canvases.get_mut(&name).unwrap().register_into_scene(&mut state.scene)?;
+                    std::sync::Arc::make_mut(state.tex_canvases.get_mut(&name).unwrap()).register_into_scene(&mut state.scene)?;
                     Ok(ExecResult {
                         json: json!({
                             "ok": true, "cmd": "tex_bake", "name": name,
@@ -8625,7 +11027,7 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                     Ok(ExecResult { json: resp, png_bytes: Some(png) })
                 }
                 "tex_export" => {
-                    let single_raw = s1(cmd.get("path"), "");
+                    let single_raw = s1(cmd.get("path").or_else(|| cmd.get("out")), "");
                     let single_map = cmd.get("map").and_then(|v| v.as_str()).unwrap_or("albedo");
                     let out_size = cmd.get("size").and_then(|v| v.as_f64()).map(|v| v.round().clamp(16.0, 2048.0) as u32);
                     let fmt_ov = cmd.get("normal_format").and_then(|v| v.as_str()).map(NormalFormat::from_str);
@@ -8650,7 +11052,7 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                     } else {
                         let dir_raw = s1(cmd.get("dir"), "");
                         let has_em = {
-                            let c = state.tex_canvases.get_mut(&name).unwrap();
+                            let c = std::sync::Arc::make_mut(state.tex_canvases.get_mut(&name).unwrap());
                             c.ensure_baked();
                             c.has_emissive
                         };
@@ -8677,7 +11079,7 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
                         pairs
                     };
 
-                    let canvas = state.tex_canvases.get_mut(&name).unwrap();
+                    let canvas = std::sync::Arc::make_mut(state.tex_canvases.get_mut(&name).unwrap());
                     let written = canvas.export_resolved_pairs(&targets_to_write, out_size, fmt_ov)?;
                     Ok(ExecResult {
                         json: json!({ "ok": true, "cmd": "tex_export", "name": name, "files": written, "op_ms": ms(t0) }),
@@ -8688,6 +11090,25 @@ fn execute_tex_cmd(state: &mut ProjectState, action: &str, cmd: &Value, t0: Inst
             }
         }
     }
+}
+
+fn hash_stage_key(prev: &str, name: &str, key: &Value) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x9e3779b97f4a7c15) ^ (b as u64).wrapping_add(0x517cc1b727220a95);
+        }
+    };
+    feed(prev.as_bytes());
+    feed(b"|");
+    feed(name.as_bytes());
+    feed(b"|");
+    let ks = serde_json::to_string(key).unwrap_or_default();
+    feed(ks.as_bytes());
+    format!("{h1:016x}{h2:016x}")
 }
 
 fn ms(t0: Instant) -> f64 {

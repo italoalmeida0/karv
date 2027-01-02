@@ -3,7 +3,7 @@ use crate::mesh::Mesh;
 use crate::sculpt::{LatticeCage, SurfaceHandle, compute_surface_handles};
 use crate::sdf::SdfStack;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// Embedded PBR image texture stored compactly as base64 PNG/JPEG in `.karv.json`
@@ -554,6 +554,27 @@ pub struct AnimClip {
 fn default_fps() -> f32 { 24.0 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UvRecipe {
+    pub mode: String,
+    #[serde(default = "default_one")]
+    pub tile_size: f32,
+    #[serde(default = "default_one")]
+    pub scale_u: f32,
+    #[serde(default = "default_one")]
+    pub scale_v: f32,
+    #[serde(default)]
+    pub offset_u: f32,
+    #[serde(default)]
+    pub offset_v: f32,
+    #[serde(default)]
+    pub rotate_deg: f32,
+    #[serde(default)]
+    pub flip_u: bool,
+    #[serde(default)]
+    pub flip_v: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Part {
     pub name: String,
     pub mesh: Mesh,
@@ -568,6 +589,8 @@ pub struct Part {
     pub parent: String,
     #[serde(default)]
     pub material: Material,
+    #[serde(default)]
+    pub uv_recipe: Option<UvRecipe>,
     #[serde(default)]
     pub sdf: Option<SdfStack>,
     #[serde(default)]
@@ -587,6 +610,7 @@ impl Part {
             group: String::new(),
             parent: String::new(),
             material: Material::default(),
+            uv_recipe: None,
             sdf: None,
             lattice: None,
             handles: Vec::new(),
@@ -740,6 +764,14 @@ pub struct SceneData {
     #[serde(default)]
     pub textures: BTreeMap<String, EmbeddedTexture>,
     #[serde(default)]
+    pub materials: BTreeMap<String, Material>,
+    #[serde(default)]
+    pub material_colors: BTreeMap<String, [f32; 3]>,
+    #[serde(default)]
+    pub material_tex: BTreeMap<String, String>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
     pub approved_parts: BTreeMap<String, f32>,
     #[serde(default)]
     pub plan_stages: Vec<String>,
@@ -774,6 +806,10 @@ impl SceneData {
             active_pose: BTreeMap::new(),
             animations: BTreeMap::new(),
             textures: BTreeMap::new(),
+            materials: BTreeMap::new(),
+            material_colors: BTreeMap::new(),
+            material_tex: BTreeMap::new(),
+            vars: BTreeMap::new(),
             approved_parts: BTreeMap::new(),
             plan_stages: vec![
                 "1_measure_and_palette".into(),
@@ -893,6 +929,11 @@ impl SceneData {
             "groups": group_counts,
             "has_rig": self.rig.is_some(),
             "bone_count": self.rig.as_ref().map(|r| r.bones.len()).unwrap_or(0),
+            "sockets_count": self.rig.as_ref().map(|r| r.sockets.len()).unwrap_or(0),
+            "active_pose_bones": self.active_pose.len(),
+            "lights_count": self.lights.len(),
+            "materials_count": self.materials.len(),
+            "vars_count": self.vars.len(),
             "animations": anim_names,
             "has_ref_camera": self.ref_camera.is_some(),
             "empty_parts": empty_parts,
@@ -1045,6 +1086,21 @@ impl CachedImage {
     }
 }
 
+#[derive(Clone)]
+pub struct StageCacheEntry {
+    pub project_name: String,
+    pub cache_key: String,
+    pub scene: SceneData,
+    pub tex_canvases: BTreeMap<String, Arc<crate::tex2d::TexCanvas>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveModuleState {
+    pub group: String,
+    pub prior_parts: HashSet<String>,
+    pub touched_parts: HashSet<String>,
+}
+
 pub struct ProjectState {
     pub scene: SceneData,
     pub undo_stack: VecDeque<SceneData>,
@@ -1052,13 +1108,20 @@ pub struct ProjectState {
     pub snapshots: BTreeMap<String, SceneData>,
     pub last_baseline: DiffBaseline,
     pub ref_image: Option<CachedImage>,
-    pub tex_canvases: BTreeMap<String, crate::tex2d::TexCanvas>,
+    pub tex_canvases: BTreeMap<String, Arc<crate::tex2d::TexCanvas>>,
     pub projects_dir: std::path::PathBuf,
     pub active_file: Option<std::path::PathBuf>,
     pub prefer_projects_dir: bool,
     pub strict_sandbox: bool,
     pub scene_epoch: u64,
     pub history_epoch: u64,
+    pub suppress_undo: bool,
+    pub script_params: BTreeMap<String, serde_json::Value>,
+    pub script_dir: Option<std::path::PathBuf>,
+    pub stage_cache: BTreeMap<String, StageCacheEntry>,
+    pub stage_chain_hash: String,
+    pub active_stage: Option<(String, String)>,
+    pub active_module: Option<ActiveModuleState>,
 }
 
 const MAX_UNDO: usize = 32;
@@ -1083,10 +1146,25 @@ impl ProjectState {
             strict_sandbox: false,
             scene_epoch: 0,
             history_epoch: 0,
+            suppress_undo: false,
+            script_params: BTreeMap::new(),
+            script_dir: None,
+            stage_cache: BTreeMap::new(),
+            stage_chain_hash: String::new(),
+            active_stage: None,
+            active_module: None,
         }
     }
 
     pub fn push_undo(&mut self, label: &str) {
+        if self.suppress_undo {
+            self.scene.revision += 1;
+            self.scene.history.push(label.to_string());
+            if self.scene.history.len() > 256 {
+                self.scene.history.remove(0);
+            }
+            return;
+        }
         self.last_baseline = DiffBaseline::capture(&self.scene, label);
         let limit = if self.scene.total_tris() > 120_000 { 10 } else { MAX_UNDO };
         while self.undo_stack.len() >= limit {

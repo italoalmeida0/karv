@@ -38,6 +38,9 @@ pub struct Mesh {
     /// Blend weight (0.0..=1.0) toward `normal_target` when `!flat_shading`
     #[serde(default)]
     pub normal_blend: f32,
+    /// Named semantic vertex zones (e.g. "head", "eyelid_upper", "lips", "arm_L") for masked sculpting/subdivision/texturing
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zones: BTreeMap<String, Vec<u32>>,
     /// Optional cached vertex normals (recomputed lazily/explicitly)
     #[serde(skip)]
     pub normals: Vec<Vec3>,
@@ -69,6 +72,7 @@ impl Mesh {
             skin_weights: Vec::new(),
             normal_target: String::new(),
             normal_blend: 0.0,
+            zones: BTreeMap::new(),
             normals: Vec::new(),
             tri_normals: Vec::new(),
         }
@@ -181,6 +185,7 @@ impl Mesh {
         let mut new_sw = if has_skin { Vec::with_capacity(nv + 32) } else { Vec::new() };
         let mut new_idx = Vec::with_capacity(self.indices.len());
         let mut map: HashMap<(u32, i64, i64), u32> = HashMap::with_capacity(nv * 2);
+        let mut old_to_new: Vec<Vec<u32>> = if !self.zones.is_empty() { vec![Vec::new(); nv] } else { Vec::new() };
 
         for (ti, &[ia, ib, ic]) in self.indices.iter().enumerate() {
             let orig = [ia, ib, ic];
@@ -207,11 +212,32 @@ impl Mesh {
                     for (mi, (_, deltas)) in valid_morphs.iter().enumerate() {
                         new_morphs[mi].push(deltas[u]);
                     }
+                    if !old_to_new.is_empty() {
+                        old_to_new[u].push(id);
+                    }
                     id
                 });
                 tri_out[c] = dst_i;
             }
             new_idx.push(tri_out);
+        }
+
+        if !self.zones.is_empty() {
+            let mut remapped = std::collections::BTreeMap::new();
+            for (zn, vs) in &self.zones {
+                let mut nv_list = Vec::with_capacity(vs.len());
+                for &ov in vs {
+                    if let Some(clones) = old_to_new.get(ov as usize) {
+                        nv_list.extend_from_slice(clones);
+                    }
+                }
+                nv_list.sort_unstable();
+                nv_list.dedup();
+                if !nv_list.is_empty() {
+                    remapped.insert(zn.clone(), nv_list);
+                }
+            }
+            self.zones = remapped;
         }
 
         self.positions = new_pos;
@@ -306,6 +332,12 @@ impl Mesh {
         }
         for &[a, b, c] in &other.indices {
             self.indices.push([a + off, b + off, c + off]);
+        }
+        for (zname, verts) in &other.zones {
+            let entry = self.zones.entry(zname.clone()).or_default();
+            entry.extend(verts.iter().map(|&v| v + off));
+            entry.sort_unstable();
+            entry.dedup();
         }
         self.normals.clear();
         self.tri_normals.clear();
@@ -442,6 +474,12 @@ impl Mesh {
             self.normal_target.clear();
             self.normal_blend = 0.0;
         }
+        for verts in self.zones.values_mut() {
+            verts.retain(|&v| (v as usize) < nv);
+            verts.sort_unstable();
+            verts.dedup();
+        }
+        self.zones.retain(|_, v| !v.is_empty());
         Ok(())
     }
 
@@ -576,6 +614,20 @@ impl Mesh {
         }
         self.morph_weights.retain(|k, _| self.morph_targets.contains_key(k));
         let off = nv as u32;
+        if !self.zones.is_empty() {
+            let orig_zones = self.zones.clone();
+            for (zname, verts) in orig_zones {
+                let target_z = if axis.eq_ignore_ascii_case(&'x') {
+                    crate::rig::swap_lr_bone_name(&zname).unwrap_or(zname)
+                } else {
+                    zname
+                };
+                let entry = self.zones.entry(target_z).or_default();
+                entry.extend(verts.iter().map(|&v| v + off));
+                entry.sort_unstable();
+                entry.dedup();
+            }
+        }
         for i in 0..nt {
             let [a, b, c] = self.indices[i];
             // Reverse winding for mirrored half
@@ -604,6 +656,17 @@ impl Mesh {
         }
         for t in &mut m.indices {
             t.swap(1, 2);
+        }
+        if axis.eq_ignore_ascii_case(&'x') && !m.zones.is_empty() {
+            let mut swapped = BTreeMap::new();
+            for (zname, verts) in std::mem::take(&mut m.zones) {
+                let new_name = crate::rig::swap_lr_bone_name(&zname).unwrap_or(zname);
+                let entry = swapped.entry(new_name).or_insert_with(Vec::new);
+                entry.extend(verts);
+                entry.sort_unstable();
+                entry.dedup();
+            }
+            m.zones = swapped;
         }
         m.compute_normals();
         m
@@ -749,6 +812,19 @@ impl Mesh {
             self.morph_targets = new_morphs;
             self.morph_weights.retain(|k, _| self.morph_targets.contains_key(k));
         }
+        if !self.zones.is_empty() {
+            for verts in self.zones.values_mut() {
+                for v in verts.iter_mut() {
+                    if (*v as usize) < remap.len() {
+                        *v = remap[*v as usize];
+                    }
+                }
+                verts.retain(|&v| (v as usize) < new_nv);
+                verts.sort_unstable();
+                verts.dedup();
+            }
+            self.zones.retain(|_, v| !v.is_empty());
+        }
 
         self.positions = new_pos;
         self.colors = new_col;
@@ -841,6 +917,18 @@ impl Mesh {
             let mut new_uv = if has_uv { self.uvs.clone() } else { Vec::new() };
             let mut new_sj = if has_skin { self.skin_joints.clone() } else { Vec::new() };
             let mut new_sw = if has_skin { self.skin_weights.clone() } else { Vec::new() };
+            let zone_names: Vec<String> = self.zones.keys().cloned().collect();
+            let mut vert_zones: Vec<Vec<usize>> = if !zone_names.is_empty() { vec![Vec::new(); nv] } else { Vec::new() };
+            for (zi, zn) in zone_names.iter().enumerate() {
+                if let Some(vs) = self.zones.get(zn) {
+                    for &vi in vs {
+                        if (vi as usize) < nv { vert_zones[vi as usize].push(zi); }
+                    }
+                }
+            }
+            let mut new_zones: Vec<Vec<u32>> = zone_names.iter()
+                .map(|zn| self.zones.get(zn).cloned().unwrap_or_default())
+                .collect();
 
             if smooth {
                 for &[a, b, c] in &self.indices {
@@ -913,6 +1001,15 @@ impl Mesh {
                     let du = md[u as usize];
                     let dv = md[v as usize];
                     md.push([0.5 * (du[0] + dv[0]), 0.5 * (du[1] + dv[1]), 0.5 * (du[2] + dv[2])]);
+                }
+                if !vert_zones.is_empty() {
+                    let zu = &vert_zones[u as usize];
+                    let zv = &vert_zones[v as usize];
+                    for &zi in zu {
+                        if zv.contains(&zi) {
+                            new_zones[zi].push(id);
+                        }
+                    }
                 }
                 edge_mid.insert(key, id);
                 id
@@ -991,6 +1088,14 @@ impl Mesh {
             self.morph_targets.clear();
             for (k, md) in morph_keys.into_iter().zip(new_morphs.into_iter()) {
                 self.morph_targets.insert(k, md);
+            }
+            if !zone_names.is_empty() {
+                self.zones.clear();
+                for (zn, mut zv) in zone_names.into_iter().zip(new_zones.into_iter()) {
+                    zv.sort_unstable();
+                    zv.dedup();
+                    if !zv.is_empty() { self.zones.insert(zn, zv); }
+                }
             }
         }
         self.compute_normals();
@@ -1225,6 +1330,7 @@ impl Mesh {
         }
 
         let mut alive_v = vec![true; nv];
+        let mut collapse_parent: Vec<u32> = (0..nv as u32).collect();
         let mut ver = vec![0u32; nv];
         let mut heap = BinaryHeap::with_capacity(unique_edges.len() * 2);
 
@@ -1453,6 +1559,7 @@ impl Mesh {
             is_bnd_v[u] = is_bnd_v[u] || is_bnd_v[v];
             is_seam_v[u] = is_seam_v[u] || is_seam_v[v];
             alive_v[v] = false;
+            collapse_parent[v] = e.u;
             ver[u] = ver[u].wrapping_add(1);
 
             let mut moved = std::mem::take(&mut v_tris[v]);
@@ -1555,6 +1662,34 @@ impl Mesh {
                 }
             }
         }
+        if !self.zones.is_empty() {
+            let find_root = |mut x: u32, parents: &[u32]| -> u32 {
+                let mut steps = 0usize;
+                while (x as usize) < parents.len() && parents[x as usize] != x && steps < parents.len() {
+                    x = parents[x as usize];
+                    steps += 1;
+                }
+                x
+            };
+            let mut remapped = std::collections::BTreeMap::new();
+            for (zn, vs) in &self.zones {
+                let mut nv_list = Vec::with_capacity(vs.len());
+                for &ov in vs {
+                    if (ov as usize) < nv {
+                        let r = find_root(ov, &collapse_parent) as usize;
+                        if r < remap.len() && remap[r] != u32::MAX {
+                            nv_list.push(remap[r]);
+                        }
+                    }
+                }
+                nv_list.sort_unstable();
+                nv_list.dedup();
+                if !nv_list.is_empty() {
+                    remapped.insert(zn.clone(), nv_list);
+                }
+            }
+            self.zones = remapped;
+        }
         self.positions = new_pos;
         self.colors = new_col;
         self.indices = new_tris;
@@ -1579,6 +1714,7 @@ impl Mesh {
         let mut tris = self.indices.clone();
         let mut alive_tri = vec![true; tris.len()];
         let mut alive_v = vec![true; nv];
+        let mut collapse_parent: Vec<u32> = (0..nv as u32).collect();
         let mut v_tris: Vec<Vec<usize>> = vec![Vec::new(); nv];
         for (ti, &[a, b, c]) in tris.iter().enumerate() {
             if a == b || b == c || a == c {
@@ -1698,6 +1834,7 @@ impl Mesh {
                     self.positions[u] = mid;
                     self.colors[u] = col_new;
                     alive_v[v] = false;
+                    collapse_parent[v] = eu;
                     let mut moved = std::mem::take(&mut v_tris[v]);
                     for tj in moved.drain(..) {
                         if !alive_tri[tj] { continue; }
@@ -1797,6 +1934,34 @@ impl Mesh {
                 nt[k] = remap[vi];
             }
             new_tris.push(nt);
+        }
+        if !self.zones.is_empty() {
+            let find_root = |mut x: u32, parents: &[u32]| -> u32 {
+                let mut steps = 0usize;
+                while (x as usize) < parents.len() && parents[x as usize] != x && steps < parents.len() {
+                    x = parents[x as usize];
+                    steps += 1;
+                }
+                x
+            };
+            let mut remapped = std::collections::BTreeMap::new();
+            for (zn, vs) in &self.zones {
+                let mut nv_list = Vec::with_capacity(vs.len());
+                for &ov in vs {
+                    if (ov as usize) < nv {
+                        let r = find_root(ov, &collapse_parent) as usize;
+                        if r < remap.len() && remap[r] != u32::MAX {
+                            nv_list.push(remap[r]);
+                        }
+                    }
+                }
+                nv_list.sort_unstable();
+                nv_list.dedup();
+                if !nv_list.is_empty() {
+                    remapped.insert(zn.clone(), nv_list);
+                }
+            }
+            self.zones = remapped;
         }
         self.positions = new_pos;
         self.colors = new_col;
@@ -2427,6 +2592,19 @@ fn profile_point(profile: &str, ang: f32, idx: usize) -> (f32, f32) {
 
 /// Revolve a 2D profile `[(radius, y), ...]` around the Y axis (watertight poles when r == 0!).
 pub fn make_lathe(profile: &[[f32; 2]], sides: u32, color: [f32; 3], cap_bottom: bool, cap_top: bool) -> Mesh {
+    make_lathe_ex(profile, sides, color, cap_bottom, cap_top, false)
+}
+
+/// Revolve a 2D `[radius, y]` profile around Y. Set `closed_profile = true` to connect the last ring back
+/// to the first ring for watertight hollow rings, collars, rims, and flanges (no endcaps!).
+pub fn make_lathe_ex(
+    profile: &[[f32; 2]],
+    sides: u32,
+    color: [f32; 3],
+    cap_bottom: bool,
+    cap_top: bool,
+    closed_profile: bool,
+) -> Mesh {
     let mut m = Mesh::new();
     let sides = sides.max(3) as usize;
     if profile.len() < 2 {
@@ -2450,8 +2628,8 @@ pub fn make_lathe(profile: &[[f32; 2]], sides: u32, color: [f32; 3], cap_bottom:
             rings.push(Ring::Circle(start));
         }
     }
-    for i in 0..rings.len() - 1 {
-        match (&rings[i], &rings[i + 1]) {
+    let connect = |m: &mut Mesh, r0: &Ring, r1: &Ring| {
+        match (r0, r1) {
             (Ring::Circle(b0), Ring::Circle(b1)) => {
                 for s in 0..sides {
                     let sn = (s + 1) % sides;
@@ -2472,6 +2650,15 @@ pub fn make_lathe(profile: &[[f32; 2]], sides: u32, color: [f32; 3], cap_bottom:
             }
             (Ring::Pole(_), Ring::Pole(_)) => {}
         }
+    };
+    for i in 0..rings.len() - 1 {
+        connect(&mut m, &rings[i], &rings[i + 1]);
+    }
+    if closed_profile && rings.len() >= 3 {
+        connect(&mut m, &rings[rings.len() - 1], &rings[0]);
+        m.fix_winding();
+        m.compute_normals();
+        return m;
     }
     if cap_bottom {
         if let Ring::Circle(b0) = rings[0] {
@@ -2498,6 +2685,24 @@ pub fn make_lathe(profile: &[[f32; 2]], sides: u32, color: [f32; 3], cap_bottom:
     }
     m.compute_normals();
     m
+}
+
+/// Rotate mesh in-place around origin so local `+Y` aligns smoothly to `axis` (exact quaternion minimal arc, zero Euler gimbal issues!).
+pub fn orient_mesh_to_axis(mesh: &mut Mesh, axis: Vec3) {
+    let dir = axis.norm_or(Vec3::Y);
+    if (dir - Vec3::Y).len_sq() < 1e-10 {
+        return;
+    }
+    let q = crate::rig::Quat::from_to_rotation(Vec3::Y, dir);
+    for p in &mut mesh.positions {
+        *p = q.rot_vec(*p);
+    }
+    for deltas in mesh.morph_targets.values_mut() {
+        for d in deltas {
+            *d = q.rot_vec(Vec3::from_arr(*d)).to_arr();
+        }
+    }
+    mesh.compute_normals();
 }
 
 /// Extrude a 2D polygon `[[x, y], ...]` along Z from `-depth/2` to `+depth/2` with optional bevel inset.

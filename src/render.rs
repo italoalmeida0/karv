@@ -10,6 +10,9 @@ pub enum RenderMode {
     PathTrace,
     Clay,
     Flat,
+    Unlit,
+    LookdevStrip,
+    RigXray,
     Wire,
     Normal,
     Uv,
@@ -26,6 +29,9 @@ impl RenderMode {
             "toon" | "cel" | "anime" => Self::Toon,
             "clay" | "sculpt" => Self::Clay,
             "flat" | "facet" | "faceted" => Self::Flat,
+            "unlit" | "albedo" | "basecolor" => Self::Unlit,
+            "lookdev_strip" | "lookdev" | "albedo_vs_lit" => Self::LookdevStrip,
+            "rig_xray" | "xray" | "rig_ortho" => Self::RigXray,
             "wire" | "wireframe" | "mesh" => Self::Wire,
             "normal" | "normals" => Self::Normal,
             "uv" | "uvs" | "checker" => Self::Uv,
@@ -851,7 +857,7 @@ fn render_view(
             }
         }
         let is_blend = part.material.alpha_mode == "BLEND";
-        let is_trans = matches!(opts.mode, RenderMode::Shaded | RenderMode::Flat | RenderMode::Toon) && (part.material.opacity < 0.98 || is_blend);
+        let is_trans = matches!(opts.mode, RenderMode::Shaded | RenderMode::Flat | RenderMode::Toon | RenderMode::Unlit) && (part.material.opacity < 0.98 || is_blend);
         if (trans_pass == 0 && is_trans) || (trans_pass == 1 && !is_trans) {
             continue;
         }
@@ -1110,6 +1116,22 @@ fn render_view(
                                 (col[0] * ndl_uv * 255.0).clamp(0.0, 255.0) as u8,
                                 (col[1] * ndl_uv * 255.0).clamp(0.0, 255.0) as u8,
                                 (col[2] * ndl_uv * 255.0).clamp(0.0, 255.0) as u8,
+                            ]
+                        }
+                        RenderMode::Unlit => {
+                            let vc = if flat || has_fc {
+                                flat_col
+                            } else {
+                                [
+                                    w0 * ca[0] + w1 * cb[0] + w2 * cc[0],
+                                    w0 * ca[1] + w1 * cb[1] + w2 * cc[1],
+                                    w0 * ca[2] + w1 * cb[2] + w2 * cc[2],
+                                ]
+                            };
+                            [
+                                (vc[0] * tex_rgba[0] * 255.0).clamp(0.0, 255.0) as u8,
+                                (vc[1] * tex_rgba[1] * 255.0).clamp(0.0, 255.0) as u8,
+                                (vc[2] * tex_rgba[2] * 255.0).clamp(0.0, 255.0) as u8,
                             ]
                         }
                         RenderMode::Normal => {
@@ -2005,7 +2027,7 @@ pub fn render_scene(
     };
     let light_dir = lighting_key_dir(&opts.lighting);
 
-    let shadow_map = if opts.shadows && !matches!(opts.mode, RenderMode::Normal | RenderMode::Uv | RenderMode::Depth | RenderMode::Diff | RenderMode::Studio | RenderMode::PathTrace) {
+    let shadow_map = if opts.shadows && !matches!(opts.mode, RenderMode::Normal | RenderMode::Uv | RenderMode::Depth | RenderMode::Diff | RenderMode::Studio | RenderMode::PathTrace | RenderMode::Unlit | RenderMode::LookdevStrip | RenderMode::RigXray) {
         Some(ShadowMap::build(scene, bounds, light_dir, opts.only_part.as_deref(), opts.filter_parts.as_deref()))
     } else {
         None
@@ -2276,6 +2298,11 @@ pub fn render_scene(
             } else {
                 compute_silhouette_metrics(&front, &ref_resized, cam_mode_actual, &mut onion)
             };
+            let sil_deltas = compute_silhouette_deltas_by_band(
+                &aligned_ren,
+                &ref_resized,
+                if bounds.is_valid() { bounds.size().y.max(0.05) } else { 1.75 },
+            );
 
             let mut out = Framebuffer::new(pw * 4, ph + 28, [22, 26, 34]);
             out.blit(&ref_resized, 0, 28);
@@ -2319,11 +2346,72 @@ pub fn render_scene(
                 "ref_aspect": (cmp.ref_aspect * 100.0).round() / 100.0,
                 "render_aspect": (cmp.ren_aspect * 100.0).round() / 100.0,
                 "regions": cmp.regions,
+                "silhouette_deltas": sil_deltas,
                 "shadow_reject": opts.shadow_reject,
                 "custom_mask": opts.custom_mask.is_some(),
             });
             return (out, meta);
         }
+    }
+
+    // 2D Orthographic X-Ray Rig Inspection Sheet: [FRONT X/Y | RIGHT SIDE Z/Y | TOP X/Z] (+ optional zoom panel)
+    if matches!(opts.mode, RenderMode::RigXray) {
+        let (fb, meta) = render_rig_xray_sheet(scene, opts.width, opts.height, opts.zoom_part.as_deref(), opts.show_labels);
+        return (fb, meta);
+    }
+
+    // Calibrated 4-panel Lookdev Strip: [UNLIT ALBEDO | NORMAL MAP | NEUTRAL STUDIO | DRAMATIC LIT]
+    if matches!(opts.mode, RenderMode::LookdevStrip) {
+        let header_h = 26u32;
+        let pw = (opts.width / 2).clamp(240, 640);
+        let ph = opts.height.clamp(240, 720);
+        let view_s = opts.view.clone();
+        let make_panel_opts = |mode: RenderMode, lighting: &str| {
+            let mut po = opts.clone();
+            po.mode = mode;
+            po.lighting = lighting.into();
+            po.sheet = false;
+            po.show_labels = false;
+            po.show_grid = false;
+            po.show_rulers = false;
+            po
+        };
+        let o_unlit = make_panel_opts(RenderMode::Unlit, "studio");
+        let o_norm = make_panel_opts(RenderMode::Normal, "studio");
+        let o_neut = make_panel_opts(RenderMode::Shaded, "studio");
+        let o_dram = make_panel_opts(RenderMode::Shaded, "dramatic");
+        let sm_neut = if opts.shadows {
+            Some(ShadowMap::build(scene, bounds, lighting_key_dir("studio"), opts.only_part.as_deref(), opts.filter_parts.as_deref()))
+        } else { None };
+        let sm_dram = if opts.shadows {
+            Some(ShadowMap::build(scene, bounds, lighting_key_dir("dramatic"), opts.only_part.as_deref(), opts.filter_parts.as_deref()))
+        } else { None };
+        let (p0, p1, p2, p3) = std::thread::scope(|sc| {
+            let h0 = sc.spawn(|| render_view(scene, &o_unlit, bounds, &view_s, pw, ph, None, None));
+            let h1 = sc.spawn(|| render_view(scene, &o_norm, bounds, &view_s, pw, ph, None, None));
+            let h2 = sc.spawn(|| render_view(scene, &o_neut, bounds, &view_s, pw, ph, sm_neut.as_ref(), None));
+            let h3 = sc.spawn(|| render_view(scene, &o_dram, bounds, &view_s, pw, ph, sm_dram.as_ref(), None));
+            (h0.join().unwrap(), h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
+        });
+        let mut strip = Framebuffer::new(pw * 4, ph + header_h, [20, 24, 32]);
+        strip.blit(&p0, 0, header_h);
+        strip.blit(&p1, pw, header_h);
+        strip.blit(&p2, pw * 2, header_h);
+        strip.blit(&p3, pw * 3, header_h);
+        strip.draw_pill_label(8, 5, "UNLIT ALBEDO", [255, 255, 255], [34, 42, 56], 1);
+        strip.draw_pill_label(pw as i32 + 8, 5, "NORMAL MAP", [170, 215, 255], [34, 42, 56], 1);
+        strip.draw_pill_label((pw * 2) as i32 + 8, 5, "NEUTRAL STUDIO", [245, 248, 255], [34, 42, 56], 1);
+        strip.draw_pill_label((pw * 3) as i32 + 8, 5, "DRAMATIC LIT", [255, 224, 150], [34, 42, 56], 1);
+        let meta = serde_json::json!({
+            "mode": "LookdevStrip",
+            "panels": ["unlit_albedo", "normal", "neutral_studio", "dramatic_lit"],
+            "view": opts.view,
+            "width": strip.w,
+            "height": strip.h,
+            "verts": scene.total_verts(),
+            "tris": scene.total_tris(),
+        });
+        return (strip, meta);
     }
 
     if opts.sheet {
@@ -3512,4 +3600,377 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         _ => [0; 7],
     }
+}
+
+/// Quantitative millimeter silhouette delta report across 8 vertical anatomical/object bands
+/// (Pillar 6.2) comparing aligned 3D silhouette against the reference mask!
+fn compute_silhouette_deltas_by_band(
+    aligned_ren: &Framebuffer,
+    ref_fb: &Framebuffer,
+    scene_height_m: f32,
+) -> serde_json::Value {
+    let w = ref_fb.w as usize;
+    let h = ref_fb.h as usize;
+    if w == 0 || h == 0 || aligned_ren.sil_mask.len() != w * h || ref_fb.sil_mask.len() != w * h {
+        return serde_json::json!({});
+    }
+    let rbb = mask_bbox(&ref_fb.sil_mask, w, h);
+    let mbb = mask_bbox(&aligned_ren.sil_mask, w, h);
+    let y0 = rbb.1.min(mbb.1);
+    let y1 = rbb.3.max(mbb.3);
+    let span_y = y1.saturating_sub(y0).max(1) as f32;
+    // Calibrate mm_per_px from the 3D silhouette height (not union height!) so camera/landmark modes stay exact
+    let m_span_y = mbb.3.saturating_sub(mbb.1).max(1) as f32;
+    let mm_per_px = (scene_height_m.max(0.05) * 1000.0) / m_span_y;
+
+    let bands: [(&str, f32, f32); 8] = [
+        ("crown",          0.00, 0.08),
+        ("head_jaw",       0.08, 0.16),
+        ("neck_shoulders", 0.16, 0.26),
+        ("upper_torso",    0.26, 0.38),
+        ("waist",          0.38, 0.48),
+        ("hips",           0.48, 0.60),
+        ("thighs",         0.60, 0.78),
+        ("ankles_feet",    0.78, 1.00),
+    ];
+
+    let row_span = |mask: &[bool], y: usize| -> Option<(usize, usize)> {
+        let row = y * w;
+        let mut lx = None;
+        let mut rx = 0usize;
+        for x in 0..w {
+            if mask[row + x] {
+                if lx.is_none() { lx = Some(x); }
+                rx = x;
+            }
+        }
+        lx.map(|l| (l, rx))
+    };
+
+    let mut out = serde_json::Map::new();
+    for (bname, f0, f1) in bands {
+        let by0 = (y0 as f32 + f0 * span_y).round() as usize;
+        let by1 = ((y0 as f32 + f1 * span_y).round() as usize).min(h.saturating_sub(1));
+        if by0 > by1 { continue; }
+        let mut sum_dw = 0.0f32;
+        let mut sum_dl = 0.0f32;
+        let mut sum_dr = 0.0f32;
+        let mut cnt = 0usize;
+        for y in by0..=by1 {
+            if let (Some((rl, rr)), Some((ml, mr))) = (row_span(&ref_fb.sil_mask, y), row_span(&aligned_ren.sil_mask, y)) {
+                let rw = (rr - rl) as f32;
+                let mw = (mr - ml) as f32;
+                sum_dw += (mw - rw) * mm_per_px;
+                // Positive left_mm means 3D extends further left than reference; positive right_mm means further right!
+                sum_dl += (rl as f32 - ml as f32) * mm_per_px;
+                sum_dr += (mr as f32 - rr as f32) * mm_per_px;
+                cnt += 1;
+            }
+        }
+        if cnt == 0 { continue; }
+        let dw = (sum_dw / cnt as f32 * 10.0).round() / 10.0;
+        let dl = (sum_dl / cnt as f32 * 10.0).round() / 10.0;
+        let dr = (sum_dr / cnt as f32 * 10.0).round() / 10.0;
+        let status = if dw.abs() < 3.0 && dl.abs() < 3.0 && dr.abs() < 3.0 {
+            "ok"
+        } else if dw > 3.0 {
+            "wider"
+        } else if dw < -3.0 {
+            "narrower"
+        } else if dr > dl {
+            "shifted_right"
+        } else {
+            "shifted_left"
+        };
+        out.insert(bname.to_string(), serde_json::json!({
+            "width_delta_mm": dw,
+            "left_delta_mm": dl,
+            "right_delta_mm": dr,
+            "status": status,
+        }));
+    }
+    serde_json::Value::Object(out)
+}
+
+/// 2D Orthographic X-Ray Rig Inspection Sheet (`rig_inspect` / `inspect(mode="rig_xray")`)!
+/// Renders translucent X-Ray body silhouettes with metric centimeter grid + rulers + color-coded skeleton
+/// across Front (+Z: X/Y), Right Side (+X: Z/Y), and Top (+Y: X/Z) — plus an optional close-up zoom on a
+/// specific bone/part (`zoom_target`) — and reports exact per-joint coordinates and inside/outside mesh clearance in mm!
+pub fn render_rig_xray_sheet(
+    raw_scene: &SceneData,
+    width: u32,
+    height: u32,
+    zoom_target: Option<&str>,
+    show_labels: bool,
+) -> (Framebuffer, serde_json::Value) {
+    let deformed_holder = crate::rig::evaluate_scene_deforms(raw_scene);
+    let scene: &SceneData = deformed_holder.as_ref().unwrap_or(raw_scene);
+
+    // Compute unified bounding box over visible geometry + skeleton bones
+    let mut bounds = scene.bbox(None);
+    let xforms_opt = scene.rig.as_ref().map(|r| crate::rig::compute_bone_transforms(r, &scene.active_pose));
+    if let Some(ref xforms) = xforms_opt {
+        for xf in xforms {
+            bounds.expand(xf.world_head);
+            bounds.expand(xf.world_tail);
+        }
+    }
+    if !bounds.is_valid() {
+        bounds = Aabb { min: Vec3::new(-0.5, 0.0, -0.5), max: Vec3::new(0.5, 1.8, 0.5) };
+    }
+
+    // Build per-part MeshBvhs so nested garment shells (torso + shirt) NEVER cancel ray parity to false "outside"!
+    let part_bvhs: Vec<crate::modeling::MeshBvh> = scene.parts.values()
+        .filter(|p| p.visible && !p.mesh.is_empty())
+        .map(|p| crate::modeling::MeshBvh::build(&p.mesh))
+        .collect();
+
+    let mut outside_bones: Vec<String> = Vec::new();
+    let mut joint_report = serde_json::Map::new();
+    let mut joint_outside_flags: Vec<bool> = Vec::new();
+    if let (Some(rig), Some(xforms)) = (&scene.rig, &xforms_opt) {
+        joint_outside_flags.resize(rig.bones.len(), false);
+        for (bi, b) in rig.bones.iter().enumerate() {
+            let h_pos = xforms[bi].world_head;
+            let t_pos = xforms[bi].world_tail;
+            let (inside, clearance_mm) = if !part_bvhs.is_empty() {
+                let mut best_sd = f32::INFINITY;
+                for bvh in &part_bvhs {
+                    let (sd, _) = bvh.signed_distance(h_pos);
+                    if sd < best_sd { best_sd = sd; }
+                }
+                let mm = (best_sd * 1000.0 * 10.0).round() / 10.0;
+                (best_sd <= 0.005, mm)
+            } else {
+                (true, 0.0)
+            };
+            if !inside && b.name != "root" {
+                joint_outside_flags[bi] = true;
+                outside_bones.push(b.name.clone());
+            }
+            joint_report.insert(b.name.clone(), serde_json::json!({
+                "head": [(h_pos.x * 1000.0).round() / 1000.0, (h_pos.y * 1000.0).round() / 1000.0, (h_pos.z * 1000.0).round() / 1000.0],
+                "tail": [(t_pos.x * 1000.0).round() / 1000.0, (t_pos.y * 1000.0).round() / 1000.0, (t_pos.z * 1000.0).round() / 1000.0],
+                "head_inside_mesh": inside,
+                "surface_dist_mm": clearance_mm,
+            }));
+        }
+    }
+
+    // Helper: render a single orthographic X-Ray panel with metric centimeter grid, translucent body silhouette + crisp rim, and X-Ray skeleton!
+    let render_xray_panel = |panel_bounds: Aabb, view_name: &str, pw: u32, ph: u32, title: &str| -> Framebuffer {
+        let mut opts = RenderOptions::default();
+        opts.mode = RenderMode::Clay;
+        opts.sheet = false;
+        opts.show_grid = false;
+        opts.show_rulers = false;
+        opts.show_labels = false;
+        opts.shadows = false;
+        let body_fb = render_view(scene, &opts, panel_bounds, view_name, pw, ph, None, None);
+
+        // Dark technical blueprint background + translucent X-Ray body + bright cyan silhouette rim!
+        let mut fb = Framebuffer::new(pw, ph, [16, 20, 28]);
+        let pw_u = pw as usize;
+        let ph_u = ph as usize;
+
+        // 1) Precision metric grid aligned to exact orthographic world coordinates (scale-adaptive & bounded!)
+        let aspect = pw as f32 / ph.max(1) as f32;
+        let cam = make_camera(panel_bounds, view_name, aspect, None, None, None, None, None);
+        let span_m = (cam.half_h * 2.0).max(0.05);
+        let step_m: f32 = nice_step(span_m, 16).max(0.005);
+        let major_every = 5i64;
+        let (ax_u_label, ax_v_label) = match view_name {
+            "right" => ("Z", "Y"),
+            "top" => ("X", "Z"),
+            _ => ("X", "Y"),
+        };
+        let get_c = |p: Vec3, ax: char| match ax {
+            'X' => p.x,
+            'Y' => p.y,
+            _ => p.z,
+        };
+        let (u_ax, u_sign) = cam.right_axis;
+        let (v_ax, v_sign) = cam.up_axis;
+        let uc = get_c(cam.target, u_ax);
+        let vc = get_c(cam.target, v_ax);
+        let half_w = cam.half_h * aspect;
+        let u_min = uc - half_w;
+        let u_max = uc + half_w;
+        let v_min = vc - cam.half_h;
+        let v_max = vc + cam.half_h;
+        let fmt_metric = |val: f32| -> String {
+            if span_m > 20.0 {
+                format!("{val:.1}m")
+            } else {
+                let cm = (val as f64 * 100.0).round().clamp(-99999.0, 99999.0) as i64;
+                format!("{cm}")
+            }
+        };
+
+        let step64 = (step_m as f64).max(1e-6);
+        let iu0 = ((u_min as f64) / step64).floor() as i64;
+        let iu_cnt = (((u_max as f64) / step64).ceil() as i64 - iu0 + 1).clamp(0, 80);
+        for off in 0..iu_cnt {
+            let iu = iu0 + off;
+            let val = (iu as f64 * step64) as f32;
+            let frac = ((val - uc) * u_sign + half_w) / (2.0 * half_w).max(1e-5);
+            let px = (frac * (pw as f32 - 1.0)).round() as i32;
+            if px < 0 || px >= pw as i32 { continue; }
+            let is_zero = iu == 0;
+            let is_major = iu.rem_euclid(major_every) == 0;
+            let col = if is_zero { [80, 120, 175] } else if is_major { [46, 56, 74] } else { [28, 34, 46] };
+            let alpha = if is_zero { 0.75 } else if is_major { 0.65 } else { 0.45 };
+            fb.draw_line(px, 24, px, ph as i32 - 14, col, alpha);
+            if (is_major || is_zero) && px >= 12 && px < pw as i32 - 28 {
+                fb.draw_text(px + 2, ph as i32 - 11, &fmt_metric(val), [145, 165, 195], 1);
+            }
+        }
+        let iv0 = ((v_min as f64) / step64).floor() as i64;
+        let iv_cnt = (((v_max as f64) / step64).ceil() as i64 - iv0 + 1).clamp(0, 80);
+        for off in 0..iv_cnt {
+            let iv = iv0 + off;
+            let val = (iv as f64 * step64) as f32;
+            let frac = 1.0 - ((val - vc) * v_sign + cam.half_h) / (2.0 * cam.half_h).max(1e-5);
+            let py = (frac * (ph as f32 - 1.0)).round() as i32;
+            if py < 22 || py >= ph as i32 - 14 { continue; }
+            let is_zero = iv == 0;
+            let is_major = iv.rem_euclid(major_every) == 0;
+            let col = if is_zero { [90, 155, 110] } else if is_major { [46, 56, 74] } else { [28, 34, 46] };
+            let alpha = if is_zero { 0.75 } else if is_major { 0.65 } else { 0.45 };
+            fb.draw_line(26, py, pw as i32 - 2, py, col, alpha);
+            if (is_major || is_zero) && py >= 26 && py < ph as i32 - 18 {
+                fb.draw_text(3, py - 3, &fmt_metric(val), [145, 165, 195], 1);
+            }
+        }
+
+        // 2) Composite translucent X-Ray body mesh (34% opacity) + crisp silhouette edge contour!
+        for y in 0..ph_u {
+            let row = y * pw_u;
+            for x in 0..pw_u {
+                let idx = row + x;
+                if !body_fb.sil_mask[idx] { continue; }
+                let is_edge = x == 0 || y == 0 || x + 1 >= pw_u || y + 1 >= ph_u
+                    || !body_fb.sil_mask[idx - 1]
+                    || !body_fb.sil_mask[idx + 1]
+                    || !body_fb.sil_mask[idx - pw_u]
+                    || !body_fb.sil_mask[idx + pw_u];
+                if is_edge {
+                    fb.blend_px(x as i32, y as i32, [130, 195, 245], 0.85);
+                } else {
+                    let o = idx * 4;
+                    let lum = (0.299 * body_fb.rgba[o] as f32 + 0.587 * body_fb.rgba[o + 1] as f32 + 0.114 * body_fb.rgba[o + 2] as f32) as u8;
+                    fb.blend_px(x as i32, y as i32, [lum.saturating_sub(15), lum, lum.saturating_add(24)], 0.34);
+                }
+            }
+        }
+
+        // 3) Draw crisp color-coded X-Ray skeleton + red warning rings on any outside-mesh joint!
+        draw_skeleton_overlay(&mut fb, scene, &cam, pw, ph, show_labels);
+        if let (Some(rig), Some(xforms)) = (&scene.rig, &xforms_opt) {
+            for (bi, b) in rig.bones.iter().enumerate() {
+                if joint_outside_flags.get(bi).copied().unwrap_or(false) {
+                    if let Some(hp) = cam.project(xforms[bi].world_head, pw, ph) {
+                        let hx = hp.0.round() as i32;
+                        let hy = hp.1.round() as i32;
+                        fb.draw_circle(hx, hy, 7, [255, 58, 58], Some([255, 235, 235]));
+                        if show_labels {
+                            fb.draw_pill_label(hx + 8, hy - 14, &format!("OUT:{}", b.name), [255, 240, 240], [160, 24, 24], 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        let step_cm = (step_m * 100.0).round() as i32;
+        fb.draw_pill_label(6, 5, &format!("{title} [{ax_u_label}/{ax_v_label} grid={step_cm}cm]"), [240, 248, 255], [24, 34, 48], 1);
+        for x in 0..pw as i32 {
+            fb.blend_px(x, 0, [95, 115, 145], 0.6);
+            fb.blend_px(x, ph as i32 - 1, [95, 115, 145], 0.6);
+        }
+        for y in 0..ph as i32 {
+            fb.blend_px(0, y, [95, 115, 145], 0.6);
+            fb.blend_px(pw as i32 - 1, y, [95, 115, 145], 0.6);
+        }
+        fb
+    };
+
+    // Optional zoom bounds on a specific bone or part!
+    let zoom_bb_opt: Option<(Aabb, String)> = zoom_target.and_then(|zt| {
+        if let (Some(rig), Some(xforms)) = (&scene.rig, &xforms_opt) {
+            if let Some(bi) = rig.bones.iter().position(|b| b.name == zt) {
+                let mut zb = Aabb::empty();
+                zb.expand(xforms[bi].world_head);
+                zb.expand(xforms[bi].world_tail);
+                // Include direct child bones too (e.g. zoom_bone="hand_L" shows fingers!)
+                for (ci, cb) in rig.bones.iter().enumerate() {
+                    if cb.parent.as_deref() == Some(zt) {
+                        zb.expand(xforms[ci].world_head);
+                        zb.expand(xforms[ci].world_tail);
+                    }
+                }
+                let pad = (bounds.size().len() * 0.08).max(0.06);
+                zb.min = zb.min - Vec3::new(pad, pad, pad);
+                zb.max = zb.max + Vec3::new(pad, pad, pad);
+                return Some((zb, format!("ZOOM: {}", zt)));
+            }
+        }
+        if let Some(p) = scene.parts.get(zt) {
+            let pb = p.mesh.bbox();
+            if pb.is_valid() { return Some((pb, format!("ZOOM: {}", zt))); }
+        }
+        None
+    });
+
+    let header_h = 26u32;
+    let (out_fb, layout_str) = if let Some((zbb, ztitle)) = zoom_bb_opt {
+        let pw = (width / 2).clamp(300, 720);
+        let ph = (height / 2).clamp(300, 720);
+        let (p0, p1, p2, p3) = std::thread::scope(|sc| {
+            let h0 = sc.spawn(|| render_xray_panel(bounds, "front", pw, ph, "FRONT +Z"));
+            let h1 = sc.spawn(|| render_xray_panel(bounds, "right", pw, ph, "RIGHT SIDE +X"));
+            let h2 = sc.spawn(|| render_xray_panel(bounds, "top", pw, ph, "TOP +Y"));
+            let h3 = sc.spawn(|| render_xray_panel(zbb, "front", pw, ph, &ztitle));
+            (h0.join().unwrap(), h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
+        });
+        let mut sheet = Framebuffer::new(pw * 2, ph * 2 + header_h, [14, 18, 26]);
+        sheet.blit(&p0, 0, header_h);
+        sheet.blit(&p1, pw, header_h);
+        sheet.blit(&p2, 0, header_h + ph);
+        sheet.blit(&p3, pw, header_h + ph);
+        (sheet, "2x2_with_zoom")
+    } else {
+        let pw = (width / 3).clamp(280, 640);
+        let ph = height.clamp(360, 760);
+        let (p0, p1, p2) = std::thread::scope(|sc| {
+            let h0 = sc.spawn(|| render_xray_panel(bounds, "front", pw, ph, "FRONT +Z"));
+            let h1 = sc.spawn(|| render_xray_panel(bounds, "right", pw, ph, "RIGHT SIDE +X"));
+            let h2 = sc.spawn(|| render_xray_panel(bounds, "top", pw, ph, "TOP +Y"));
+            (h0.join().unwrap(), h1.join().unwrap(), h2.join().unwrap())
+        });
+        let mut sheet = Framebuffer::new(pw * 3, ph + header_h, [14, 18, 26]);
+        sheet.blit(&p0, 0, header_h);
+        sheet.blit(&p1, pw, header_h);
+        sheet.blit(&p2, pw * 2, header_h);
+        (sheet, "3_ortho_views")
+    };
+
+    let mut final_fb = out_fb;
+    let bone_cnt = scene.rig.as_ref().map(|r| r.bones.len()).unwrap_or(0);
+    let hdr = format!(
+        "RIG X-RAY ORTHO  bones:{}  outside_mesh:{}  (YELLOW=CENTER CYAN=L ORANGE=R RED=OUTSIDE)",
+        bone_cnt, outside_bones.len()
+    );
+    final_fb.draw_text(8, 8, &hdr, [235, 245, 255], 1);
+
+    let meta = serde_json::json!({
+        "mode": "RigXray",
+        "layout": layout_str,
+        "width": final_fb.w,
+        "height": final_fb.h,
+        "bone_count": bone_cnt,
+        "outside_bones": outside_bones,
+        "outside_count": outside_bones.len(),
+        "joints": joint_report,
+    });
+    (final_fb, meta)
 }

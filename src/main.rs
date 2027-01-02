@@ -1,4 +1,5 @@
 #![recursion_limit = "512"]
+mod aaa_modeling;
 mod daemon;
 mod docs;
 mod engine;
@@ -126,15 +127,25 @@ fn main() {
     let result = match sub {
         "guide" => { print_guide(); Ok(()) }
         "docs" => {
-            let topic_flag = get_flag(&args, "--topic");
+            let topic_flag = get_flag(&args, "--topic").or_else(|| get_flag(&args, "--topics"));
             let arg = topic_flag.or_else(|| args.get(2).map(|s| s.as_str()).filter(|s| !s.starts_with('-')));
-            let q = get_flag(&args, "--query");
-            let c = get_flag(&args, "--cmd");
-            let v = if q.is_some() || c.is_some() {
-                docs::query_docs(None, q, c)
-            } else {
-                docs::query_docs(arg, None, None)
-            };
+            let q = get_flag(&args, "--query").or_else(|| get_flag(&args, "--queries"));
+            let c = get_flag(&args, "--cmd").or_else(|| get_flag(&args, "--cmds"));
+            let is_rx = has_flag(&args, "--regex");
+            let inc_rel = has_flag(&args, "--related");
+            let lim = get_flag(&args, "--limit").and_then(|s| s.parse::<u64>().ok());
+            let mut req = serde_json::Map::new();
+            if let Some(t) = arg {
+                if q.is_none() && c.is_none() || get_flag(&args, "--topic").is_some() || get_flag(&args, "--topics").is_some() {
+                    req.insert("topic".into(), json!(t));
+                }
+            }
+            if let Some(qv) = q { req.insert("query".into(), json!(qv)); }
+            if let Some(cv) = c { req.insert("command".into(), json!(cv)); }
+            if is_rx { req.insert("regex".into(), json!(true)); }
+            if inc_rel { req.insert("include_related_schemas".into(), json!(true)); }
+            if let Some(l) = lim { req.insert("limit".into(), json!(l)); }
+            let v = docs::query_docs_json(&Value::Object(req));
             println!("{}", serde_json::to_string_pretty(&v).unwrap());
             if v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
                 std::process::exit(1);
@@ -351,11 +362,59 @@ fn main() {
             }
         }
         "script" | "run" => {
-            let path = args.get(2).cloned().unwrap_or_default();
-            if path.is_empty() {
-                Err("usage: karv run <script.py|script.json|script.karv> [--local]".into())
+            let mut paths: Vec<String> = Vec::new();
+            let mut params_map = serde_json::Map::new();
+            let mut open_path: Option<String> = None;
+            let mut save_path: Option<String> = None;
+            let mut out_img: Option<String> = None;
+            let mut no_prelude = false;
+            let mut rollback = true;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--local" | "--sandbox" => { i += 1; }
+                    "--no-prelude" => { no_prelude = true; i += 1; }
+                    "--no-rollback" => { rollback = false; i += 1; }
+                    "--port" | "--projects-dir" => { i += 2; }
+                    "--open" => {
+                        open_path = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--save" => {
+                        save_path = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--out" | "-o" => {
+                        out_img = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--set" => {
+                        if let Some(kv) = args.get(i + 1) {
+                            if let Some((k, v_str)) = kv.split_once('=') {
+                                let jv = serde_json::from_str::<Value>(v_str)
+                                    .unwrap_or_else(|_| Value::String(v_str.to_string()));
+                                params_map.insert(k.trim().to_string(), jv);
+                            }
+                        }
+                        i += 2;
+                    }
+                    other if other.starts_with('-') && other != "-" => {
+                        i += 1;
+                    }
+                    p => {
+                        paths.push(p.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            if paths.is_empty() {
+                Err("usage: karv run <script1.py> [script2.py ...] [--local] [--open f.karv.json] [--save out.karv.json] [--set k=v] [--no-prelude] [--no-rollback] [--out img.png]".into())
             } else {
-                run_script_file(port, &path, is_local, projects_dir, local_enforce_dir, strict_sandbox)
+                run_script_files(
+                    port, &paths, is_local, projects_dir, local_enforce_dir, strict_sandbox,
+                    open_path.as_deref(), save_path.as_deref(), out_img.as_deref(),
+                    params_map, no_prelude, rollback,
+                )
             }
         }
         // Ergonomic direct CLI commands talking to the live daemon!
@@ -682,7 +741,80 @@ fn call_daemon(port: u16, payload: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn run_script_file(port: u16, path: &str, local: bool, projects_dir: PathBuf, enforce_dir: bool, strict_sandbox: bool) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn run_script_files(
+    port: u16,
+    paths: &[String],
+    local: bool,
+    projects_dir: PathBuf,
+    enforce_dir: bool,
+    strict_sandbox: bool,
+    open_path: Option<&str>,
+    save_path: Option<&str>,
+    out_img: Option<&str>,
+    params_map: serde_json::Map<String, Value>,
+    no_prelude: bool,
+    rollback: bool,
+) -> Result<(), String> {
+    let all_py_files = paths.iter().all(|p| p != "-" && p.to_ascii_lowercase().ends_with(".py"));
+    if all_py_files {
+        // When talking to the default daemon, absolutize existing CWD-relative .py paths so `karv run examples/foo.py` works out of the box!
+        let resolved_paths: Vec<String> = if !local && !strict_sandbox {
+            paths.iter().map(|p| {
+                let pb = PathBuf::from(p);
+                if pb.is_relative() && pb.is_file() {
+                    std::fs::canonicalize(&pb)
+                        .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(&pb)))
+                        .map(|ap| ap.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| p.clone())
+                } else {
+                    p.clone()
+                }
+            }).collect()
+        } else {
+            paths.to_vec()
+        };
+        let mut payload = if resolved_paths.len() == 1 {
+            json!({ "cmd": "script", "path": resolved_paths[0], "no_prelude": no_prelude, "rollback": rollback })
+        } else {
+            json!({ "cmd": "script", "paths": resolved_paths, "no_prelude": no_prelude, "rollback": rollback })
+        };
+        if !params_map.is_empty() {
+            payload["params"] = Value::Object(params_map);
+        }
+        if let Some(o) = out_img {
+            payload["out"] = json!(o);
+        }
+        if local {
+            let mut state = scene::ProjectState::new("script", projects_dir);
+            state.prefer_projects_dir = enforce_dir;
+            state.strict_sandbox = strict_sandbox;
+            if let Some(op) = open_path {
+                engine::execute(&mut state, &json!({ "cmd": "open", "path": op }))?;
+            }
+            let res = engine::execute(&mut state, &payload)?;
+            if let Some(sp) = save_path {
+                engine::execute(&mut state, &json!({ "cmd": "save", "path": sp }))?;
+            }
+            println!("{}", serde_json::to_string_pretty(&res.json).unwrap_or_default());
+            return Ok(());
+        } else {
+            if let Some(op) = open_path {
+                call_daemon(port, &json!({ "cmd": "open", "path": op }))?;
+            }
+            call_daemon(port, &payload)?;
+            if let Some(sp) = save_path {
+                call_daemon(port, &json!({ "cmd": "save", "path": sp }))?;
+            }
+            return Ok(());
+        }
+    }
+
+    // Legacy single-file stdin / JSON / JSONL / .karv runner (or multi-file mixed fallback)
+    if paths.len() > 1 {
+        return Err("multi-file `karv run` requires .py scripts".into());
+    }
+    let path = &paths[0];
     let (text, from_stdin) = if path == "-" {
         use std::io::Read;
         let mut buf = String::new();
@@ -692,7 +824,6 @@ fn run_script_file(port: u16, path: &str, local: bool, projects_dir: PathBuf, en
         (std::fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))?, false)
     };
     let trimmed = text.trim();
-    // Skip leading blank / `#` / `//` comment lines when sniffing stdin JSONL vs Python!
     let first_code_line = text
         .lines()
         .map(|l| l.trim())
@@ -701,25 +832,35 @@ fn run_script_file(port: u16, path: &str, local: bool, projects_dir: PathBuf, en
     let is_py = path.to_ascii_lowercase().ends_with(".py")
         || (from_stdin && !first_code_line.starts_with('[') && !first_code_line.starts_with('{'));
     if is_py {
-        let payload = json!({ "cmd": "script", "code": text });
+        let mut payload = json!({ "cmd": "script", "code": text, "no_prelude": no_prelude, "rollback": rollback });
+        if !params_map.is_empty() { payload["params"] = Value::Object(params_map); }
+        if let Some(o) = out_img { payload["out"] = json!(o); }
         return if local {
             let mut state = scene::ProjectState::new("script", projects_dir);
             state.prefer_projects_dir = enforce_dir;
             state.strict_sandbox = strict_sandbox;
+            if let Some(op) = open_path {
+                engine::execute(&mut state, &json!({ "cmd": "open", "path": op }))?;
+            }
             let res = engine::execute(&mut state, &payload)?;
+            if let Some(sp) = save_path {
+                engine::execute(&mut state, &json!({ "cmd": "save", "path": sp }))?;
+            }
             println!("{}", serde_json::to_string_pretty(&res.json).unwrap_or_default());
             Ok(())
         } else {
-            call_daemon(port, &payload)
+            if let Some(op) = open_path { call_daemon(port, &json!({ "cmd": "open", "path": op }))?; }
+            call_daemon(port, &payload)?;
+            if let Some(sp) = save_path { call_daemon(port, &json!({ "cmd": "save", "path": sp }))?; }
+            Ok(())
         };
     }
     let batch_payload = if trimmed.starts_with('[') {
         let cmds: Value = serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON array: {e}"))?;
-        json!({ "cmd": "batch", "commands": cmds, "atomic": true })
+        json!({ "cmd": "batch", "commands": cmds, "atomic": rollback })
     } else if trimmed.starts_with('{') && serde_json::from_str::<Value>(trimmed).is_ok() {
         serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON object: {e}"))?
     } else {
-        // JSONL / .karv line-by-line JSON commands (lines starting with # or // are ignored)
         let mut cmds = Vec::new();
         for (idx, line) in text.lines().enumerate() {
             let l = line.trim();
@@ -730,18 +871,27 @@ fn run_script_file(port: u16, path: &str, local: bool, projects_dir: PathBuf, en
                 .map_err(|e| format!("line {} invalid JSON: {e}", idx + 1))?;
             cmds.push(v);
         }
-        json!({ "cmd": "batch", "commands": cmds, "atomic": true })
+        json!({ "cmd": "batch", "commands": cmds, "atomic": rollback })
     };
 
     if local {
         let mut state = scene::ProjectState::new("script", projects_dir);
         state.prefer_projects_dir = enforce_dir;
         state.strict_sandbox = strict_sandbox;
+        if let Some(op) = open_path {
+            engine::execute(&mut state, &json!({ "cmd": "open", "path": op }))?;
+        }
         let res = engine::execute(&mut state, &batch_payload)?;
+        if let Some(sp) = save_path {
+            engine::execute(&mut state, &json!({ "cmd": "save", "path": sp }))?;
+        }
         println!("{}", serde_json::to_string_pretty(&res.json).unwrap_or_default());
         Ok(())
     } else {
-        call_daemon(port, &batch_payload)
+        if let Some(op) = open_path { call_daemon(port, &json!({ "cmd": "open", "path": op }))?; }
+        call_daemon(port, &batch_payload)?;
+        if let Some(sp) = save_path { call_daemon(port, &json!({ "cmd": "save", "path": sp }))?; }
+        Ok(())
     }
 }
 
@@ -1249,13 +1399,13 @@ mod tests {
         let p_nrm = exp.json["files"][1].as_str().unwrap();
         engine::execute(&mut st, &json!({ "cmd": "tex_load", "name": "order_an", "path": p_alb, "channel": "albedo" })).unwrap();
         engine::execute(&mut st, &json!({ "cmd": "tex_load", "name": "order_an", "path": p_nrm, "channel": "normal" })).unwrap();
-        st.tex_canvases.get_mut("order_an").unwrap().ensure_baked();
+        std::sync::Arc::make_mut(st.tex_canvases.get_mut("order_an").unwrap()).ensure_baked();
         assert!(st.tex_canvases["order_an"].baked_albedo.iter().any(|&b| b > 100), "albedo must not be wiped after loading normal!");
         assert!(st.tex_canvases["order_an"].baked_normal.iter().step_by(4).any(|&r| (r as i32 - 128).abs() > 20), "loaded normal must be preserved!");
 
         engine::execute(&mut st, &json!({ "cmd": "tex_load", "name": "order_na", "path": p_nrm, "channel": "normal" })).unwrap();
         engine::execute(&mut st, &json!({ "cmd": "tex_load", "name": "order_na", "path": p_alb, "channel": "albedo" })).unwrap();
-        st.tex_canvases.get_mut("order_na").unwrap().ensure_baked();
+        std::sync::Arc::make_mut(st.tex_canvases.get_mut("order_na").unwrap()).ensure_baked();
         assert!(st.tex_canvases["order_na"].baked_albedo.iter().any(|&b| b > 100), "albedo must be baked after loading normal first!");
         assert!(st.tex_canvases["order_na"].baked_normal.iter().step_by(4).any(|&r| (r as i32 - 128).abs() > 20), "loaded normal must not be overwritten by flat height!");
 
@@ -2108,7 +2258,7 @@ mod tests {
         assert_eq!(proj.json["ok"], json!(true));
         assert!(proj.json["projected_px"].as_u64().unwrap() > 400, "decal must project onto front face UV island");
         // Verify atlas cell 0 (front +Z: u in 0..1/3, v in 0..1/2) got red pixels, while cell 1 (back -Z: u in 1/3..2/3, v in 0..1/2) stayed blue!
-        let sc = st.tex_canvases.get_mut("shield_tex").unwrap();
+        let sc = std::sync::Arc::make_mut(st.tex_canvases.get_mut("shield_tex").unwrap());
         sc.ensure_baked();
         let alb = &sc.baked_albedo;
         let w = sc.width as usize;
@@ -2171,7 +2321,7 @@ mod tests {
             "cmd": "tex_project", "name": "occ_dst", "decal": "flat_tattoo", "parts": ["plate_f", "plate_b"],
             "view": "front", "width": 0.5, "height": 0.5, "padding": 0
         })).unwrap();
-        let occ_c = st.tex_canvases.get_mut("occ_dst").unwrap();
+        let occ_c = std::sync::Arc::make_mut(st.tex_canvases.get_mut("occ_dst").unwrap());
         occ_c.ensure_baked();
         let ow = occ_c.width as usize;
         // Front plate +Z cell center ~(21, 32) -> painted red; Rear occluded plate shifted by +0.5V ~(21, 96) -> untouched dark blue!
@@ -2494,5 +2644,469 @@ mod tests {
         assert!(near_end_err < 0.008, "looping clip near t=duration must stay locked without wrap pop (err={near_end_err:.4}m)");
         let foot_rot_end = pose_near_end.get("foot_L").map(|p| p.rot_deg[0]).unwrap_or(0.0);
         assert!((foot_rot_end - 25.0).abs() < 2.0, "unlocked span must preserve pre-existing end_bone FK rotation (got {foot_rot_end:.1})");
+    }
+
+    #[test]
+    fn test_script_first_multi_script_and_wiki_docs() {
+        let mut st = test_state("script_first_wiki");
+        let work = st.projects_dir.join("multi_mod");
+        std::fs::create_dir_all(&work).unwrap();
+
+        // 1) Write helper module + 2 pipeline scripts testing local import, karv.include, stage caching, module_begin/end pruning, set_var/get_var, karv.params
+        std::fs::write(work.join("common_util.py"), r#"
+def make_offset(s):
+    return [0.0, float(s) * 0.5, 0.0]
+"#).unwrap();
+        std::fs::write(work.join("00_setup.py"), r#"
+import karv
+import common_util
+karv.new("multi_proj")
+h = float(karv.params.get("h", 1.0))
+karv.set_var("h", h)
+karv.define_material("hero_gold", preset="gold", roughness=0.22)
+if karv.stage("base_stage", key=[h]):
+    karv.add_part("base_box", kind="box", size=[0.4, h, 0.4], pos=common_util.make_offset(h), material="hero_gold", group="body")
+    karv.stage_end()
+"#).unwrap();
+        std::fs::write(work.join("01_addons.py"), r#"
+import karv
+mode = str(karv.params.get("mode", "v1"))
+karv.module_begin("hat_mod")
+if mode == "v1":
+    karv.add_part("old_hat", kind="cone", pos=[0, 1.2, 0], radius=0.15, height=0.25, group="hat")
+else:
+    karv.add_part("new_crown", kind="torus", pos=[0, 1.15, 0], major=0.15, minor=0.03, group="hat")
+karv.module_end()
+print("addon_h=", karv.get_var("h"))
+"#).unwrap();
+
+        let p0 = work.join("00_setup.py").to_string_lossy().to_string();
+        let p1 = work.join("01_addons.py").to_string_lossy().to_string();
+        let r1 = engine::execute(&mut st, &json!({
+            "cmd": "script", "paths": [&p0, &p1], "params": { "h": 1.2, "mode": "v1" }
+        })).unwrap();
+        assert_eq!(r1.json["ok"], json!(true));
+        assert!(st.scene.parts.contains_key("base_box"));
+        assert!(st.scene.parts.contains_key("old_hat"));
+        let stdout_joined: String = r1.json["stdout"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(stdout_joined.contains("addon_h= 1.2"), "stdout must capture multi-script print (got: {stdout_joined})");
+
+        // Re-run with mode='v2' and same h=1.2 -> base_stage hits cache & hat_mod auto-prunes old_hat!
+        let r2 = engine::execute(&mut st, &json!({
+            "cmd": "script", "paths": [&p0, &p1], "params": { "h": 1.2, "mode": "v2" }
+        })).unwrap();
+        assert_eq!(r2.json["ok"], json!(true));
+        assert!(st.scene.parts.contains_key("base_box"));
+        assert!(st.scene.parts.contains_key("new_crown"));
+        assert!(!st.scene.parts.contains_key("old_hat"), "module_end must prune stale part 'old_hat'");
+
+        // Test karv.include() + rollback=false + stdout tail on error
+        let r_err = engine::execute(&mut st, &json!({
+            "cmd": "script", "rollback": false,
+            "code": "import karv\nprint('before_boom')\nkarv.add_part('kept_part', kind='box', size=[0.1,0.1,0.1])\nkarv.add_part('a','b','c','d','e','f','g')\n"
+        }));
+        assert!(r_err.is_err(), "excess positional args must fail strictly");
+        let err_msg = r_err.err().unwrap();
+        assert!(err_msg.contains("before_boom"), "script error must include stdout tail (got: {err_msg})");
+        assert!(st.scene.parts.contains_key("kept_part"), "rollback=false must keep partial state");
+
+        // Test Wiki-style karv_docs: batch cmds + topics + globs + regex + OR/synonyms + related suggestions!
+        let d_batch = engine::execute(&mut st, &json!({
+            "cmd": "docs",
+            "cmds": ["uv_unwrap", "rig_inspect", "sculpt_curve"],
+            "topics": ["sculpt"],
+            "include_related_schemas": true
+        })).unwrap();
+        assert_eq!(d_batch.json["batch"], json!(true));
+        assert!(d_batch.json["commands"]["uv_unwrap"].is_string());
+        assert!(d_batch.json["commands"]["rig_inspect"].is_string());
+        assert!(d_batch.json["topics"]["sculpt"].is_string());
+        assert!(d_batch.json["related_commands"].as_array().unwrap().iter().any(|v| v == "tex_uv_guide"));
+        assert!(d_batch.json["related_schemas"]["tex_uv_guide"].is_string());
+
+        let d_rx = engine::execute(&mut st, &json!({
+            "cmd": "docs", "query": "/^tex_(bake|project|zone)/"
+        })).unwrap();
+        assert_eq!(d_rx.json["mode"], json!("regex"));
+        assert!(d_rx.json["matching_commands"]["tex_bake_mesh"].is_string());
+        assert!(d_rx.json["matching_commands"]["tex_project_multiview"].is_string());
+        assert!(d_rx.json["matching_commands"]["tex_zone_mask"].is_string());
+
+        let d_or = engine::execute(&mut st, &json!({
+            "cmd": "docs", "query": "lowpoly | cloth | hair"
+        })).unwrap();
+        let mc = d_or.json["matching_commands"].as_object().unwrap();
+        assert!(mc.contains_key("decimate") && mc.contains_key("cloth_fit") && mc.contains_key("hair_groom"));
+
+        let d_glob = engine::execute(&mut st, &json!({
+            "cmd": "docs", "command": "rig_*"
+        })).unwrap();
+        assert!(d_glob.json["matching_commands"]["rig_template"].is_string());
+        assert!(d_glob.json["matching_commands"]["rig_inspect"].is_string());
+    }
+
+    #[test]
+    fn test_state_preservation_queries_and_live_decimate() {
+        let mut st = test_state("state_preserve_decimate");
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "preserve_test" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "define_material", "name": "polished_gold", "preset": "gold", "roughness": 0.18 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "orb", "kind": "icosphere", "radius": 0.3, "subdiv": 3, "material": "polished_gold", "group": "hero" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "orb", "mode": "spherical" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "shade", "part": "orb", "flat": false, "normal_target": "sphere" })).unwrap();
+
+        // Re-create 'orb' without reset_meta -> must preserve material, uv_recipe & normal_target!
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "orb", "kind": "icosphere", "radius": 0.35, "subdiv": 3 })).unwrap();
+        let orb = &st.scene.parts["orb"];
+        assert!((orb.material.metallic - 1.0).abs() < 0.05 && (orb.material.roughness - 0.18).abs() < 0.02, "rebuilt part must preserve material");
+        assert!(orb.uv_recipe.is_some(), "rebuilt part must preserve uv_recipe");
+        assert_eq!(orb.mesh.normal_target, "sphere", "rebuilt part must preserve normal_target");
+
+        // Parametric queries: bbox, part_info, surface_point, set_group
+        let bb = engine::execute(&mut st, &json!({ "cmd": "bbox", "part": "orb" })).unwrap();
+        assert!((bb.json["size"][1].as_f64().unwrap() - 0.70).abs() < 0.04);
+        let pi = engine::execute(&mut st, &json!({ "cmd": "part_info", "part": "orb" })).unwrap();
+        assert_eq!(pi.json["group"], json!("hero"));
+        let sp = engine::execute(&mut st, &json!({ "cmd": "surface_point", "part": "orb", "point": [0.0, 1.0, 0.0] })).unwrap();
+        assert!((sp.json["pos"][1].as_f64().unwrap() - 0.35).abs() < 0.02);
+        engine::execute(&mut st, &json!({ "cmd": "set_group", "part": "orb", "group": "props" })).unwrap();
+        assert_eq!(st.scene.parts["orb"].group, "props");
+
+        // Live proportional decimate(ratio=0.35) preserving UVs & zones!
+        let tris_before = st.scene.parts["orb"].mesh.indices.len();
+        engine::execute(&mut st, &json!({ "cmd": "zone_set", "part": "orb", "zone": "top_cap", "y_range": [0.1, 0.5] })).unwrap();
+        let dec = engine::execute(&mut st, &json!({ "cmd": "decimate", "part": "orb", "ratio": 0.35 })).unwrap();
+        assert_eq!(dec.json["ok"], json!(true));
+        let tris_after = st.scene.parts["orb"].mesh.indices.len();
+        assert!(tris_after < tris_before / 2 && tris_after >= 60, "ratio decimate expected ~35% tris (before={tris_before}, after={tris_after})");
+        assert_eq!(st.scene.parts["orb"].mesh.uvs.len(), st.scene.parts["orb"].mesh.positions.len(), "decimate must preserve UVs");
+
+        // tex_rect guard: height > 1.0 must error cleanly instead of silently interpreting pixel height as PBR elevation!
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "t1", "size": 64 })).unwrap();
+        assert!(engine::execute(&mut st, &json!({ "cmd": "tex_rect", "name": "t1", "x": 4, "y": 4, "w": 20, "height": 30, "color": "#ff0000" })).is_err());
+
+        // Rig mirror_part _L <-> _R + bone_pos + socket_pos + attach_to_socket + anim_get/anim_delete_keyframe
+        engine::execute(&mut st, &json!({ "cmd": "rig_template", "preset": "humanoid", "auto_fit": false })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "bracer_L", "kind": "cylinder", "pos": [0.5, 1.35, 0.0], "radius": 0.06, "height": 0.16 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_bind_part", "part": "bracer_L", "bone": "lower_arm_L" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "mirror_part", "part": "bracer_L", "axis": "x" })).unwrap();
+        assert!(st.scene.parts.contains_key("bracer_R"));
+        assert_eq!(st.scene.rig.as_ref().unwrap().part_bindings.get("bracer_R").map(|s| s.as_str()), Some("lower_arm_R"));
+
+        let bp = engine::execute(&mut st, &json!({ "cmd": "bone_pos", "bone": "hand_R" })).unwrap();
+        assert_eq!(bp.json["ok"], json!(true));
+        engine::execute(&mut st, &json!({ "cmd": "rig_add_socket", "name": "sword_mount", "bone": "hand_R" })).unwrap();
+        let skp = engine::execute(&mut st, &json!({ "cmd": "socket_pos", "socket": "sword_mount" })).unwrap();
+        assert_eq!(skp.json["ok"], json!(true));
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "dagger", "kind": "box", "size": [0.03, 0.25, 0.02], "pos": [0, 0, 0] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "attach_to_socket", "part": "dagger", "socket": "sword_mount" })).unwrap();
+        assert_eq!(st.scene.rig.as_ref().unwrap().part_bindings.get("dagger").map(|s| s.as_str()), Some("hand_R"));
+
+        engine::execute(&mut st, &json!({ "cmd": "anim_preset", "preset": "walk", "name": "w1" })).unwrap();
+        let ag = engine::execute(&mut st, &json!({ "cmd": "anim_get", "clip": "w1", "bone": "hips" })).unwrap();
+        let kf_n = ag.json["keyframes"].as_array().unwrap().len();
+        assert!(kf_n > 0);
+        engine::execute(&mut st, &json!({ "cmd": "anim_delete_keyframe", "clip": "w1", "bone": "hips", "time_min": 0.0, "time_max": 2.0 })).unwrap();
+        let ag2 = engine::execute(&mut st, &json!({ "cmd": "anim_get", "clip": "w1", "bone": "hips" })).unwrap();
+        assert_eq!(ag2.json["keyframes"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_aaa_sculpt_zones_arap_subdiv_fit2d_displace_inflate_hair_cloth() {
+        let mut st = test_state("aaa_modeling_suite");
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "aaa_suite" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "head", "kind": "icosphere", "radius": 0.15, "pos": [0.0, 1.60, 0.0], "subdiv": 3, "flat": false })).unwrap();
+
+        // 1) Semantic zones + feathered mask_zone sculpt
+        let zs = engine::execute(&mut st, &json!({ "cmd": "zone_set", "part": "head", "zone": "face_front", "box_min": [-0.12, 1.50, 0.02], "box_max": [0.12, 1.72, 0.20] })).unwrap();
+        assert!(zs.json["zone_verts"].as_u64().unwrap() > 20);
+        let zl = engine::execute(&mut st, &json!({ "cmd": "zone_list", "part": "head" })).unwrap();
+        assert!(zl.json["zones"]["face_front"]["verts"].as_u64().unwrap() > 20);
+        let back_z_before = st.scene.parts["head"].mesh.positions.iter().map(|p| p.z).fold(f32::INFINITY, f32::min);
+        engine::execute(&mut st, &json!({
+            "cmd": "sculpt", "part": "head", "brush": "inflate", "pos": [0.0, 1.60, 0.0], "radius": 0.4, "amount": 0.02,
+            "mask_zone": "face_front", "mask_feather": 1
+        })).unwrap();
+        let back_z_after = st.scene.parts["head"].mesh.positions.iter().map(|p| p.z).fold(f32::INFINITY, f32::min);
+        assert!((back_z_after - back_z_before).abs() < 1e-4, "mask_zone must protect back of head");
+
+        // 2) Curve-driven sculpt_curve across all 4 modes
+        for mode in ["crease_clean", "tuck_inward", "muscle_ridge", "flatten_plane"] {
+            let sc = engine::execute(&mut st, &json!({
+                "cmd": "sculpt_curve", "part": "head", "mode": mode,
+                "points": [[-0.04, 1.57, 0.145], [0.0, 1.565, 0.155], [0.04, 1.57, 0.145]],
+                "width_m": 0.025, "depth_m": 0.006
+            })).unwrap();
+            assert_eq!(sc.json["ok"], json!(true));
+            assert!(sc.json["changed_verts"].as_u64().unwrap() > 0);
+        }
+
+        // 3) Crack-free Red-Green local subdivide_zone -> verify 0 boundary/T-junction edges!
+        let tris0 = st.scene.parts["head"].mesh.indices.len();
+        let sz = engine::execute(&mut st, &json!({ "cmd": "subdivide_zone", "part": "head", "zone": "face_front", "levels": 1 })).unwrap();
+        assert_eq!(sz.json["ok"], json!(true));
+        let tris1 = st.scene.parts["head"].mesh.indices.len();
+        assert!(tris1 > tris0, "subdivide_zone must increase triangle count");
+        let diag = engine::execute(&mut st, &json!({ "cmd": "mesh_diagnose", "part": "head" })).unwrap();
+        assert_eq!(diag.json["boundary_edges"].as_u64().unwrap(), 0, "Red-Green subdivide_zone must leave 0 T-junction/boundary edges on closed mesh!");
+
+        // 4) Volume-preserving ARAP deformation
+        let top_before = st.scene.parts["head"].mesh.bbox().max.y;
+        let bot_before = st.scene.parts["head"].mesh.bbox().min.y;
+        let arap = engine::execute(&mut st, &json!({
+            "cmd": "deform_arap", "part": "head", "iterations": 8,
+            "handles": [
+                { "pos": [0.0, top_before, 0.0], "delta": [0.0, 0.05, 0.0], "radius": 0.05 },
+                { "pos": [0.0, bot_before, 0.0], "fixed": true, "radius": 0.06 }
+            ]
+        })).unwrap();
+        assert_eq!(arap.json["ok"], json!(true));
+        let top_after = st.scene.parts["head"].mesh.bbox().max.y;
+        let bot_after = st.scene.parts["head"].mesh.bbox().min.y;
+        assert!(top_after > top_before + 0.025, "ARAP handle must pull crown up (before={top_before:.4}, after={top_after:.4})");
+        assert!((bot_after - bot_before).abs() < 0.015, "ARAP anchor must keep base pinned (before={bot_before:.4}, after={bot_after:.4})");
+
+        // 5) 2D Ortho Silhouette & Landmark Fit (fit_2d)
+        let f2 = engine::execute(&mut st, &json!({
+            "cmd": "fit_2d", "part": "head", "sym": "x",
+            "landmarks": {
+                "cheek_L": { "src": [0.14, 1.60, 0.02], "front": [0.17, 1.60], "side": [0.04, 1.60] },
+                "chin":    { "src": [0.0, 1.46, 0.05], "front": [0.0, 1.44], "side": [0.06, 1.44] }
+            }
+        })).unwrap();
+        assert_eq!(f2.json["ok"], json!(true));
+
+        // 6) Real 2D-to-3D Texture Displacement (tex_displace with adaptive_subdiv)
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "head", "mode": "head_cyl" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "disp_map", "size": 128, "bg_height": 0.5 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_circle", "name": "disp_map", "cx": 64, "cy": 64, "r": 24, "color": "#ffffff", "height": 0.95 })).unwrap();
+        let td = engine::execute(&mut st, &json!({
+            "cmd": "tex_displace", "part": "head", "canvas": "disp_map", "strength_m": 0.015, "adaptive_subdiv": true
+        })).unwrap();
+        assert_eq!(td.json["ok"], json!(true));
+        assert!(td.json["max_disp_m"].as_f64().unwrap() > 0.002);
+
+        // 7) 2D-to-3D Volume Inflation (inflate_2d_shape: polygon + bend_curve)
+        let inf1 = engine::execute(&mut st, &json!({
+            "cmd": "inflate_2d_shape", "name": "shield_crest", "profile": "pillow",
+            "points": [[0.5, 0.08], [0.88, 0.25], [0.80, 0.72], [0.5, 0.95], [0.20, 0.72], [0.12, 0.25]],
+            "size": [0.28, 0.30], "thickness_m": 0.04, "res": 36,
+            "bend_curve": [[-0.14, 0.0, 0.0], [0.0, 0.0, 0.05], [0.14, 0.0, 0.0]]
+        })).unwrap();
+        assert_eq!(inf1.json["ok"], json!(true));
+        assert!(st.scene.parts["shield_crest"].mesh.indices.len() > 200);
+        assert_eq!(st.scene.parts["shield_crest"].mesh.uvs.len(), st.scene.parts["shield_crest"].mesh.positions.len());
+
+        // 8) Hair/Fur Grooming rooted onto scalp_part
+        let hg = engine::execute(&mut st, &json!({
+            "cmd": "hair_groom", "name": "hair_locks", "scalp_part": "head",
+            "card_count": 20, "style": "cards",
+            "guides": [
+                { "points": [[0.0, 1.75, 0.0], [0.0, 1.72, -0.14], [0.0, 1.48, -0.17]], "width": 0.03 },
+                { "points": [[0.09, 1.72, 0.02], [0.15, 1.64, -0.05], [0.16, 1.45, -0.08]], "width": 0.03 },
+                { "points": [[-0.09, 1.72, 0.02], [-0.15, 1.64, -0.05], [-0.16, 1.45, -0.08]], "width": 0.03 }
+            ]
+        })).unwrap();
+        assert_eq!(hg.json["ok"], json!(true));
+        assert!(st.scene.parts["hair_locks"].mesh.indices.len() > 100);
+
+        // 9) Zero-clipping cloth_fit / cloth_drape
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "body_col", "kind": "icosphere", "radius": 0.20, "pos": [0.0, 0.80, 0.0], "subdiv": 3 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "tunic", "kind": "cylinder", "radius": 0.17, "height": 0.36, "pos": [0.0, 0.80, 0.0], "sides": 24, "cap_top": false, "cap_bottom": false })).unwrap();
+        let cf = engine::execute(&mut st, &json!({
+            "cmd": "cloth_fit", "part": "tunic", "target": "body_col", "offset_mm": 4.0, "drape_steps": 12, "gravity": 0.008
+        })).unwrap();
+        assert_eq!(cf.json["ok"], json!(true));
+        let min_clear_mm = cf.json["min_clearance_mm"].as_f64().unwrap();
+        assert!(min_clear_mm >= 3.0, "cloth_fit must resolve intersections to >=3mm clearance (got {min_clear_mm:.2}mm)");
+    }
+
+    #[test]
+    fn test_aaa_uv_guides_baking_rig_topology_pose_to_rest_and_xray() {
+        let mut st = test_state("aaa_uv_rig_xray");
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "uv_rig_test" })).unwrap();
+
+        // Build simple humanoid silhouette (torso + head + arms + legs)
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "body", "kind": "cylinder", "radius": 0.16, "height": 0.55, "pos": [0.0, 1.15, 0.0], "sides": 20, "group": "torso" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "head", "kind": "icosphere", "radius": 0.12, "pos": [0.0, 1.62, 0.0], "subdiv": 2, "group": "head" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "arm_L", "kind": "cylinder", "radius": 0.045, "height": 0.55, "pos": [0.36, 1.32, 0.0], "rot": [0, 0, 70], "group": "arms" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "arm_R", "kind": "cylinder", "radius": 0.045, "height": 0.55, "pos": [-0.36, 1.32, 0.0], "rot": [0, 0, -70], "group": "arms" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "leg_L", "kind": "cylinder", "radius": 0.06, "height": 0.85, "pos": [0.10, 0.43, 0.0], "group": "legs" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "leg_R", "kind": "cylinder", "radius": 0.06, "height": 0.85, "pos": [-0.10, 0.43, 0.0], "group": "legs" })).unwrap();
+
+        // 1) Anatomical/Conformal/Zone-Atlas UV unwrap modes
+        engine::execute(&mut st, &json!({ "cmd": "zone_set", "part": "head", "zone": "face", "box_min": [-0.12, 1.50, 0.0], "box_max": [0.12, 1.74, 0.15] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "zone_set", "part": "head", "zone": "back_scalp", "box_min": [-0.12, 1.50, -0.15], "box_max": [0.12, 1.74, 0.0] })).unwrap();
+        for mode in ["head_cyl", "lscm", "zone_atlas"] {
+            let uv = engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "head", "mode": mode })).unwrap();
+            assert_eq!(uv.json["ok"], json!(true));
+            let uvs = &st.scene.parts["head"].mesh.uvs;
+            assert_eq!(uvs.len(), st.scene.parts["head"].mesh.positions.len());
+            assert!(uvs.iter().all(|u| u[0].is_finite() && u[1].is_finite()), "mode={mode} produced non-finite UVs");
+        }
+
+        // 2) Photographic UV guides (ao, curv, thickness, albedo, zones)
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "head", "mode": "head_cyl" })).unwrap();
+        for bg in ["none", "ao", "curv", "thickness", "albedo", "zones"] {
+            let g = engine::execute(&mut st, &json!({ "cmd": "tex_uv_guide", "part": "head", "background": bg, "size": 256 })).unwrap();
+            assert_eq!(g.json["ok"], json!(true));
+            assert!(g.png_bytes.as_ref().map(|b| b.len() > 200).unwrap_or(false), "tex_uv_guide(bg={bg}) must produce PNG");
+        }
+
+        // 3) Smart baking (bake_thickness=true) + tex_zone_mask + tex_expr(thick & zone()) + mirror_x tex_project + tex_project_multiview
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "skin_tex", "size": 128, "tile": false, "bg": "#f0c8a8" })).unwrap();
+        let bm = engine::execute(&mut st, &json!({
+            "cmd": "tex_bake_mesh", "name": "skin_tex", "part": "head", "ao_rays": 8, "bake_thickness": true, "padding": 4
+        })).unwrap();
+        assert_eq!(bm.json["ok"], json!(true));
+        let zm = engine::execute(&mut st, &json!({
+            "cmd": "tex_zone_mask", "name": "skin_tex", "part": "head", "zone": "face", "blur_px": 1
+        })).unwrap();
+        assert_eq!(zm.json["ok"], json!(true));
+        let ex = engine::execute(&mut st, &json!({
+            "cmd": "tex_expr", "name": "skin_tex", "channel": "albedo",
+            "expr": "mix(#d89070, #f5ceb2, clamp(thick * 0.6 + zone('face') * 0.4, 0, 1))"
+        })).unwrap();
+        assert_eq!(ex.json["ok"], json!(true));
+
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "eye_decal", "size": 64, "tile": false, "bg": "#000000", "alpha": 0.0 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_circle", "name": "eye_decal", "cx": 42, "cy": 32, "r": 10, "color": "#2266dd", "alpha": 1.0 })).unwrap();
+        let pj = engine::execute(&mut st, &json!({
+            "cmd": "tex_project", "name": "skin_tex", "decal": "eye_decal", "part": "head", "view": "front", "mirror_x": true
+        })).unwrap();
+        assert_eq!(pj.json["ok"], json!(true));
+        let mv = engine::execute(&mut st, &json!({
+            "cmd": "tex_project_multiview", "name": "skin_tex", "part": "head",
+            "views": [{ "decal": "eye_decal", "view": "front" }, { "decal": "eye_decal", "view": "right" }]
+        })).unwrap();
+        assert_eq!(mv.json["ok"], json!(true));
+
+        // 4) Topology-mode rig_template + pose_to_rest + 2D Ortho X-Ray rig_inspect & inspect(mode='rig_xray')
+        let rt = engine::execute(&mut st, &json!({ "cmd": "rig_template", "preset": "humanoid", "auto_fit": true, "fit_mode": "topology" })).unwrap();
+        assert_eq!(rt.json["ok"], json!(true));
+        engine::execute(&mut st, &json!({ "cmd": "rig_auto_bind", "mode": "rigid" })).unwrap();
+
+        let ri = engine::execute(&mut st, &json!({ "cmd": "rig_inspect", "width": 720, "height": 420, "zoom_bone": "head" })).unwrap();
+        assert_eq!(ri.json["ok"], json!(true));
+        assert!(ri.png_bytes.as_ref().map(|b| b.len() > 1000).unwrap_or(false));
+        assert!(ri.json["joints"]["head"]["surface_dist_mm"].is_number());
+        let ri_mode = engine::execute(&mut st, &json!({ "cmd": "inspect", "mode": "rig_xray", "width": 640, "height": 360, "zoom_bone": "hips" })).unwrap();
+        assert_eq!(ri_mode.json["ok"], json!(true));
+        assert!(ri_mode.png_bytes.is_some());
+
+        // Bake pose as rest pose!
+        let arm_y_before = st.scene.parts["arm_L"].mesh.bbox().center().y;
+        engine::execute(&mut st, &json!({ "cmd": "pose_set", "bone": "upper_arm_L", "rot_deg": [0.0, 0.0, -35.0] })).unwrap();
+        let ptr = engine::execute(&mut st, &json!({ "cmd": "rig_apply_pose_as_rest" })).unwrap();
+        assert_eq!(ptr.json["ok"], json!(true));
+        assert!(st.scene.active_pose.is_empty(), "pose_to_rest must clear active_pose");
+        let arm_y_after = st.scene.parts["arm_L"].mesh.bbox().center().y;
+        assert!((arm_y_after - arm_y_before).abs() > 0.02, "pose_to_rest must bake arm mesh transform into rest pose");
+
+        // 5) Lookdev Strip & Unlit inspect modes
+        let ul = engine::execute(&mut st, &json!({ "cmd": "inspect", "mode": "unlit", "sheet": false, "width": 240, "height": 240 })).unwrap();
+        assert!(ul.png_bytes.as_ref().map(|b| b.len() > 500).unwrap_or(false));
+        let ld = engine::execute(&mut st, &json!({ "cmd": "inspect", "mode": "lookdev_strip", "width": 480, "height": 240 })).unwrap();
+        assert!(ld.png_bytes.as_ref().map(|b| b.len() > 1000).unwrap_or(false));
+    }
+
+    #[test]
+    fn test_aaa_and_script_audit_p0_p1_regressions() {
+        let mut st = test_state("aaa_script_audit_reg");
+        engine::execute(&mut st, &json!({ "cmd": "new", "name": "audit_reg" })).unwrap();
+
+        // P0-1: UTF-8 multi-byte chars in tex_expr must return Err cleanly (never panic on char boundary!)
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "utf_t", "size": 32 })).unwrap();
+        assert!(engine::execute(&mut st, &json!({ "cmd": "tex_expr", "name": "utf_t", "channel": "albedo", "expr": "1 − 0.5" })).is_err());
+
+        // P0-2: Deeply nested & ReDoS regex patterns in docs.rs must fail fast / bound steps without stack overflow!
+        let deep_rx = format!("{}{}", "(".repeat(100), ")".repeat(100));
+        let d_deep = engine::execute(&mut st, &json!({ "cmd": "docs", "query": deep_rx, "regex": true })).unwrap();
+        assert_eq!(d_deep.json["ok"], json!(false));
+        let t_rx = std::time::Instant::now();
+        let _ = engine::execute(&mut st, &json!({ "cmd": "docs", "query": "/.*.*.*ZZZZ_NO_MATCH/", "regex": true })).unwrap();
+        assert!(t_rx.elapsed().as_secs_f32() < 1.0, "ReDoS regex must finish well under 1s");
+
+        // P0-3 & P0-4 & A1 P0-1/P0-2: zones survive uv_unwrap(zone_atlas & head_cyl), decimate, subdivide, and periodic-UV subdivide_zone!
+        engine::execute(&mut st, &json!({
+            "cmd": "loft", "name": "periodic_tube",
+            "rings": [[0.0, 0.2, 0.2], [0.4, 0.2, 0.2], [0.8, 0.15, 0.15]], "sides": 16
+        })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "zone_set", "part": "periodic_tube", "zone": "upper", "y_range": [0.35, 0.85] })).unwrap();
+        // subdivide_zone on a periodic-UV loft (previously panicked OOB on vert_zones!)
+        let sz_p = engine::execute(&mut st, &json!({ "cmd": "subdivide_zone", "part": "periodic_tube", "zone": "upper", "levels": 1 })).unwrap();
+        assert_eq!(sz_p.json["ok"], json!(true));
+        // uv_unwrap(zone_atlas) must preserve valid non-OOB zones pointing strictly to upper half!
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "periodic_tube", "mode": "zone_atlas" })).unwrap();
+        {
+            let m = &st.scene.parts["periodic_tube"].mesh;
+            let uz = m.zones.get("upper").expect("upper zone must survive zone_atlas unwrap");
+            assert!(!uz.is_empty());
+            assert!(uz.iter().all(|&vi| (vi as usize) < m.positions.len() && m.positions[vi as usize].y >= 0.30));
+        }
+        // Global subdivide must propagate zones to new midpoint verts (no checkerboard drop!)
+        let uz_before_sub = st.scene.parts["periodic_tube"].mesh.zones["upper"].len();
+        engine::execute(&mut st, &json!({ "cmd": "subdivide", "part": "periodic_tube", "levels": 1 })).unwrap();
+        let uz_after_sub = st.scene.parts["periodic_tube"].mesh.zones["upper"].len();
+        assert!(uz_after_sub > uz_before_sub * 2, "global subdivide must propagate zones to midpoints");
+        // Decimate must remap zones with 0 OOB indices!
+        engine::execute(&mut st, &json!({ "cmd": "decimate", "part": "periodic_tube", "ratio": 0.4 })).unwrap();
+        {
+            let m = &st.scene.parts["periodic_tube"].mesh;
+            let uz = m.zones.get("upper").expect("upper zone must survive decimate");
+            assert!(uz.iter().all(|&vi| (vi as usize) < m.positions.len()), "decimate must not leave OOB zone indices");
+        }
+
+        // P0-5 & P1-6: karv.include supports params={...}, intra-project ../common.py, and blocks host escape under strict_sandbox!
+        let sub_dir = st.projects_dir.join("inc_sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(st.projects_dir.join("shared_helper.py"), "import karv\nkarv.set_var('inc_v', karv.params.get('k', 0))\n").unwrap();
+        std::fs::write(sub_dir.join("main_s.py"), "import karv\nkarv.include('../shared_helper.py', params={'k': 42})\n").unwrap();
+        st.strict_sandbox = true;
+        st.prefer_projects_dir = true;
+        let r_inc = engine::execute(&mut st, &json!({ "cmd": "script", "path": "inc_sub/main_s.py" })).unwrap();
+        assert_eq!(r_inc.json["ok"], json!(true));
+        assert_eq!(st.scene.vars.get("inc_v"), Some(&json!(42)));
+        // Escape attempt must fail cleanly under strict_sandbox
+        assert!(engine::execute(&mut st, &json!({
+            "cmd": "script", "code": "import karv\nkarv.include('../../../Windows/win.ini')\n"
+        })).is_err());
+        st.strict_sandbox = false;
+
+        // P1-2: rig_bind_part(socket=..., snap=true) must succeed cleanly!
+        engine::execute(&mut st, &json!({ "cmd": "rig_template", "preset": "humanoid", "auto_fit": false })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "rig_add_socket", "name": "s_hand", "bone": "hand_L" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "orb_prop", "kind": "icosphere", "radius": 0.05 })).unwrap();
+        let rbp = engine::execute(&mut st, &json!({ "cmd": "rig_bind_part", "part": "orb_prop", "socket": "s_hand", "snap": true })).unwrap();
+        assert_eq!(rbp.json["ok"], json!(true));
+
+        // P1-3: stage() without karv.new() must hit cache on 2nd run!
+        let st_code = "import karv\nif karv.stage('s1', key=[1]):\n    print('MISS')\n    karv.add_part('st_box', kind='box', size=[0.2,0.2,0.2])\n    karv.stage_end()\nelse:\n    print('HIT')\n";
+        let sr1 = engine::execute(&mut st, &json!({ "cmd": "script", "code": st_code })).unwrap();
+        let sr2 = engine::execute(&mut st, &json!({ "cmd": "script", "code": st_code })).unwrap();
+        assert_eq!(sr1.json["stdout"], json!(["MISS"]));
+        assert_eq!(sr2.json["stdout"], json!(["HIT"]));
+
+        // P1-1: save() must auto-sync dirty applied textures!
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "sync_t", "size": 32, "bg": "#ff0000" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_apply", "name": "sync_t", "part": "st_box" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_fill", "name": "sync_t", "color": "#00ff00" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "save", "path": "sync_save.karv.json" })).unwrap();
+        let alb_tex = st.scene.textures.get("tex:sync_t:albedo").expect("albedo must exist");
+        assert!(alb_tex.rgba[1] > 200 && alb_tex.rgba[0] < 50, "save() must auto-sync dirty green canvas into scene.textures");
+
+        // P1-8: tex_project(mirror_x=true) must stamp symmetrically on BOTH +X and -X of front face!
+        engine::execute(&mut st, &json!({ "cmd": "add_part", "name": "sym_panel", "kind": "box", "size": [1.0, 1.0, 0.2], "pos": [0.0, 0.0, 0.0] })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "uv_unwrap", "part": "sym_panel", "mode": "planar_z" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "sym_dst", "size": 64, "tile": false, "bg": "#000000" })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_new", "name": "one_dot", "size": 64, "tile": false, "bg": "#000000", "alpha": 0.0 })).unwrap();
+        engine::execute(&mut st, &json!({ "cmd": "tex_circle", "name": "one_dot", "cx": 48, "cy": 32, "r": 6, "color": "#00ff00", "alpha": 1.0 })).unwrap();
+        engine::execute(&mut st, &json!({
+            "cmd": "tex_project", "name": "sym_dst", "decal": "one_dot", "part": "sym_panel", "view": "front", "mirror_x": true
+        })).unwrap();
+        let dst_c = st.tex_canvases.get("sym_dst").unwrap();
+        let alb = dst_c.base.albedo.data();
+        let left_green = (0..32).any(|x| alb[(32 * 64 + x) * 4 + 1] > 100);
+        let right_green = (32..64).any(|x| alb[(32 * 64 + x) * 4 + 1] > 100);
+        assert!(left_green && right_green, "tex_project(mirror_x=true) must stamp BOTH left and right halves symmetrically");
     }
 }

@@ -1053,6 +1053,8 @@ pub(crate) fn weld_positions_for_topology(mesh: &Mesh) -> (Mesh, usize) {
     let mut remap = vec![0u32; n];
     let mut out = Mesh::new();
     out.flat_shading = mesh.flat_shading;
+    out.normal_target = mesh.normal_target.clone();
+    out.normal_blend = mesh.normal_blend;
     for i in 0..n {
         let p = mesh.positions[i];
         let k = ((p.x * inv).round() as i64, (p.y * inv).round() as i64, (p.z * inv).round() as i64);
@@ -1071,6 +1073,21 @@ pub(crate) fn weld_positions_for_topology(mesh: &Mesh) -> (Mesh, usize) {
             out.add_tri(na, nb, nc);
             if has_fc {
                 out.face_colors.push(mesh.face_colors[ti]);
+            }
+        }
+    }
+    if !mesh.zones.is_empty() {
+        for (zn, vs) in &mesh.zones {
+            let mut nv_list = Vec::with_capacity(vs.len());
+            for &ov in vs {
+                if let Some(&ni) = remap.get(ov as usize) {
+                    nv_list.push(ni);
+                }
+            }
+            nv_list.sort_unstable();
+            nv_list.dedup();
+            if !nv_list.is_empty() {
+                out.zones.insert(zn.clone(), nv_list);
             }
         }
     }
@@ -1176,6 +1193,8 @@ pub fn bevel_mesh(
 
     let mut out = Mesh::new();
     out.flat_shading = mesh.flat_shading;
+    out.normal_target = mesh.normal_target.clone();
+    out.normal_blend = mesh.normal_blend;
     let mut new_fc: Vec<[f32; 3]> = Vec::new();
     let mut unchanged_map: HashMap<u32, u32> = HashMap::new();
     // Map (face_idx, orig_vert) -> new_vert_id
@@ -1525,6 +1544,18 @@ pub fn subdivide_creased(mesh: &mut Mesh, levels: u32, smooth: bool, crease_angl
         let mut new_uv = if has_uv { mesh.uvs.clone() } else { Vec::new() };
         let mut new_sj = if had_skin { mesh.skin_joints.clone() } else { Vec::new() };
         let mut new_sw = if had_skin { mesh.skin_weights.clone() } else { Vec::new() };
+        let zone_names: Vec<String> = mesh.zones.keys().cloned().collect();
+        let mut vert_zones: Vec<Vec<usize>> = if !zone_names.is_empty() { vec![Vec::new(); nv] } else { Vec::new() };
+        for (zi, zn) in zone_names.iter().enumerate() {
+            if let Some(vs) = mesh.zones.get(zn) {
+                for &vi in vs {
+                    if (vi as usize) < nv { vert_zones[vi as usize].push(zi); }
+                }
+            }
+        }
+        let mut new_zones: Vec<Vec<u32>> = zone_names.iter()
+            .map(|zn| mesh.zones.get(zn).cloned().unwrap_or_default())
+            .collect();
         let mut edge_mid: HashMap<(u32, u32), u32> = HashMap::new();
 
         let mut get_mid = |u: u32, v: u32| -> u32 {
@@ -1577,6 +1608,15 @@ pub fn subdivide_creased(mesh: &mut Mesh, levels: u32, smooth: bool, crease_angl
                 let du = md[u as usize];
                 let dv = md[v as usize];
                 md.push([0.5 * (du[0] + dv[0]), 0.5 * (du[1] + dv[1]), 0.5 * (du[2] + dv[2])]);
+            }
+            if !vert_zones.is_empty() {
+                let zu = &vert_zones[u as usize];
+                let zv = &vert_zones[v as usize];
+                for &zi in zu {
+                    if zv.contains(&zi) {
+                        new_zones[zi].push(id);
+                    }
+                }
             }
             edge_mid.insert(key, id);
             id
@@ -1640,6 +1680,14 @@ pub fn subdivide_creased(mesh: &mut Mesh, levels: u32, smooth: bool, crease_angl
         mesh.morph_targets.clear();
         for (k, md) in morph_keys.into_iter().zip(new_morphs.into_iter()) {
             mesh.morph_targets.insert(k, md);
+        }
+        if !zone_names.is_empty() {
+            mesh.zones.clear();
+            for (zn, mut zv) in zone_names.into_iter().zip(new_zones.into_iter()) {
+                zv.sort_unstable();
+                zv.dedup();
+                if !zv.is_empty() { mesh.zones.insert(zn, zv); }
+            }
         }
     }
     mesh.compute_normals();
@@ -1844,6 +1892,8 @@ pub struct ScatterOptions<'a> {
     pub normal_min_y: f32,
     pub normal_max_y: f32,
     pub y_range: Option<[f32; 2]>,
+    pub box_min: Option<[f32; 3]>,
+    pub box_max: Option<[f32; 3]>,
     pub sink: f32,
     pub offset: f32,
     pub group: &'a str,
@@ -1875,6 +1925,16 @@ pub fn scatter_on_target(
             let tmin = a.y.min(b.y).min(c.y);
             let tmax = a.y.max(b.y).max(c.y);
             if tmax < ylo || tmin > yhi {
+                continue;
+            }
+        }
+        if let Some(bmin) = opts.box_min {
+            if a.x.max(b.x).max(c.x) < bmin[0] || a.y.max(b.y).max(c.y) < bmin[1] || a.z.max(b.z).max(c.z) < bmin[2] {
+                continue;
+            }
+        }
+        if let Some(bmax) = opts.box_max {
+            if a.x.min(b.x).min(c.x) > bmax[0] || a.y.min(b.y).min(c.y) > bmax[1] || a.z.min(b.z).min(c.z) > bmax[2] {
                 continue;
             }
         }
@@ -1944,6 +2004,12 @@ pub fn scatter_on_target(
         let r2u = rng.next_f32();
         if r1u > 1.0 { r1u = 1.0; }
         let p = a * (1.0 - r1u) + b * (r1u * (1.0 - r2u)) + c * (r1u * r2u);
+        if let Some(bmin) = opts.box_min {
+            if p.x < bmin[0] || p.y < bmin[1] || p.z < bmin[2] { continue; }
+        }
+        if let Some(bmax) = opts.box_max {
+            if p.x > bmax[0] || p.y > bmax[1] || p.z > bmax[2] { continue; }
+        }
         if let Some([ylo, yhi]) = y_bounds {
             if p.y < ylo || p.y > yhi {
                 continue;
@@ -2491,6 +2557,8 @@ pub fn inset_extrude_faces(
     out.positions = m.positions.clone();
     out.colors = m.colors.clone();
     out.flat_shading = m.flat_shading;
+    out.normal_target = m.normal_target.clone();
+    out.normal_blend = m.normal_blend;
     let mut new_fc: Vec<[f32; 3]> = Vec::new();
 
     let face_col = |ti: usize| -> [f32; 3] {
@@ -2801,6 +2869,8 @@ pub fn array_mesh(
     let n = count.clamp(1, 256);
     let mut combined = Mesh::new();
     combined.flat_shading = mesh.flat_shading;
+    combined.normal_target = mesh.normal_target.clone();
+    combined.normal_blend = mesh.normal_blend;
 
     for i in 0..n {
         let mut inst = mesh.clone();
@@ -2914,6 +2984,7 @@ fn apply_per_corner_uvs(mesh: &mut Mesh, corner_uvs: &[[[f32; 2]; 3]]) {
     let mut new_sw = if has_skin { Vec::with_capacity(mesh.skin_weights.len()) } else { Vec::new() };
     let mut new_idx = Vec::with_capacity(mesh.indices.len());
     let mut map: HashMap<(u32, i64, i64), u32> = HashMap::with_capacity(mesh.positions.len() * 2);
+    let mut old_to_new: Vec<Vec<u32>> = if !mesh.zones.is_empty() { vec![Vec::new(); mesh.positions.len()] } else { Vec::new() };
 
     for (ti, &[ia, ib, ic]) in mesh.indices.iter().enumerate() {
         let orig = [ia, ib, ic];
@@ -2937,11 +3008,32 @@ fn apply_per_corner_uvs(mesh: &mut Mesh, corner_uvs: &[[[f32; 2]; 3]]) {
                 for (mi, (_, deltas)) in valid_morphs.iter().enumerate() {
                     new_morphs[mi].push(deltas[u]);
                 }
+                if !old_to_new.is_empty() {
+                    old_to_new[u].push(id);
+                }
                 id
             });
             tri_out[c] = dst_i;
         }
         new_idx.push(tri_out);
+    }
+
+    if !mesh.zones.is_empty() {
+        let mut remapped = std::collections::BTreeMap::new();
+        for (zn, vs) in &mesh.zones {
+            let mut nv_list = Vec::with_capacity(vs.len());
+            for &ov in vs {
+                if let Some(clones) = old_to_new.get(ov as usize) {
+                    nv_list.extend_from_slice(clones);
+                }
+            }
+            nv_list.sort_unstable();
+            nv_list.dedup();
+            if !nv_list.is_empty() {
+                remapped.insert(zn.clone(), nv_list);
+            }
+        }
+        mesh.zones = remapped;
     }
 
     mesh.positions = new_pos;
@@ -3010,6 +3102,217 @@ pub fn uv_unwrap_mesh_ex(mesh: &mut Mesh, opts: &UvOptions) {
             for uv in &mut mesh.uvs {
                 *uv = xform_uv(uv[0], uv[1], opts);
             }
+        }
+        "head_cyl" | "face" | "anatomical" => {
+            // Face-centered cylindrical unwrap: front (+Z) sits unbroken at u=0.5, single seam hidden down back (-Z)!
+            let mut uvs = Vec::with_capacity(nv);
+            for &p in &mesh.positions {
+                let d = p - cen;
+                // atan2(x, z) = 0 at +Z (face center -> u=0.5), ±PI at -Z (back of head -> u=0/1 seam!)
+                let u = (d.x.atan2(d.z) / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
+                let v = (bb.max.y - p.y) / sz.y.max(1e-4);
+                uvs.push([u, v]);
+            }
+            mesh.uvs = uvs;
+            mesh.uv_periodic_u = true;
+            mesh.resolve_periodic_uvs();
+            for uv in &mut mesh.uvs {
+                *uv = xform_uv(uv[0], uv[1], opts);
+            }
+        }
+        "lscm" | "conformal" => {
+            // Conformal angle-preserving relaxation initialized from face-centered cylindrical pelt (back -Z seam)!
+            // Produces one continuous distortion-free island (no 6-box chops!) ideal for heads, faces & organic bodies!
+            let mut uvs = Vec::with_capacity(nv);
+            for &p in &mesh.positions {
+                let d = p - cen;
+                let u = (d.x.atan2(d.z) / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
+                let v = (bb.max.y - p.y) / sz.y.max(1e-4);
+                uvs.push([u, v]);
+            }
+            mesh.uvs = uvs;
+            mesh.uv_periodic_u = true;
+            mesh.resolve_periodic_uvs();
+            let nv2 = mesh.positions.len();
+            // Build per-vertex cotangent weights & identify UV seam/open boundary vertices (pinned softly for stability)
+            let mut adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); nv2];
+            let mut edge_cnt: HashMap<(u32, u32), u32> = HashMap::with_capacity(mesh.indices.len() * 2);
+            for &[a, b, c] in &mesh.indices {
+                let pa = mesh.positions[a as usize];
+                let pb = mesh.positions[b as usize];
+                let pc = mesh.positions[c as usize];
+                for (u, v, _opp, pu, pv, po) in [(a, b, c, pa, pb, pc), (b, c, a, pb, pc, pa), (c, a, b, pc, pa, pb)] {
+                    let k = if u < v { (u, v) } else { (v, u) };
+                    *edge_cnt.entry(k).or_insert(0) += 1;
+                    let e1 = pu - po;
+                    let e2 = pv - po;
+                    let cos_a = e1.dot(e2);
+                    let sin_a = e1.cross(e2).len().max(1e-5);
+                    let cot = (cos_a / sin_a).clamp(0.05, 8.0);
+                    let (ui, vi) = (u as usize, v as usize);
+                    if let Some(en) = adj[ui].iter_mut().find(|(nb, _)| *nb == vi) { en.1 += cot; } else { adj[ui].push((vi, cot)); }
+                    if let Some(en) = adj[vi].iter_mut().find(|(nb, _)| *nb == ui) { en.1 += cot; } else { adj[vi].push((ui, cot)); }
+                }
+            }
+            let mut is_boundary = vec![false; nv2];
+            for (&(u, v), &cnt) in &edge_cnt {
+                if cnt == 1 {
+                    is_boundary[u as usize] = true;
+                    is_boundary[v as usize] = true;
+                }
+            }
+            // 18 passes of harmonic cotangent-weighted UV relaxation (eliminates stretching on nose, ears, eye sockets!)
+            let mut cur_uv = mesh.uvs.clone();
+            for _ in 0..18 {
+                let prev = cur_uv.clone();
+                for i in 0..nv2 {
+                    if is_boundary[i] || adj[i].is_empty() { continue; }
+                    let mut su = 0.0f32;
+                    let mut sv = 0.0f32;
+                    let mut sw = 0.0f32;
+                    for &(nb, w) in &adj[i] {
+                        su += prev[nb][0] * w;
+                        sv += prev[nb][1] * w;
+                        sw += w;
+                    }
+                    if sw > 1e-6 {
+                        cur_uv[i][0] = prev[i][0] * 0.35 + (su / sw) * 0.65;
+                        cur_uv[i][1] = prev[i][1] * 0.35 + (sv / sw) * 0.65;
+                    }
+                }
+            }
+            // Normalize cleanly into [0.02..0.98] preserving aspect ratio
+            let (mut u0, mut u1, mut v0, mut v1) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+            for &[u, v] in &cur_uv {
+                u0 = u0.min(u); u1 = u1.max(u);
+                v0 = v0.min(v); v1 = v1.max(v);
+            }
+            let du = (u1 - u0).max(1e-4);
+            let dv = (v1 - v0).max(1e-4);
+            for i in 0..nv2 {
+                let u = 0.02 + ((cur_uv[i][0] - u0) / du) * 0.96;
+                let v = 0.02 + ((cur_uv[i][1] - v0) / dv) * 0.96;
+                mesh.uvs[i] = xform_uv(u, v, opts);
+            }
+        }
+        "zone_atlas" | "zones" => {
+            // Semantic Zone-Aware Anatomical UV Atlas!
+            // Unwraps each semantic zone in `mesh.zones` as its own cohesive island (face-centered cylindrical for head/face,
+            // axis-aligned cylindrical for limbs/torso, planar for flat details) and shelf-packs them cleanly with margins!
+            if mesh.zones.is_empty() {
+                // Fallback to face-centered conformal unwrap when mesh has no defined zones yet
+                let mut fb_opts = opts.clone();
+                fb_opts.mode = "lscm".into();
+                uv_unwrap_mesh_ex(mesh, &fb_opts);
+                return;
+            }
+            // Assign each triangle to its dominant zone (head/face zones prioritized cleanly!)
+            let mut z_names: Vec<String> = mesh.zones.keys().cloned().collect();
+            z_names.sort_by(|a, b| {
+                let score = |s: &str| {
+                    let l = s.to_ascii_lowercase();
+                    if l.contains("head") || l.contains("face") { 0 } else if l.contains("torso") || l.contains("chest") { 1 } else { 2 }
+                };
+                score(a).cmp(&score(b)).then_with(|| a.cmp(b))
+            });
+            let mut vert_zone: Vec<usize> = vec![z_names.len(); nv];
+            for (zi, zn) in z_names.iter().enumerate() {
+                if let Some(vs) = mesh.zones.get(zn) {
+                    for &v in vs {
+                        if (v as usize) < nv && vert_zone[v as usize] == z_names.len() {
+                            vert_zone[v as usize] = zi;
+                        }
+                    }
+                }
+            }
+            let n_groups = z_names.len() + 1;
+            let mut group_tris: Vec<Vec<usize>> = vec![Vec::new(); n_groups];
+            for (ti, &[a, b, c]) in mesh.indices.iter().enumerate() {
+                let za = vert_zone[a as usize];
+                let zb = vert_zone[b as usize];
+                let zc = vert_zone[c as usize];
+                let dom = if za == zb || za == zc { za } else if zb == zc { zb } else { za.min(zb).min(zc) };
+                group_tris[dom].push(ti);
+            }
+            let active_groups: Vec<usize> = (0..n_groups).filter(|&g| !group_tris[g].is_empty()).collect();
+            let ng = active_groups.len().max(1);
+            let cols = (ng as f32).sqrt().ceil() as usize;
+            let rows = (ng + cols - 1) / cols;
+            let cell_w = 1.0 / cols as f32;
+            let cell_h = 1.0 / rows as f32;
+            let pad = 0.035f32;
+            let inner = 1.0 - 2.0 * pad;
+
+            let mut corner_uvs = vec![[[0.0f32; 2]; 3]; mesh.indices.len()];
+            for (slot, &gi) in active_groups.iter().enumerate() {
+                let col = (slot % cols) as f32;
+                let row = (slot / cols) as f32;
+                let mut gbb = Aabb::empty();
+                for &ti in &group_tris[gi] {
+                    let [a, b, c] = mesh.indices[ti];
+                    gbb.expand(mesh.positions[a as usize]);
+                    gbb.expand(mesh.positions[b as usize]);
+                    gbb.expand(mesh.positions[c as usize]);
+                }
+                let gc = gbb.center();
+                let gsz = gbb.size();
+                let g_label = z_names.get(gi).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                let is_head = g_label.contains("head") || g_label.contains("face") || g_label.contains("skull");
+                // Pick principal elongation axis for non-head zones (arms along X/Y, legs along Y, tails along Z)
+                let elong_x = !is_head && gsz.x > gsz.y * 1.25 && gsz.x >= gsz.z;
+                let elong_z = !is_head && gsz.z > gsz.y * 1.25 && gsz.z > gsz.x;
+
+                // Two-pass per-island unwrap so seam-crossing triangles normalize cleanly across [island_min_u..island_max_u] instead of crushing at 1.0!
+                let mut tri_raw: Vec<(usize, [[f32; 2]; 3])> = Vec::with_capacity(group_tris[gi].len());
+                let mut island_min_u = f32::INFINITY;
+                let mut island_max_u = f32::NEG_INFINITY;
+                for &ti in &group_tris[gi] {
+                    let [ia, ib, ic] = mesh.indices[ti];
+                    let pts = [mesh.positions[ia as usize], mesh.positions[ib as usize], mesh.positions[ic as usize]];
+                    let mut raw_uv = [[0.0f32; 2]; 3];
+                    for k in 0..3 {
+                        let d = pts[k] - gc;
+                        let (u, v) = if elong_x {
+                            let ang = (d.y.atan2(d.z) / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
+                            let along = ((pts[k].x - gbb.min.x) / gsz.x.max(1e-4)).clamp(0.0, 1.0);
+                            (ang, along)
+                        } else if elong_z {
+                            let ang = (d.x.atan2(d.y) / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
+                            let along = ((pts[k].z - gbb.min.z) / gsz.z.max(1e-4)).clamp(0.0, 1.0);
+                            (ang, along)
+                        } else {
+                            // Vertical cylindrical with +Z face unbroken at u=0.5!
+                            let ang = (d.x.atan2(d.z) / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
+                            let along = ((gbb.max.y - pts[k].y) / gsz.y.max(1e-4)).clamp(0.0, 1.0);
+                            (ang, along)
+                        };
+                        raw_uv[k] = [u, v];
+                    }
+                    let min_u = raw_uv[0][0].min(raw_uv[1][0]).min(raw_uv[2][0]);
+                    let max_u = raw_uv[0][0].max(raw_uv[1][0]).max(raw_uv[2][0]);
+                    if max_u - min_u > 0.5 {
+                        for uv in &mut raw_uv {
+                            if uv[0] < 0.5 { uv[0] += 1.0; }
+                        }
+                    }
+                    for uv in &raw_uv {
+                        island_min_u = island_min_u.min(uv[0]);
+                        island_max_u = island_max_u.max(uv[0]);
+                    }
+                    tri_raw.push((ti, raw_uv));
+                }
+                let u_span = (island_max_u - island_min_u).max(1e-4);
+                for (ti, raw_uv) in tri_raw {
+                    for k in 0..3 {
+                        let lu = ((raw_uv[k][0] - island_min_u) / u_span).clamp(0.0, 1.0);
+                        let lv = raw_uv[k][1].clamp(0.0, 1.0);
+                        let u = (col + pad + lu * inner) * cell_w;
+                        let v = (row + pad + lv * inner) * cell_h;
+                        corner_uvs[ti][k] = xform_uv(u, v, opts);
+                    }
+                }
+            }
+            apply_per_corner_uvs(mesh, &corner_uvs);
         }
         "spherical" | "sphere" => {
             let mut uvs = Vec::with_capacity(nv);

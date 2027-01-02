@@ -232,6 +232,17 @@ pub fn parse_color_str(raw: &str) -> Option<[f32; 4]> {
             ]);
         }
     }
+    // Support standard CSS & Karv English color names in 2D textures too!
+    match lower.as_str() {
+        "white" => return Some([1.0, 1.0, 1.0, 1.0]),
+        "black" => return Some([0.0, 0.0, 0.0, 1.0]),
+        _ => {}
+    }
+    if !lower.starts_with("rgb") && !lower.starts_with("hsl") {
+        if let Ok([r, g, b]) = crate::math::parse_color_strict(&lower) {
+            return Some([r, g, b, 1.0]);
+        }
+    }
     None
 }
 
@@ -857,7 +868,7 @@ impl EvalVal {
 
 #[derive(Clone, Copy, Debug)]
 enum VarId {
-    U, V, X, Y, W, H, R, G, B, A, Height, Rough, Metallic, Ao, Curv, GradY, Pi, Tau,
+    U, V, X, Y, W, H, R, G, B, A, Height, Rough, Metallic, Ao, Curv, GradY, Thick, ZoneMask, Pi, Tau,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -877,6 +888,7 @@ enum Expr {
     Num(f32),
     Col([f32; 4]),
     Var(VarId),
+    Zone(String),
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
@@ -889,6 +901,7 @@ enum Tok {
     Num(f32),
     Col([f32; 4]),
     Ident(String),
+    Str(String),
     LParen, RParen, Comma, Question, Colon,
     Plus, Minus, Star, Slash, Percent, Caret, Bang,
     EqEq, Ne, Lt, Le, Gt, Ge, AndAnd, OrOr,
@@ -909,6 +922,21 @@ fn tokenize_expr(src: &str) -> Result<Vec<Tok>, String> {
         }
         if b[i].is_ascii_whitespace() {
             i += 1;
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let quote = b[i];
+            i += 1;
+            let start = i;
+            while i < n && b[i] != quote {
+                i += 1;
+            }
+            if i >= n {
+                return Err("unterminated string literal in tex_expr".into());
+            }
+            let s = std::str::from_utf8(&b[start..i]).unwrap_or("").to_string();
+            i += 1;
+            toks.push(Tok::Str(s));
             continue;
         }
         if b[i] == b'#' {
@@ -944,15 +972,14 @@ fn tokenize_expr(src: &str) -> Result<Vec<Tok>, String> {
             toks.push(Tok::Ident(src[start..i].to_ascii_lowercase()));
             continue;
         }
-        let two = if i + 1 < n { &src[i..i + 2] } else { "" };
-        match two {
-            "==" => { toks.push(Tok::EqEq); i += 2; continue; }
-            "!=" => { toks.push(Tok::Ne); i += 2; continue; }
-            "<=" => { toks.push(Tok::Le); i += 2; continue; }
-            ">=" => { toks.push(Tok::Ge); i += 2; continue; }
-            "&&" => { toks.push(Tok::AndAnd); i += 2; continue; }
-            "||" => { toks.push(Tok::OrOr); i += 2; continue; }
-            "**" => { toks.push(Tok::Caret); i += 2; continue; }
+        match b.get(i..i + 2) {
+            Some(b"==") => { toks.push(Tok::EqEq); i += 2; continue; }
+            Some(b"!=") => { toks.push(Tok::Ne); i += 2; continue; }
+            Some(b"<=") => { toks.push(Tok::Le); i += 2; continue; }
+            Some(b">=") => { toks.push(Tok::Ge); i += 2; continue; }
+            Some(b"&&") => { toks.push(Tok::AndAnd); i += 2; continue; }
+            Some(b"||") => { toks.push(Tok::OrOr); i += 2; continue; }
+            Some(b"**") => { toks.push(Tok::Caret); i += 2; continue; }
             _ => {}
         }
         let tok = match b[i] {
@@ -970,7 +997,10 @@ fn tokenize_expr(src: &str) -> Result<Vec<Tok>, String> {
             b'!' => Tok::Bang,
             b'<' => Tok::Lt,
             b'>' => Tok::Gt,
-            c => return Err(format!("unexpected character '{}' in tex_expr", c as char)),
+            _ => {
+                let ch = src[i..].chars().next().unwrap_or('?');
+                return Err(format!("unexpected character '{ch}' in tex_expr"));
+            }
         };
         toks.push(tok);
         i += 1;
@@ -1123,6 +1153,17 @@ impl ExprParser {
             Tok::Ident(name) => {
                 if *self.peek() == Tok::LParen {
                     self.next();
+                    if name == "zone" {
+                        let zname = match self.next() {
+                            Tok::Str(s) | Tok::Ident(s) => s,
+                            other => return Err(format!("zone(...) expects a zone name string, got {:?}", other)),
+                        };
+                        if *self.peek() != Tok::RParen {
+                            return Err("missing ')' after zone(...)".into());
+                        }
+                        self.next();
+                        return Ok(Expr::Zone(zname));
+                    }
                     let mut args = Vec::new();
                     if *self.peek() != Tok::RParen {
                         loop {
@@ -1194,6 +1235,8 @@ impl ExprParser {
                         "ao" => VarId::Ao,
                         "curv" | "curvature" => VarId::Curv,
                         "grad_y" | "world_y" => VarId::GradY,
+                        "thick" | "thickness" => VarId::Thick,
+                        "zmask" | "zone_mask" => VarId::ZoneMask,
                         "pi" => VarId::Pi,
                         "tau" => VarId::Tau,
                         _ => return Err(format!("unknown variable '{name}' in tex_expr")),
@@ -1235,16 +1278,22 @@ fn sanitize_val(v: EvalVal) -> EvalVal {
 }
 
 #[derive(Clone, Copy)]
-struct PixelEnv {
+struct PixelEnv<'a> {
     u: f32, v: f32, x: f32, y: f32, w: f32, h: f32,
     r: f32, g: f32, b: f32, a: f32,
     height: f32, rough: f32, metallic: f32, ao: f32, curv: f32, grad_y: f32,
+    thick: f32, zmask: f32,
+    px_idx: usize,
+    zone_masks: &'a std::collections::BTreeMap<String, Vec<f32>>,
 }
 
-fn eval_expr(e: &Expr, env: &PixelEnv) -> EvalVal {
+fn eval_expr(e: &Expr, env: &PixelEnv<'_>) -> EvalVal {
     match e {
         Expr::Num(v) => EvalVal::Scalar(*v),
         Expr::Col(c) => EvalVal::Vec4(*c),
+        Expr::Zone(zn) => EvalVal::Scalar(
+            env.zone_masks.get(zn).and_then(|buf| buf.get(env.px_idx).copied()).unwrap_or(0.0)
+        ),
         Expr::Var(id) => EvalVal::Scalar(match id {
             VarId::U => env.u,
             VarId::V => env.v,
@@ -1262,6 +1311,8 @@ fn eval_expr(e: &Expr, env: &PixelEnv) -> EvalVal {
             VarId::Ao => env.ao,
             VarId::Curv => env.curv,
             VarId::GradY => env.grad_y,
+            VarId::Thick => env.thick,
+            VarId::ZoneMask => env.zmask,
             VarId::Pi => std::f32::consts::PI,
             VarId::Tau => std::f32::consts::TAU,
         }),
@@ -1449,7 +1500,7 @@ fn expr_writes_alpha(e: &Expr) -> bool {
         Expr::Neg(x) | Expr::Not(x) => expr_writes_alpha(x),
         Expr::Bin(_, a, b) => expr_writes_alpha(a) || expr_writes_alpha(b),
         Expr::Ternary(c, t, f) => expr_writes_alpha(c) || expr_writes_alpha(t) || expr_writes_alpha(f),
-        Expr::Num(_) | Expr::Var(_) => false,
+        Expr::Num(_) | Expr::Var(_) | Expr::Zone(_) => false,
     }
 }
 
@@ -1543,6 +1594,8 @@ pub struct TexCanvas {
     transform_stack: Vec<Transform>,
     clip_stack: Vec<Mask>,
     pub dirty: bool,
+    pub bake_gen: u64,
+    pub registered_gen: u64,
     pub has_external_normal: bool,
     pub normal_strength: f32,
     pub normal_format: NormalFormat,
@@ -1567,6 +1620,12 @@ pub struct TexCanvas {
     pub mesh_curvature: Vec<f32>,
     /// Optional 3D mesh-baked vertical height gradient (`0.0` = bottom of bbox, `1.0` = top of bbox).
     pub mesh_grad_y: Vec<f32>,
+    /// Optional 3D mesh-baked raytraced thickness map (`0.0` = thin ears/nostrils/leaves, `1.0` = thick core) for SSS!
+    pub mesh_thickness: Vec<f32>,
+    /// Named UV-space semantic zone masks baked via `tex_zone_mask` (accessible in `tex_expr` via `zone("name")` or `zmask`!).
+    pub zone_masks: std::collections::BTreeMap<String, Vec<f32>>,
+    /// Most recently baked zone mask name (exposed as `zmask` / `zone_mask` in `tex_expr`).
+    pub active_zone_mask: String,
     pub has_mesh_bake: bool,
 }
 
@@ -1660,7 +1719,12 @@ impl DrawStyle {
         let height = if let Some(hg) = cmd.get("height_grad").filter(|v| !v.is_null()) {
             parse_scalar_grad(hg)
         } else {
-            cmd.get("height").and_then(|v| v.as_f64()).map(|v| ScalarFill::Const((v as f32).clamp(0.0, 1.0)))
+            cmd.get("pbr_height")
+                .filter(|v| !v.is_null())
+                .or_else(|| cmd.get("elevation").filter(|v| !v.is_null()))
+                .or_else(|| cmd.get("height"))
+                .and_then(|v| v.as_f64())
+                .map(|v| ScalarFill::Const((v as f32).clamp(0.0, 1.0)))
         };
         let height_blend = cmd.get("height_blend").and_then(|v| v.as_str()).map(ScalarBlend::from_str);
         let height_alpha = cmd.get("height_alpha").and_then(|v| v.as_f64()).unwrap_or(alpha as f64) as f32;
@@ -2095,6 +2159,8 @@ impl TexCanvas {
             transform_stack: vec![Transform::identity()],
             clip_stack: Vec::new(),
             dirty: true,
+            bake_gen: 0,
+            registered_gen: 0,
             has_external_normal: false,
             normal_strength: 2.5,
             normal_format: NormalFormat::OpenGL,
@@ -2117,6 +2183,9 @@ impl TexCanvas {
             seam_error_height: 0.0,
             mesh_curvature: vec![0.5; n],
             mesh_grad_y: vec![0.5; n],
+            mesh_thickness: vec![0.5; n],
+            zone_masks: std::collections::BTreeMap::new(),
+            active_zone_mask: String::new(),
             has_mesh_bake: false,
         })
     }
@@ -2141,91 +2210,106 @@ impl TexCanvas {
             return Err("image buffer too small".into());
         }
         let ch = channel.trim().to_ascii_lowercase();
-        let layer = self.active_layer_mut();
-        match ch.as_str() {
-            "albedo" | "color" | "base_color" | "" => {
-                let dst = layer.albedo.data_mut();
-                for i in 0..(w * h) {
-                    let o = i * 4;
-                    let r = resized[o] as f32 / 255.0;
-                    let g = resized[o + 1] as f32 / 255.0;
-                    let b = resized[o + 2] as f32 / 255.0;
-                    let a = resized[o + 3] as f32 / 255.0;
-                    let pm = to_premul_u8(r, g, b, a);
-                    dst[o] = pm.red();
-                    dst[o + 1] = pm.green();
-                    dst[o + 2] = pm.blue();
-                    dst[o + 3] = pm.alpha();
-                }
+        let mut saw_alpha = false;
+        let mut saw_emissive = false;
+        let mut clear_ext_normal = false;
+        if ch == "normal" {
+            let mut nrm = resized;
+            let mut xyz = vec![[0.0f32, 0.0, 1.0]; w * h];
+            let y_sign = match self.normal_format {
+                NormalFormat::OpenGL => -1.0f32,
+                NormalFormat::DirectX => 1.0f32,
+            };
+            for i in 0..(w * h) {
+                let o = i * 4;
+                nrm[o + 3] = 255;
+                let nx = nrm[o] as f32 / 127.5 - 1.0;
+                let ny = nrm[o + 1] as f32 / 127.5 - 1.0;
+                let nz = (nrm[o + 2] as f32 / 127.5 - 1.0).max(0.05);
+                let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                xyz[i] = [nx * inv, ny * y_sign * inv, nz * inv];
             }
-            "height" | "bump" => {
-                for i in 0..(w * h) {
-                    let o = i * 4;
-                    layer.height[i] = (0.2126 * resized[o] as f32 + 0.7152 * resized[o + 1] as f32 + 0.0722 * resized[o + 2] as f32) / 255.0;
-                    layer.h_mask[i] = 1.0;
-                }
-                self.has_external_normal = false;
-            }
-            "rough" | "roughness" => {
-                for i in 0..(w * h) {
-                    layer.rough[i] = resized[i * 4 + 1] as f32 / 255.0;
-                    layer.r_mask[i] = 1.0;
-                }
-            }
-            "metallic" | "metal" => {
-                for i in 0..(w * h) {
-                    layer.metallic[i] = resized[i * 4 + 2] as f32 / 255.0;
-                    layer.m_mask[i] = 1.0;
-                }
-            }
-            "orm" | "mr" | "metallic_roughness" => {
-                for i in 0..(w * h) {
-                    let o = i * 4;
-                    layer.ao[i] = resized[o] as f32 / 255.0;
-                    layer.rough[i] = resized[o + 1] as f32 / 255.0;
-                    layer.metallic[i] = resized[o + 2] as f32 / 255.0;
-                    layer.ao_mask[i] = 1.0;
-                    layer.r_mask[i] = 1.0;
-                    layer.m_mask[i] = 1.0;
-                }
-            }
-            "ao" => {
-                for i in 0..(w * h) {
-                    layer.ao[i] = resized[i * 4] as f32 / 255.0;
-                    layer.ao_mask[i] = 1.0;
-                }
-            }
-            "emissive" => {
-                for i in 0..(w * h) {
-                    let o = i * 4;
-                    layer.emissive[i] = [resized[o] as f32 / 255.0, resized[o + 1] as f32 / 255.0, resized[o + 2] as f32 / 255.0];
-                    layer.e_mask[i] = 1.0;
-                }
-            }
-            "normal" => {
-                let mut nrm = resized;
-                let mut xyz = vec![[0.0f32, 0.0, 1.0]; w * h];
-                let y_sign = match self.normal_format {
-                    NormalFormat::OpenGL => -1.0f32,
-                    NormalFormat::DirectX => 1.0f32,
-                };
-                for i in 0..(w * h) {
-                    let o = i * 4;
-                    nrm[o + 3] = 255;
-                    let nx = nrm[o] as f32 / 127.5 - 1.0;
-                    let ny = nrm[o + 1] as f32 / 127.5 - 1.0;
-                    let nz = (nrm[o + 2] as f32 / 127.5 - 1.0).max(0.05);
-                    let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-                    xyz[i] = [nx * inv, ny * y_sign * inv, nz * inv];
-                }
-                self.baked_normal = nrm;
-                self.baked_normal_xyz = xyz;
-                self.has_external_normal = true;
-                self.dirty = true;
-                return Ok(());
-            }
-            other => return Err(format!("unknown texture channel '{other}'")),
+            self.baked_normal = nrm;
+            self.baked_normal_xyz = xyz;
+            self.has_external_normal = true;
+            self.dirty = true;
+            return Ok(());
         }
+        {
+            let layer = self.active_layer_mut();
+            match ch.as_str() {
+                "albedo" | "color" | "base_color" | "" => {
+                    let dst = layer.albedo.data_mut();
+                    for i in 0..(w * h) {
+                        let o = i * 4;
+                        let r = resized[o] as f32 / 255.0;
+                        let g = resized[o + 1] as f32 / 255.0;
+                        let b = resized[o + 2] as f32 / 255.0;
+                        let a = resized[o + 3] as f32 / 255.0;
+                        if resized[o + 3] < 254 { saw_alpha = true; }
+                        let pm = to_premul_u8(r, g, b, a);
+                        dst[o] = pm.red();
+                        dst[o + 1] = pm.green();
+                        dst[o + 2] = pm.blue();
+                        dst[o + 3] = pm.alpha();
+                    }
+                }
+                "height" | "bump" => {
+                    for i in 0..(w * h) {
+                        let o = i * 4;
+                        layer.height[i] = (0.2126 * resized[o] as f32 + 0.7152 * resized[o + 1] as f32 + 0.0722 * resized[o + 2] as f32) / 255.0;
+                        layer.h_mask[i] = 1.0;
+                    }
+                    clear_ext_normal = true;
+                }
+                "rough" | "roughness" => {
+                    for i in 0..(w * h) {
+                        layer.rough[i] = resized[i * 4 + 1] as f32 / 255.0;
+                        layer.r_mask[i] = 1.0;
+                    }
+                }
+                "metallic" | "metal" => {
+                    for i in 0..(w * h) {
+                        layer.metallic[i] = resized[i * 4 + 2] as f32 / 255.0;
+                        layer.m_mask[i] = 1.0;
+                    }
+                }
+                "orm" | "mr" | "metallic_roughness" => {
+                    // glTF metallicRoughness maps leave R=0 when occlusion isn't packed; default all-zero R to AO=1.0!
+                    let r_all_zero = (0..(w * h)).all(|i| resized[i * 4] == 0);
+                    for i in 0..(w * h) {
+                        let o = i * 4;
+                        layer.ao[i] = if r_all_zero { 1.0 } else { resized[o] as f32 / 255.0 };
+                        layer.rough[i] = resized[o + 1] as f32 / 255.0;
+                        layer.metallic[i] = resized[o + 2] as f32 / 255.0;
+                        layer.ao_mask[i] = 1.0;
+                        layer.r_mask[i] = 1.0;
+                        layer.m_mask[i] = 1.0;
+                    }
+                }
+                "ao" => {
+                    for i in 0..(w * h) {
+                        layer.ao[i] = resized[i * 4] as f32 / 255.0;
+                        layer.ao_mask[i] = 1.0;
+                    }
+                }
+                "emissive" => {
+                    for i in 0..(w * h) {
+                        let o = i * 4;
+                        let er = resized[o] as f32 / 255.0;
+                        let eg = resized[o + 1] as f32 / 255.0;
+                        let eb = resized[o + 2] as f32 / 255.0;
+                        if er > 1e-3 || eg > 1e-3 || eb > 1e-3 { saw_emissive = true; }
+                        layer.emissive[i] = [er, eg, eb];
+                        layer.e_mask[i] = 1.0;
+                    }
+                }
+                other => return Err(format!("unknown texture channel '{other}'")),
+            }
+        }
+        if saw_alpha { self.has_alpha = true; }
+        if saw_emissive { self.has_emissive = true; }
+        if clear_ext_normal { self.has_external_normal = false; }
         self.dirty = true;
         Ok(())
     }
@@ -3192,6 +3276,9 @@ impl TexCanvas {
         let alpha_c = alpha.clamp(0.0, 1.0);
         let curv_ref: &[f32] = &self.mesh_curvature;
         let grad_ref: &[f32] = &self.mesh_grad_y;
+        let thick_ref: &[f32] = &self.mesh_thickness;
+        let zmask_ref: Option<&[f32]> = self.zone_masks.get(&self.active_zone_mask).map(|v| v.as_slice());
+        let zone_masks_ref = &self.zone_masks;
         let dst = if let Some(top) = self.layer_stack.last_mut() { top } else { &mut self.base };
         let threads = tex_threads(wu, hu);
         let rows_per = (hu + threads - 1) / threads;
@@ -3278,6 +3365,10 @@ impl TexCanvas {
                                 ao: ao_b[li],
                                 curv: curv_ref.get(g_row + px).copied().unwrap_or(0.5),
                                 grad_y: grad_ref.get(g_row + px).copied().unwrap_or(0.5),
+                                thick: thick_ref.get(g_row + px).copied().unwrap_or(0.5),
+                                zmask: zmask_ref.and_then(|z| z.get(g_row + px).copied()).unwrap_or(0.0),
+                                px_idx: g_row + px,
+                                zone_masks: zone_masks_ref,
                             };
                             let res = eval_expr(ast_ref, &env);
                             match ch_str {
@@ -4079,6 +4170,7 @@ impl TexCanvas {
         self.seam_error_albedo = s_alb / denom;
         self.seam_error_height = s_h / denom;
         self.dirty = false;
+        self.bake_gen = self.bake_gen.wrapping_add(1).max(1);
     }
 
     pub fn rebake_preserving_params(&mut self, normal_strength: f32, normal_format: NormalFormat) {
@@ -4102,8 +4194,23 @@ impl TexCanvas {
 
     /// Register baked maps into `SceneData.textures` so 3D parts & `.glb` export use them directly.
     /// Always stores OpenGL normal convention in `SceneData.textures` (required by glTF 2.0 & Karv!).
+    /// Skips redundant PNG + Base64 re-encoding when the canvas has not changed since last registration.
     pub fn register_into_scene(&mut self, scene: &mut SceneData) -> Result<(String, String, String, Option<String>), String> {
         self.ensure_baked();
+        let k_alb = format!("tex:{}:albedo", self.name);
+        let k_nrm = format!("tex:{}:normal", self.name);
+        let k_orm = format!("tex:{}:orm", self.name);
+        let k_em_key = format!("tex:{}:emissive", self.name);
+        let already_synced = self.registered_gen == self.bake_gen
+            && self.bake_gen > 0
+            && scene.textures.contains_key(&k_alb)
+            && scene.textures.contains_key(&k_nrm)
+            && scene.textures.contains_key(&k_orm)
+            && (!self.has_emissive || scene.textures.contains_key(&k_em_key));
+        if already_synced {
+            let k_em = if self.has_emissive { Some(k_em_key) } else { None };
+            return Ok((k_alb, k_nrm, k_orm, k_em));
+        }
         let make_emb = |w: u32, h: u32, rgba: &[u8]| -> Result<EmbeddedTexture, String> {
             let png = encode_png_bytes(w, h, rgba)?;
             Ok(EmbeddedTexture {
@@ -4114,9 +4221,6 @@ impl TexCanvas {
                 rgba: Arc::new(rgba.to_vec()),
             })
         };
-        let k_alb = format!("tex:{}:albedo", self.name);
-        let k_nrm = format!("tex:{}:normal", self.name);
-        let k_orm = format!("tex:{}:orm", self.name);
         scene.textures.insert(k_alb.clone(), make_emb(self.width, self.height, &self.baked_albedo)?);
         let nrm_gl = if self.normal_format == NormalFormat::DirectX {
             flip_normal_y(&self.baked_normal)
@@ -4126,13 +4230,67 @@ impl TexCanvas {
         scene.textures.insert(k_nrm.clone(), make_emb(self.width, self.height, &nrm_gl)?);
         scene.textures.insert(k_orm.clone(), make_emb(self.width, self.height, &self.baked_orm)?);
         let k_em = if self.has_emissive {
-            let k = format!("tex:{}:emissive", self.name);
-            scene.textures.insert(k.clone(), make_emb(self.width, self.height, &self.baked_emissive)?);
-            Some(k)
+            scene.textures.insert(k_em_key.clone(), make_emb(self.width, self.height, &self.baked_emissive)?);
+            Some(k_em_key)
         } else {
             None
         };
+        self.registered_gen = self.bake_gen;
         Ok((k_alb, k_nrm, k_orm, k_em))
+    }
+
+    /// Hydrate an editable 2D PBR `TexCanvas` from embedded `SceneData.textures` (imported GLB or saved `.karv.json`).
+    pub fn from_scene_textures(
+        name: &str,
+        scene: &SceneData,
+        albedo_key: Option<&str>,
+        normal_key: Option<&str>,
+        mr_key: Option<&str>,
+        emissive_key: Option<&str>,
+        tile: bool,
+    ) -> Result<Self, String> {
+        let mut ref_tex: Option<&EmbeddedTexture> = None;
+        for k in [albedo_key, normal_key, mr_key, emissive_key].into_iter().flatten() {
+            if let Some(t) = scene.textures.get(k) {
+                if !t.rgba.is_empty() && t.width > 0 && t.height > 0 {
+                    ref_tex = Some(t);
+                    break;
+                }
+            }
+        }
+        let first = ref_tex.ok_or_else(|| "no decoded textures found in scene to hydrate canvas".to_string())?;
+        let cw = first.width.clamp(MIN_TEX_SIZE, MAX_TEX_SIZE);
+        let ch = first.height.clamp(MIN_TEX_SIZE, MAX_TEX_SIZE);
+        let mut canvas = Self::new(name, cw, ch, tile, [1.0, 1.0, 1.0, 1.0], 0.5, 0.72, 0.0, [0.0; 3])?;
+        if let Some(k) = albedo_key {
+            if let Some(t) = scene.textures.get(k) {
+                if !t.rgba.is_empty() {
+                    canvas.load_channel_rgba(t.width, t.height, &t.rgba, "albedo")?;
+                }
+            }
+        }
+        if let Some(k) = normal_key {
+            if let Some(t) = scene.textures.get(k) {
+                if !t.rgba.is_empty() {
+                    canvas.load_channel_rgba(t.width, t.height, &t.rgba, "normal")?;
+                }
+            }
+        }
+        if let Some(k) = mr_key {
+            if let Some(t) = scene.textures.get(k) {
+                if !t.rgba.is_empty() {
+                    canvas.load_channel_rgba(t.width, t.height, &t.rgba, "orm")?;
+                }
+            }
+        }
+        if let Some(k) = emissive_key {
+            if let Some(t) = scene.textures.get(k) {
+                if !t.rgba.is_empty() {
+                    canvas.load_channel_rgba(t.width, t.height, &t.rgba, "emissive")?;
+                }
+            }
+        }
+        Ok(canvas)
     }
 
     /// Bake real 3D mesh Ambient Occlusion (raytraced via SAH `SceneBvh`), welded geometric Curvature
@@ -4150,6 +4308,9 @@ impl TexCanvas {
         write_ao: bool,
         curv_to_channel: Option<&str>,
         grad_to_channel: Option<&str>,
+        bake_thickness: bool,
+        thickness_dist_opt: Option<f32>,
+        thickness_to_channel: Option<&str>,
         padding: u32,
         curvature_contrast: f32,
         seed: u32,
@@ -4165,6 +4326,7 @@ impl TexCanvas {
         };
         if let Some(ch) = curv_to_channel { validate_ch(ch)?; }
         if let Some(ch) = grad_to_channel { validate_ch(ch)?; }
+        if let Some(ch) = thickness_to_channel { validate_ch(ch)?; }
 
         let mut bounds = crate::math::Aabb::empty();
         let mut any_hidden_target = false;
@@ -4193,6 +4355,8 @@ impl TexCanvas {
         let y_min = bounds.min.y;
         let y_span = (bounds.max.y - bounds.min.y).max(1e-4);
         let ao_dist = ao_dist_opt.unwrap_or(diag * 0.28).max(1e-3);
+        let thick_dist = thickness_dist_opt.unwrap_or(diag * 0.22).max(1e-3);
+        let do_thick = bake_thickness || thickness_to_channel.is_some();
         let rays = ao_rays.clamp(4, 128);
         let pad = padding.min(32);
         let c_contrast = curvature_contrast.clamp(0.1, 6.0);
@@ -4405,8 +4569,9 @@ impl TexCanvas {
             return Err("no UV pixels were covered by the target meshes (check UVs with inspect mode='uv')".into());
         }
 
-        // 2) Multi-threaded Raytraced Ambient Occlusion over all covered texels
+        // 2) Multi-threaded Raytraced Ambient Occlusion + Optional Inward Thickness (SSS) over all covered texels
         let mut ao_buf = vec![1.0f32; n_px];
+        let mut thick_buf = vec![1.0f32; n_px];
         let ray_eps = (diag * 0.0006).clamp(1e-5, 0.003);
         let threads = tex_threads(wu, hu);
         let rows_per = (hu + threads - 1) / threads;
@@ -4415,11 +4580,16 @@ impl TexCanvas {
         let pos_ref = &g_pos;
         let gn_ref = &g_gn;
         let sn_ref = &g_sn;
+        let thick_rays = (rays / 2).clamp(4, 32);
 
         std::thread::scope(|sc| {
-            for (bi, ao_band) in ao_buf.chunks_mut(rows_per * wu).enumerate() {
+            let mut ao_it = ao_buf.chunks_mut(rows_per * wu);
+            let mut th_it = thick_buf.chunks_mut(rows_per * wu);
+            let mut bi = 0usize;
+            while let (Some(ao_band), Some(th_band)) = (ao_it.next(), th_it.next()) {
                 let y0 = bi * rows_per;
                 let bh = ao_band.len() / wu;
+                bi += 1;
                 sc.spawn(move || {
                     for ly in 0..bh {
                         let py = y0 + ly;
@@ -4464,6 +4634,32 @@ impl TexCanvas {
                                 }
                             }
                             ao_band[l_row + px] = (1.0 - hits as f32 / rays as f32).clamp(0.0, 1.0);
+
+                            if do_thick {
+                                // Raytrace inward hemisphere (-sn) to measure physical mesh thickness for SSS!
+                                let orig_in = pos_ref[gi] - gn * (ray_eps * 2.5);
+                                let in_n = -sn;
+                                let (it1, it2) = crate::math::basis_from_tangent(in_n);
+                                let mut dist_acc = 0.0f32;
+                                for s in 0..thick_rays {
+                                    let sf = s as f32 + 0.5;
+                                    let u1 = (sh_y + sf * 0.7548776662).fract();
+                                    let u2 = (sh_x + sf * 0.5698402910).fract();
+                                    // Tighter inward cone (65°) focuses on opposing wall rather than grazing edges
+                                    let r_s = (u1 * 0.75).sqrt();
+                                    let phi = std::f32::consts::TAU * u2;
+                                    let lx = r_s * phi.cos();
+                                    let ly_d = r_s * phi.sin();
+                                    let lz = (1.0 - r_s * r_s).max(0.0).sqrt();
+                                    let dir_in = (it1 * lx + it2 * ly_d + in_n * lz).norm_or(-gn);
+                                    if let Some(hit) = bvh_ref.trace(orig_in, dir_in, thick_dist) {
+                                        dist_acc += (hit.dist / thick_dist).clamp(0.0, 1.0);
+                                    } else {
+                                        dist_acc += 1.0;
+                                    }
+                                }
+                                th_band[l_row + px] = (dist_acc / thick_rays as f32).clamp(0.0, 1.0);
+                            }
                         }
                     }
                 });
@@ -4506,6 +4702,7 @@ impl TexCanvas {
                         ao_buf[ni] = ao_buf[idx];
                         curv_buf[ni] = curv_buf[idx];
                         grad_buf[ni] = grad_buf[idx];
+                        if do_thick { thick_buf[ni] = thick_buf[idx]; }
                         queue.push_back(ni);
                     }
                 }
@@ -4515,6 +4712,7 @@ impl TexCanvas {
         // Compute summary statistics over covered texels
         let (mut ao_min, mut ao_max, mut ao_sum) = (1.0f32, 0.0f32, 0.0f64);
         let (mut c_min, mut c_max) = (1.0f32, 0.0f32);
+        let (mut t_min, mut t_max, mut t_sum) = (1.0f32, 0.0f32, 0.0f64);
         for i in 0..n_px {
             if covered[i] {
                 ao_min = ao_min.min(ao_buf[i]);
@@ -4522,13 +4720,22 @@ impl TexCanvas {
                 ao_sum += ao_buf[i] as f64;
                 c_min = c_min.min(curv_buf[i]);
                 c_max = c_max.max(curv_buf[i]);
+                if do_thick {
+                    t_min = t_min.min(thick_buf[i]);
+                    t_max = t_max.max(thick_buf[i]);
+                    t_sum += thick_buf[i] as f64;
+                }
             }
         }
         let ao_mean = (ao_sum / covered_count.max(1) as f64) as f32;
+        let t_mean = (t_sum / covered_count.max(1) as f64) as f32;
 
         // 4) Commit baked maps to TexCanvas
         self.mesh_curvature = curv_buf.clone();
         self.mesh_grad_y = grad_buf.clone();
+        if do_thick {
+            self.mesh_thickness = thick_buf.clone();
+        }
         self.has_mesh_bake = true;
 
         let write_scalar_to = |layer: &mut TexLayer, ch: &str, vals: &[f32]| -> Result<(), String> {
@@ -4551,7 +4758,8 @@ impl TexCanvas {
         };
 
         let wrote_height = curv_to_channel.map(|c| c.trim().eq_ignore_ascii_case("height")).unwrap_or(false)
-            || grad_to_channel.map(|c| c.trim().eq_ignore_ascii_case("height")).unwrap_or(false);
+            || grad_to_channel.map(|c| c.trim().eq_ignore_ascii_case("height")).unwrap_or(false)
+            || thickness_to_channel.map(|c| c.trim().eq_ignore_ascii_case("height")).unwrap_or(false);
         let dst = if let Some(top) = self.layer_stack.last_mut() { top } else { &mut self.base };
         if write_ao {
             write_scalar_to(dst, "ao", &ao_buf)?;
@@ -4561,6 +4769,9 @@ impl TexCanvas {
         }
         if let Some(ch) = grad_to_channel {
             write_scalar_to(dst, ch, &grad_buf)?;
+        }
+        if let Some(ch) = thickness_to_channel {
+            write_scalar_to(dst, ch, &thick_buf)?;
         }
         if wrote_height {
             self.has_external_normal = false;
@@ -4582,8 +4793,12 @@ impl TexCanvas {
             "ao_max": (ao_max * 1000.0).round() / 1000.0,
             "curv_min": (c_min * 1000.0).round() / 1000.0,
             "curv_max": (c_max * 1000.0).round() / 1000.0,
+            "thickness_baked": do_thick,
+            "thickness_min": if do_thick { (t_min * 1000.0).round() / 1000.0 } else { 0.5 },
+            "thickness_mean": if do_thick { (t_mean * 1000.0).round() / 1000.0 } else { 0.5 },
+            "thickness_max": if do_thick { (t_max * 1000.0).round() / 1000.0 } else { 0.5 },
             "padding": pad,
-            "expr_vars": ["ao", "curv", "grad_y"],
+            "expr_vars": ["ao", "curv", "grad_y", "thick", "zmask"],
         });
         if overlap_pct > 15.0 {
             resp["warnings"] = serde_json::json!([format!(
@@ -4616,6 +4831,7 @@ impl TexCanvas {
         project_rough_opt: Option<bool>,
         project_metallic_opt: Option<bool>,
         project_emissive_opt: Option<bool>,
+        mirror_x: bool,
         padding: u32,
     ) -> Result<Value, String> {
         if target_parts.is_empty() {
@@ -4899,54 +5115,69 @@ impl TexCanvas {
                                 let ws = (ww0 + ww1 + ww2).max(1e-6);
                                 let (b0, b1, b2) = (ww0 / ws, ww1 / ws, ww2 / ws);
                                 let wp = pa * b0 + pb * b1 + pc * b2;
-                                let rel = wp - origin;
-                                let du = rel.dot(right) * inv_w + 0.5;
-                                let dv = 0.5 - rel.dot(up) * inv_h;
-                                if du < 0.0 || du > 1.0 || dv < 0.0 || dv > 1.0 {
-                                    continue;
-                                }
-                                // Respect flat_shading & geometric face orientation so side walls of flat meshes never catch corner bleed!
-                                if tri_n.dot(-fwd) <= 1e-4 {
-                                    continue;
-                                }
-                                let wn = if mesh.flat_shading {
-                                    tri_n
+                                // When mirror_x=true, project BOTH the primary frustum AND its X=0 mirrored twin so left+right sides match symmetrically!
+                                let mut proj_passes = [(origin, fwd, right, up); 2];
+                                let n_passes = if mirror_x {
+                                    proj_passes[1] = (
+                                        crate::math::Vec3::new(-origin.x, origin.y, origin.z),
+                                        crate::math::Vec3::new(-fwd.x, fwd.y, fwd.z),
+                                        crate::math::Vec3::new(-right.x, right.y, right.z),
+                                        crate::math::Vec3::new(-up.x, up.y, up.z),
+                                    );
+                                    2
                                 } else {
-                                    (na * b0 + nb * b1 + nc * b2).norm_or(tri_n)
+                                    1
                                 };
-                                let facing = wn.dot(-fwd);
-                                if facing <= cos_min {
-                                    continue;
-                                }
-                                // 3D BVH occlusion test toward projector (-fwd): blocks projection onto hidden inner walls / rear layers!
-                                if bvh.occluded(wp + tri_n * ray_eps, -fwd, occ_dist) {
-                                    continue;
-                                }
-                                let angle_w = if cos_full > cos_min + 1e-5 {
-                                    let t = ((facing - cos_min) / (cos_full - cos_min)).clamp(0.0, 1.0);
-                                    t * t * (3.0 - 2.0 * t)
-                                } else {
-                                    1.0
-                                };
-                                let rgba = sample_decal_rgba(du, dv);
-                                let eff_cov = (angle_w * op_c).clamp(0.0, 1.0);
-                                let depth = rel.dot(fwd);
-                                let score = facing * (rgba[3] + 0.01);
-                                if rgba[3] <= 1e-4 || eff_cov <= 1e-4 {
-                                    continue;
-                                }
-                                let closer = depth < proj_depth[idx] - ray_eps * 2.0;
-                                let tied_better = (depth - proj_depth[idx]).abs() <= ray_eps * 2.0 && score > proj_score[idx];
-                                if !proj_hit[idx] || closer || tied_better {
-                                    proj_hit[idx] = true;
-                                    proj_depth[idx] = depth;
-                                    proj_score[idx] = score;
-                                    proj_cov[idx] = eff_cov;
-                                    proj_rgba[idx] = rgba;
-                                    if project_height { proj_h[idx] = sample_decal_f32(d_h, du, dv); }
-                                    if project_rough { proj_r[idx] = sample_decal_f32(d_r, du, dv); }
-                                    if project_metallic { proj_m[idx] = sample_decal_f32(d_m, du, dv); }
-                                    if project_emissive { proj_em[idx] = sample_decal_rgb3(d_em, du, dv); }
+                                for &(p_origin, p_fwd, p_right, p_up) in &proj_passes[..n_passes] {
+                                    let rel = wp - p_origin;
+                                    let du = rel.dot(p_right) * inv_w + 0.5;
+                                    let dv = 0.5 - rel.dot(p_up) * inv_h;
+                                    if du < 0.0 || du > 1.0 || dv < 0.0 || dv > 1.0 {
+                                        continue;
+                                    }
+                                    // Respect flat_shading & geometric face orientation so side walls of flat meshes never catch corner bleed!
+                                    if tri_n.dot(-p_fwd) <= 1e-4 {
+                                        continue;
+                                    }
+                                    let wn = if mesh.flat_shading {
+                                        tri_n
+                                    } else {
+                                        (na * b0 + nb * b1 + nc * b2).norm_or(tri_n)
+                                    };
+                                    let facing = wn.dot(-p_fwd);
+                                    if facing <= cos_min {
+                                        continue;
+                                    }
+                                    // 3D BVH occlusion test toward projector (-p_fwd): blocks projection onto hidden inner walls / rear layers!
+                                    if bvh.occluded(wp + tri_n * ray_eps, -p_fwd, occ_dist) {
+                                        continue;
+                                    }
+                                    let angle_w = if cos_full > cos_min + 1e-5 {
+                                        let t = ((facing - cos_min) / (cos_full - cos_min)).clamp(0.0, 1.0);
+                                        t * t * (3.0 - 2.0 * t)
+                                    } else {
+                                        1.0
+                                    };
+                                    let rgba = sample_decal_rgba(du, dv);
+                                    let eff_cov = (angle_w * op_c).clamp(0.0, 1.0);
+                                    let depth = rel.dot(p_fwd);
+                                    let score = facing * (rgba[3] + 0.01);
+                                    if rgba[3] <= 1e-4 || eff_cov <= 1e-4 {
+                                        continue;
+                                    }
+                                    let closer = depth < proj_depth[idx] - ray_eps * 2.0;
+                                    let tied_better = (depth - proj_depth[idx]).abs() <= ray_eps * 2.0 && score > proj_score[idx];
+                                    if !proj_hit[idx] || closer || tied_better {
+                                        proj_hit[idx] = true;
+                                        proj_depth[idx] = depth;
+                                        proj_score[idx] = score;
+                                        proj_cov[idx] = eff_cov;
+                                        proj_rgba[idx] = rgba;
+                                        if project_height { proj_h[idx] = sample_decal_f32(d_h, du, dv); }
+                                        if project_rough { proj_r[idx] = sample_decal_f32(d_r, du, dv); }
+                                        if project_metallic { proj_m[idx] = sample_decal_f32(d_m, du, dv); }
+                                        if project_emissive { proj_em[idx] = sample_decal_rgb3(d_em, du, dv); }
+                                    }
                                 }
                             }
                         }
@@ -5071,7 +5302,453 @@ impl TexCanvas {
             "origin": origin.to_arr(),
             "dir": fwd.to_arr(),
             "size": [width, height],
+            "mirror_x": mirror_x,
             "padding": pad,
+        }))
+    }
+
+    /// Seamless 360° normal-weighted multi-view projection (`tex_project_multiview`, Pillar 5.2)!
+    /// Accumulates multiple orthographic views (Front/Left/Right/Back/Top) weighted by `max(0, dot(N, -dir))^blend_power`
+    /// in a single normalized pass so seams between front & side projections blend invisibly!
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_multiview_from_mesh(
+        &mut self,
+        scene: &SceneData,
+        target_parts: &[String],
+        views: &mut [(TexCanvas, crate::math::Vec3, crate::math::Vec3, crate::math::Vec3, f32, f32, bool, f32)],
+        blend_power: f32,
+        opacity: f32,
+        padding: u32,
+    ) -> Result<Value, String> {
+        if target_parts.is_empty() || views.is_empty() {
+            return Err("tex_project_multiview requires target parts and at least 1 view".into());
+        }
+        let mut bounds = crate::math::Aabb::empty();
+        for pn in target_parts {
+            let p = scene.parts.get(pn).ok_or_else(|| format!("part '{pn}' not found"))?;
+            if p.mesh.is_empty() { continue; }
+            if p.mesh.uvs.len() != p.mesh.positions.len() {
+                return Err(format!("part '{pn}' has no UVs — run uv_unwrap first"));
+            }
+            bounds = bounds.union(&p.mesh.bbox());
+        }
+        if !bounds.is_valid() {
+            return Err("tex_project_multiview target parts have no geometry".into());
+        }
+        let mut bvh_scene_holder: Option<SceneData> = None;
+        if target_parts.iter().any(|pn| scene.parts.get(pn).map(|p| !p.visible).unwrap_or(false)) {
+            let mut sc = scene.clone();
+            for pn in target_parts {
+                if let Some(p) = sc.parts.get_mut(pn) { p.visible = true; }
+            }
+            bvh_scene_holder = Some(sc);
+        }
+        let bvh_scene = bvh_scene_holder.as_ref().unwrap_or(scene);
+        let bvh = crate::raytrace::SceneBvh::build(bvh_scene, None, Some(target_parts));
+        let diag = bounds.size().len().max(1e-4);
+        let ray_eps = (diag * 0.0008).clamp(1e-5, 0.004);
+        let occ_dist = (diag * 4.0).max(1.0);
+        let bp = blend_power.clamp(0.5, 12.0);
+        let op_c = opacity.clamp(0.0, 1.0);
+        let pad = padding.min(24);
+
+        for (vi, (dc, _, _, _, vw, vh, _, _)) in views.iter_mut().enumerate() {
+            if !vw.is_finite() || *vw <= 0.0 || !vh.is_finite() || *vh <= 0.0 {
+                return Err(format!("tex_project_multiview views[{vi}] width and height must be positive finite numbers"));
+            }
+            while !dc.layer_stack.is_empty() {
+                dc.layer_end(1.0, BlendMode::SourceOver, 0.0)?;
+            }
+            dc.ensure_baked();
+        }
+
+        let wu = self.width as usize;
+        let hu = self.height as usize;
+        let wf = self.width as f32;
+        let hf = self.height as f32;
+        let n_px = wu * hu;
+
+        let mut uv_covered = vec![false; n_px];
+        let mut acc_rgba = vec![[0.0f32; 4]; n_px];
+        let mut acc_w = vec![0.0f32; n_px];
+
+        let view_frames: Vec<(crate::math::Vec3, crate::math::Vec3, crate::math::Vec3, crate::math::Vec3, f32, f32, bool, f32)> = views
+            .iter()
+            .map(|(_, origin, dir, up_hint, w, h, mx, v_op)| {
+                let fwd = dir.norm_or(crate::math::Vec3::new(0.0, 0.0, -1.0));
+                let up_ref = if up_hint.len() > 1e-5 && up_hint.norm_or(crate::math::Vec3::Y).dot(fwd).abs() < 0.995 {
+                    up_hint.norm_or(crate::math::Vec3::Y)
+                } else if fwd.y.abs() < 0.95 {
+                    crate::math::Vec3::Y
+                } else {
+                    crate::math::Vec3::new(0.0, 0.0, -1.0)
+                };
+                let right = fwd.cross(up_ref).norm_or(crate::math::Vec3::X);
+                let up = right.cross(fwd).norm_or(crate::math::Vec3::Y);
+                (*origin, fwd, right, up, 1.0 / *w, 1.0 / *h, *mx, v_op.clamp(0.0, 1.0))
+            })
+            .collect();
+
+        for pn in target_parts {
+            let Some(p) = scene.parts.get(pn) else { continue };
+            if p.mesh.is_empty() || p.mesh.uvs.len() != p.mesh.positions.len() { continue; }
+            let mut mesh = p.mesh.clone();
+            mesh.resolve_periodic_uvs();
+            mesh.ensure_normals();
+            for &[ia, ib, ic] in &mesh.indices {
+                let ua = mesh.uvs[ia as usize];
+                let ub = mesh.uvs[ib as usize];
+                let uc = mesh.uvs[ic as usize];
+                if !(ua[0].is_finite() && ua[1].is_finite() && ub[0].is_finite() && ub[1].is_finite() && uc[0].is_finite() && uc[1].is_finite()) {
+                    continue;
+                }
+                let pa = mesh.positions[ia as usize];
+                let pb = mesh.positions[ib as usize];
+                let pc = mesh.positions[ic as usize];
+                let tri_n = (pb - pa).cross(pc - pa).norm_or(crate::math::Vec3::Y);
+                let na = mesh.normals[ia as usize].norm_or(tri_n);
+                let nb = mesh.normals[ib as usize].norm_or(tri_n);
+                let nc = mesh.normals[ic as usize].norm_or(tri_n);
+
+                let min_u = ua[0].min(ub[0]).min(uc[0]);
+                let max_u = ua[0].max(ub[0]).max(uc[0]);
+                let min_v = ua[1].min(ub[1]).min(uc[1]);
+                let max_v = ua[1].max(ub[1]).max(uc[1]);
+                let cu0 = min_u.floor() as i32;
+                let cu1 = ((max_u - 1e-6).floor().max(min_u.floor()) as i32).min(cu0.saturating_add(4));
+                let cv0 = min_v.floor() as i32;
+                let cv1 = ((max_v - 1e-6).floor().max(min_v.floor()) as i32).min(cv0.saturating_add(4));
+
+                for cv in cv0..=cv1 {
+                    let sv = cv as f32;
+                    for cu in cu0..=cu1 {
+                        let su = cu as f32;
+                        let ax = (ua[0] - su) * wf; let ay = (ua[1] - sv) * hf;
+                        let bx = (ub[0] - su) * wf; let by = (ub[1] - sv) * hf;
+                        let cx = (uc[0] - su) * wf; let cy = (uc[1] - sv) * hf;
+                        let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+                        if area.abs() < 1e-6 { continue; }
+                        let inv_area = 1.0 / area;
+                        let x0 = (ax.min(bx).min(cx).floor() as i32).max(0);
+                        let x1 = (ax.max(bx).max(cx).ceil() as i32).min(wu as i32 - 1);
+                        let y0 = (ay.min(by).min(cy).floor() as i32).max(0);
+                        let y1 = (ay.max(by).max(cy).ceil() as i32).min(hu as i32 - 1);
+                        if x0 > x1 || y0 > y1 { continue; }
+                        for py in y0..=y1 {
+                            let sy_p = py as f32 + 0.5;
+                            let row = py as usize * wu;
+                            for px in x0..=x1 {
+                                let sx_p = px as f32 + 0.5;
+                                let w0 = ((bx - sx_p) * (cy - sy_p) - (cx - sx_p) * (by - sy_p)) * inv_area;
+                                let w1 = ((cx - sx_p) * (ay - sy_p) - (ax - sx_p) * (cy - sy_p)) * inv_area;
+                                let w2 = 1.0 - w0 - w1;
+                                if w0 < -1e-3 || w1 < -1e-3 || w2 < -1e-3 { continue; }
+                                let idx = row + px as usize;
+                                uv_covered[idx] = true;
+                                let ws = (w0.max(0.0) + w1.max(0.0) + w2.max(0.0)).max(1e-6);
+                                let (b0, b1, b2) = (w0.max(0.0) / ws, w1.max(0.0) / ws, w2.max(0.0) / ws);
+                                let wp = pa * b0 + pb * b1 + pc * b2;
+                                let wn = if mesh.flat_shading { tri_n } else { (na * b0 + nb * b1 + nc * b2).norm_or(tri_n) };
+                                for (vi_idx, &(origin, fwd, right, up, inv_w, inv_h, mx, v_op)) in view_frames.iter().enumerate() {
+                                    let facing = wn.dot(-fwd);
+                                    if facing <= 0.08 { continue; }
+                                    let rel = wp - origin;
+                                    let du_raw = rel.dot(right) * inv_w + 0.5;
+                                    let dv = 0.5 - rel.dot(up) * inv_h;
+                                    if du_raw < 0.0 || du_raw > 1.0 || dv < 0.0 || dv > 1.0 { continue; }
+                                    if bvh.occluded(wp + tri_n * ray_eps, -fwd, occ_dist) { continue; }
+                                    let du = if mx { 1.0 - du_raw } else { du_raw };
+                                    let dc = &views[vi_idx].0;
+                                    let dw = dc.width.max(1) as usize;
+                                    let dh = dc.height.max(1) as usize;
+                                    let dx_i = ((du * dw as f32).floor() as usize).min(dw - 1);
+                                    let dy_i = ((dv * dh as f32).floor() as usize).min(dh - 1);
+                                    let o = (dy_i * dw + dx_i) * 4;
+                                    let a = dc.baked_albedo[o + 3] as f32 / 255.0;
+                                    if a <= 1e-4 { continue; }
+                                    let w_view = facing.powf(bp) * a * v_op;
+                                    acc_rgba[idx][0] += (dc.baked_albedo[o] as f32 / 255.0) * w_view;
+                                    acc_rgba[idx][1] += (dc.baked_albedo[o + 1] as f32 / 255.0) * w_view;
+                                    acc_rgba[idx][2] += (dc.baked_albedo[o + 2] as f32 / 255.0) * w_view;
+                                    acc_rgba[idx][3] += a * w_view;
+                                    acc_w[idx] += w_view;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut hit = vec![false; n_px];
+        let mut out_rgba = vec![[0.0f32; 4]; n_px];
+        let mut direct_hits = 0usize;
+        for i in 0..n_px {
+            if acc_w[i] > 1e-5 {
+                let inv = 1.0 / acc_w[i];
+                out_rgba[i] = [
+                    (acc_rgba[i][0] * inv).clamp(0.0, 1.0),
+                    (acc_rgba[i][1] * inv).clamp(0.0, 1.0),
+                    (acc_rgba[i][2] * inv).clamp(0.0, 1.0),
+                    (acc_rgba[i][3] * inv).clamp(0.0, 1.0),
+                ];
+                hit[i] = true;
+                direct_hits += 1;
+            }
+        }
+        if pad > 0 && direct_hits > 0 {
+            let mut dist = vec![u16::MAX; n_px];
+            let mut q: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+            for i in 0..n_px {
+                if hit[i] { dist[i] = 0; q.push_back(i); }
+            }
+            while let Some(idx) = q.pop_front() {
+                if dist[idx] >= pad as u16 { continue; }
+                let x = (idx % wu) as isize;
+                let y = (idx / wu) as isize;
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let tx = x + dx; let ty = y + dy;
+                    if tx < 0 || tx >= wu as isize || ty < 0 || ty >= hu as isize { continue; }
+                    let ni = ty as usize * wu + tx as usize;
+                    if !uv_covered[ni] && dist[ni] == u16::MAX {
+                        dist[ni] = dist[idx] + 1;
+                        hit[ni] = true;
+                        out_rgba[ni] = out_rgba[idx];
+                        q.push_back(ni);
+                    }
+                }
+            }
+        }
+
+        let clip_data = self.clip_stack.last().map(|m| m.data().to_vec());
+        let dst = if let Some(top) = self.layer_stack.last_mut() { top } else { &mut self.base };
+        let alb_data = dst.albedo.data_mut();
+        let mut written = 0usize;
+        for i in 0..n_px {
+            if !hit[i] { continue; }
+            let mut cov = op_c;
+            if let Some(ref cd) = clip_data {
+                cov *= cd[i] as f32 / 255.0;
+                if cov <= 1e-4 { continue; }
+            }
+            composite_straight_rgba(alb_data, i * 4, out_rgba[i], cov, ScalarBlend::Replace);
+            written += 1;
+        }
+        if written > 0 {
+            self.dirty = true;
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "cmd": "tex_project_multiview",
+            "name": self.name,
+            "views_used": views.len(),
+            "projected_px": direct_hits,
+            "written_px": written,
+            "covered_pct": ((direct_hits as f64 / n_px.max(1) as f64) * 1000.0).round() / 10.0,
+        }))
+    }
+
+    /// Rasterize a mesh's semantic vertex zone(s) into a UV-space mask (`tex_zone_mask`, Pillar 5.3)!
+    /// Stores the mask into `self.zone_masks[mask_name]` (immediately usable as `zone("name")` and `zmask` in `tex_expr`!)
+    /// and optionally writes it to a channel or activates it as a `tiny-skia` clip mask!
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake_zone_mask_from_mesh(
+        &mut self,
+        scene: &SceneData,
+        part_name: &str,
+        zone_spec: &str,
+        mask_name: &str,
+        feather_hops: u32,
+        blur_px: f32,
+        padding: u32,
+        write_channel: Option<&str>,
+    ) -> Result<Value, String> {
+        let p = scene.parts.get(part_name).ok_or_else(|| format!("part '{part_name}' not found"))?;
+        if p.mesh.is_empty() || p.mesh.uvs.len() != p.mesh.positions.len() {
+            return Err(format!("part '{part_name}' has no UVs — run uv_unwrap first"));
+        }
+        let z_weights = crate::aaa_modeling::build_zone_weight_mask(&p.mesh, zone_spec, feather_hops)?;
+        let mut mesh = p.mesh.clone();
+        mesh.resolve_periodic_uvs();
+        let v_weights: Vec<f32> = if mesh.positions.len() == z_weights.len() {
+            z_weights
+        } else {
+            crate::aaa_modeling::build_zone_weight_mask(&mesh, zone_spec, feather_hops)?
+        };
+
+        let wu = self.width as usize;
+        let hu = self.height as usize;
+        let wf = self.width as f32;
+        let hf = self.height as f32;
+        let n_px = wu * hu;
+        let mut mask_buf = vec![0.0f32; n_px];
+        let mut covered = vec![false; n_px];
+
+        for &[ia, ib, ic] in &mesh.indices {
+            let ua = mesh.uvs[ia as usize];
+            let ub = mesh.uvs[ib as usize];
+            let uc = mesh.uvs[ic as usize];
+            if !(ua[0].is_finite() && ua[1].is_finite() && ub[0].is_finite() && ub[1].is_finite() && uc[0].is_finite() && uc[1].is_finite()) {
+                continue;
+            }
+            let va = v_weights[ia as usize];
+            let vb = v_weights[ib as usize];
+            let vc = v_weights[ic as usize];
+            let min_u = ua[0].min(ub[0]).min(uc[0]);
+            let max_u = ua[0].max(ub[0]).max(uc[0]);
+            let min_v = ua[1].min(ub[1]).min(uc[1]);
+            let max_v = ua[1].max(ub[1]).max(uc[1]);
+            let cu0 = min_u.floor() as i32;
+            let cu1 = ((max_u - 1e-6).floor().max(min_u.floor()) as i32).min(cu0.saturating_add(4));
+            let cv0 = min_v.floor() as i32;
+            let cv1 = ((max_v - 1e-6).floor().max(min_v.floor()) as i32).min(cv0.saturating_add(4));
+            for cv in cv0..=cv1 {
+                let sv = cv as f32;
+                for cu in cu0..=cu1 {
+                    let su = cu as f32;
+                    let ax = (ua[0] - su) * wf; let ay = (ua[1] - sv) * hf;
+                    let bx = (ub[0] - su) * wf; let by = (ub[1] - sv) * hf;
+                    let cx = (uc[0] - su) * wf; let cy = (uc[1] - sv) * hf;
+                    let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+                    if area.abs() < 1e-6 { continue; }
+                    let inv_area = 1.0 / area;
+                    let x0 = (ax.min(bx).min(cx).floor() as i32).max(0);
+                    let x1 = (ax.max(bx).max(cx).ceil() as i32).min(wu as i32 - 1);
+                    let y0 = (ay.min(by).min(cy).floor() as i32).max(0);
+                    let y1 = (ay.max(by).max(cy).ceil() as i32).min(hu as i32 - 1);
+                    if x0 > x1 || y0 > y1 { continue; }
+                    for py in y0..=y1 {
+                        let sy_p = py as f32 + 0.5;
+                        let row = py as usize * wu;
+                        for px in x0..=x1 {
+                            let sx_p = px as f32 + 0.5;
+                            let w0 = ((bx - sx_p) * (cy - sy_p) - (cx - sx_p) * (by - sy_p)) * inv_area;
+                            let w1 = ((cx - sx_p) * (ay - sy_p) - (ax - sx_p) * (cy - sy_p)) * inv_area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -1e-3 || w1 < -1e-3 || w2 < -1e-3 { continue; }
+                            let idx = row + px as usize;
+                            let ws = (w0.max(0.0) + w1.max(0.0) + w2.max(0.0)).max(1e-6);
+                            let val = ((va * w0.max(0.0) + vb * w1.max(0.0) + vc * w2.max(0.0)) / ws).clamp(0.0, 1.0);
+                            covered[idx] = true;
+                            mask_buf[idx] = mask_buf[idx].max(val);
+                        }
+                    }
+                }
+            }
+        }
+
+        let pad = padding.min(24);
+        if pad > 0 {
+            let mut dist = vec![u16::MAX; n_px];
+            let mut q: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+            for i in 0..n_px {
+                if covered[i] { dist[i] = 0; q.push_back(i); }
+            }
+            while let Some(idx) = q.pop_front() {
+                if dist[idx] >= pad as u16 { continue; }
+                let x = (idx % wu) as isize;
+                let y = (idx / wu) as isize;
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let tx = x + dx; let ty = y + dy;
+                    if tx < 0 || tx >= wu as isize || ty < 0 || ty >= hu as isize { continue; }
+                    let ni = ty as usize * wu + tx as usize;
+                    if dist[ni] == u16::MAX {
+                        dist[ni] = dist[idx] + 1;
+                        mask_buf[ni] = mask_buf[idx];
+                        q.push_back(ni);
+                    }
+                }
+            }
+        }
+
+        let rad = blur_px.round().clamp(0.0, 24.0) as isize;
+        if rad > 0 {
+            let mut tmp = vec![0.0f32; n_px];
+            for _ in 0..2 {
+                for y in 0..hu {
+                    let row = y * wu;
+                    for x in 0..wu {
+                        let mut acc = 0.0f32;
+                        let mut cnt = 0.0f32;
+                        for dx in -rad..=rad {
+                            let nx = (x as isize + dx).clamp(0, wu as isize - 1) as usize;
+                            acc += mask_buf[row + nx];
+                            cnt += 1.0;
+                        }
+                        tmp[row + x] = acc / cnt;
+                    }
+                }
+                for y in 0..hu {
+                    for x in 0..wu {
+                        let mut acc = 0.0f32;
+                        let mut cnt = 0.0f32;
+                        for dy in -rad..=rad {
+                            let ny = (y as isize + dy).clamp(0, hu as isize - 1) as usize;
+                            acc += tmp[ny * wu + x];
+                            cnt += 1.0;
+                        }
+                        mask_buf[y * wu + x] = acc / cnt;
+                    }
+                }
+            }
+        }
+
+        let nz_px = mask_buf.iter().filter(|&&v| v > 0.02).count();
+        self.zone_masks.insert(mask_name.to_string(), mask_buf.clone());
+        self.active_zone_mask = mask_name.to_string();
+
+        if let Some(ch) = write_channel {
+            let chl = ch.trim().to_ascii_lowercase();
+            match chl.as_str() {
+                "" | "mask" => {}
+                "clip" => {
+                    let mut m = Mask::new(self.width, self.height).ok_or("failed to create clip mask")?;
+                    for (dst_b, &v) in m.data_mut().iter_mut().zip(mask_buf.iter()) {
+                        *dst_b = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                    self.clip_stack.push(m);
+                }
+                "albedo" | "color" => {
+                    let dst = if let Some(top) = self.layer_stack.last_mut() { top } else { &mut self.base };
+                    let d = dst.albedo.data_mut();
+                    for (i, &v) in mask_buf.iter().enumerate() {
+                        let u = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        d[i * 4] = u; d[i * 4 + 1] = u; d[i * 4 + 2] = u; d[i * 4 + 3] = 255;
+                    }
+                    self.dirty = true;
+                }
+                "height" => {
+                    let dst = if let Some(top) = self.layer_stack.last_mut() { top } else { &mut self.base };
+                    dst.height.copy_from_slice(&mask_buf);
+                    dst.h_mask.fill(1.0);
+                    self.has_external_normal = false;
+                    self.dirty = true;
+                }
+                "rough" | "roughness" => {
+                    let dst = if let Some(top) = self.layer_stack.last_mut() { top } else { &mut self.base };
+                    dst.rough.copy_from_slice(&mask_buf);
+                    dst.r_mask.fill(1.0);
+                    self.dirty = true;
+                }
+                "metallic" | "metal" => {
+                    let dst = if let Some(top) = self.layer_stack.last_mut() { top } else { &mut self.base };
+                    dst.metallic.copy_from_slice(&mask_buf);
+                    dst.m_mask.fill(1.0);
+                    self.dirty = true;
+                }
+                other => return Err(format!("unknown tex_zone_mask channel '{other}'; valid: mask, clip, albedo, height, rough, metallic")),
+            }
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "cmd": "tex_zone_mask",
+            "name": self.name,
+            "part": part_name,
+            "zone": zone_spec,
+            "mask_name": mask_name,
+            "active_px": nz_px,
+            "covered_pct": ((nz_px as f64 / n_px.max(1) as f64) * 1000.0).round() / 10.0,
+            "expr_usage": format!("zone(\"{mask_name}\") or zmask"),
         }))
     }
 
@@ -5695,19 +6372,227 @@ pub fn resize_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> V
 }
 
 /// Render crisp UV triangle wireframe guide for a 3D mesh (for UV-guided 2D painting!).
+#[allow(dead_code)]
+#[allow(dead_code)]
 pub fn render_uv_guide(mesh: &Mesh, size: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    render_uv_guide_ex(mesh, size, "none", None, true)
+}
+
+/// Upgraded photographic UV guide (`tex_uv_guide`): optionally renders an AO, Curvature, Thickness,
+/// Albedo, or Semantic Zones background underneath the UV wireframe + zone labels so AI sees eyes,
+/// nostrils, lips, ears, and folds like a flattened photographic mold in 2D!
+pub fn render_uv_guide_ex(
+    mesh: &Mesh,
+    size: u32,
+    background: &str,
+    canvas_opt: Option<&TexCanvas>,
+    show_zones: bool,
+) -> Result<(u32, u32, Vec<u8>), String> {
     if mesh.uvs.len() != mesh.positions.len() || mesh.uvs.is_empty() {
         return Err("part has no UVs (run uv_unwrap first)".into());
     }
     let sz = size.clamp(128, 2048);
+    let bg_mode = background.trim().to_ascii_lowercase();
+    if !matches!(bg_mode.as_str(), "" | "none" | "grid" | "ao" | "curv" | "curvature" | "thickness" | "thick" | "albedo" | "color" | "zones") {
+        return Err(format!("unknown tex_uv_guide background '{background}'; valid: none, ao, curv, thickness, albedo, zones"));
+    }
+    let has_photo_bg = !matches!(bg_mode.as_str(), "" | "none" | "grid");
+
     let mut pm = Pixmap::new(sz, sz).ok_or("alloc uv_guide pixmap failed")?;
     pm.fill(Color::from_rgba8(20, 24, 34, 255));
     let sf = sz as f32;
+    let szu = sz as usize;
+
+    // 1) Optional photographic background in UV space (from canvas OR live-computed mesh AO/curvature/albedo/zones!)
+    if has_photo_bg {
+        let mut bg_rgb = vec![[20u8, 24, 34]; szu * szu];
+        let mut filled_from_canvas = false;
+        if let Some(c) = canvas_opt {
+            let cw = c.width as usize;
+            let ch = c.height as usize;
+            if cw > 0 && ch > 0 {
+                match bg_mode.as_str() {
+                    "ao" if c.base.ao.len() == cw * ch => {
+                        for y in 0..szu {
+                            let sy = (y * ch / szu).min(ch - 1);
+                            for x in 0..szu {
+                                let sx = (x * cw / szu).min(cw - 1);
+                                let v = (c.base.ao[sy * cw + sx].clamp(0.0, 1.0) * 235.0 + 18.0).min(255.0) as u8;
+                                bg_rgb[y * szu + x] = [v, v, (v as f32 * 0.98) as u8];
+                            }
+                        }
+                        filled_from_canvas = true;
+                    }
+                    "curv" | "curvature" if c.mesh_curvature.len() == cw * ch && c.has_mesh_bake => {
+                        for y in 0..szu {
+                            let sy = (y * ch / szu).min(ch - 1);
+                            for x in 0..szu {
+                                let sx = (x * cw / szu).min(cw - 1);
+                                let cv = c.mesh_curvature[sy * cw + sx].clamp(0.0, 1.0);
+                                let v = (cv * 255.0) as u8;
+                                bg_rgb[y * szu + x] = [v, v, v];
+                            }
+                        }
+                        filled_from_canvas = true;
+                    }
+                    "thickness" | "thick" if c.mesh_thickness.len() == cw * ch && c.has_mesh_bake => {
+                        for y in 0..szu {
+                            let sy = (y * ch / szu).min(ch - 1);
+                            for x in 0..szu {
+                                let sx = (x * cw / szu).min(cw - 1);
+                                let tv = c.mesh_thickness[sy * cw + sx].clamp(0.0, 1.0);
+                                // Warm subsurface tint: thin = glowing salmon-orange, thick = deep cool gray
+                                let r = (255.0 * (1.0 - tv * 0.65)).clamp(0.0, 255.0) as u8;
+                                let g = (145.0 * (1.0 - tv * 0.45) + 40.0).clamp(0.0, 255.0) as u8;
+                                let b = (90.0 + tv * 95.0).clamp(0.0, 255.0) as u8;
+                                bg_rgb[y * szu + x] = [r, g, b];
+                            }
+                        }
+                        filled_from_canvas = true;
+                    }
+                    "albedo" | "color" => {
+                        let alb = c.base.albedo.data();
+                        for y in 0..szu {
+                            let sy = (y * ch / szu).min(ch - 1);
+                            for x in 0..szu {
+                                let sx = (x * cw / szu).min(cw - 1);
+                                let o = (sy * cw + sx) * 4;
+                                let a = alb[o + 3] as f32 / 255.0;
+                                if a > 0.02 {
+                                    let inv = 1.0 / a;
+                                    bg_rgb[y * szu + x] = [
+                                        (alb[o] as f32 * inv).clamp(0.0, 255.0) as u8,
+                                        (alb[o + 1] as f32 * inv).clamp(0.0, 255.0) as u8,
+                                        (alb[o + 2] as f32 * inv).clamp(0.0, 255.0) as u8,
+                                    ];
+                                }
+                            }
+                        }
+                        filled_from_canvas = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !filled_from_canvas {
+            // Compute instant per-vertex visual signal directly from the 3D mesh and rasterize into UV space!
+            let nv = mesh.positions.len();
+            let mut m_tmp = mesh.clone();
+            m_tmp.ensure_normals();
+            let wg = crate::aaa_modeling::WeldedGraph::build(&m_tmp);
+            let ng = wg.gid_pos.len();
+            let mut g_norm = vec![crate::math::Vec3::ZERO; ng];
+            for (vi, &n) in m_tmp.normals.iter().enumerate() {
+                g_norm[wg.vert_gid[vi]] += n;
+            }
+            for n in &mut g_norm { *n = n.norm_or(crate::math::Vec3::Y); }
+
+            let mut vert_col: Vec<[f32; 3]> = vec![[0.5, 0.5, 0.5]; nv];
+            match bg_mode.as_str() {
+                "ao" | "curv" | "curvature" | "thickness" | "thick" => {
+                    let mut g_val = vec![0.5f32; ng];
+                    for g in 0..ng {
+                        let nbs = &wg.adj[g];
+                        if nbs.is_empty() { continue; }
+                        let p0 = wg.gid_pos[g];
+                        let n0 = g_norm[g];
+                        let mut acc = 0.0f32;
+                        for &nb in nbs {
+                            let dp = wg.gid_pos[nb] - p0;
+                            let len = dp.len().max(1e-6);
+                            let pos_term = (-dp).dot(n0) / len;
+                            let nrm_term = (g_norm[nb] - n0).dot(dp) / len;
+                            acc += pos_term * 0.65 + nrm_term * 0.35;
+                        }
+                        let mean_s = acc / nbs.len() as f32;
+                        // For "ao": darken crevices (mean_s < 0 -> low AO); for "curv": 0.5 mid-gray, >0.5 ridges, <0.5 valleys!
+                        g_val[g] = if bg_mode == "ao" {
+                            (0.84 + 0.52 * (mean_s * 3.0).tanh()).clamp(0.10, 1.0)
+                        } else {
+                            (0.5 + 0.5 * (mean_s * 3.2).tanh()).clamp(0.0, 1.0)
+                        };
+                    }
+                    for vi in 0..nv {
+                        let v = g_val[wg.vert_gid[vi]];
+                        vert_col[vi] = [v, v, v];
+                    }
+                }
+                "zones" => {
+                    let palette: [[f32; 3]; 12] = [
+                        [0.86, 0.42, 0.36], [0.36, 0.72, 0.86], [0.46, 0.80, 0.44], [0.88, 0.70, 0.30],
+                        [0.72, 0.46, 0.86], [0.32, 0.82, 0.72], [0.90, 0.52, 0.68], [0.62, 0.78, 0.34],
+                        [0.52, 0.58, 0.90], [0.88, 0.56, 0.32], [0.40, 0.68, 0.56], [0.80, 0.62, 0.76],
+                    ];
+                    vert_col.fill([0.24, 0.27, 0.33]);
+                    for (zi, vs) in mesh.zones.values().enumerate() {
+                        let col = palette[zi % palette.len()];
+                        for &v in vs {
+                            if (v as usize) < nv { vert_col[v as usize] = col; }
+                        }
+                    }
+                }
+                _ => {
+                    // Albedo / vertex colors
+                    for vi in 0..nv {
+                        vert_col[vi] = mesh.colors.get(vi).copied().unwrap_or([0.75, 0.75, 0.75]);
+                    }
+                }
+            }
+            for &[ia, ib, ic] in &m_tmp.indices {
+                let [a, b, c] = m_tmp.tri_uvs(ia, ib, ic);
+                let ca = vert_col[ia as usize];
+                let cb = vert_col[ib as usize];
+                let cc = vert_col[ic as usize];
+                let min_u = a[0].min(b[0]).min(c[0]).floor();
+                let min_v = a[1].min(b[1]).min(c[1]).floor();
+                let ta = [a[0] - min_u, a[1] - min_v];
+                let tb = [b[0] - min_u, b[1] - min_v];
+                let tc = [c[0] - min_u, c[1] - min_v];
+                let ax = ta[0] * sf; let ay = ta[1] * sf;
+                let bx = tb[0] * sf; let by = tb[1] * sf;
+                let cx = tc[0] * sf; let cy = tc[1] * sf;
+                let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+                if area.abs() < 1e-4 { continue; }
+                let inv_area = 1.0 / area;
+                let x0 = (ax.min(bx).min(cx).floor() as i32).max(0);
+                let x1 = (ax.max(bx).max(cx).ceil() as i32).min(sz as i32 - 1);
+                let y0 = (ay.min(by).min(cy).floor() as i32).max(0);
+                let y1 = (ay.max(by).max(cy).ceil() as i32).min(sz as i32 - 1);
+                for py in y0..=y1 {
+                    let sy_p = py as f32 + 0.5;
+                    let row = py as usize * szu;
+                    for px in x0..=x1 {
+                        let sx_p = px as f32 + 0.5;
+                        let w0 = ((bx - sx_p) * (cy - sy_p) - (cx - sx_p) * (by - sy_p)) * inv_area;
+                        let w1 = ((cx - sx_p) * (ay - sy_p) - (ax - sx_p) * (cy - sy_p)) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3 {
+                            let ws = (w0.max(0.0) + w1.max(0.0) + w2.max(0.0)).max(1e-6);
+                            let (b0, b1, b2) = (w0.max(0.0) / ws, w1.max(0.0) / ws, w2.max(0.0) / ws);
+                            bg_rgb[row + px as usize] = [
+                                ((ca[0] * b0 + cb[0] * b1 + cc[0] * b2).clamp(0.0, 1.0) * 255.0) as u8,
+                                ((ca[1] * b0 + cb[1] * b1 + cc[1] * b2).clamp(0.0, 1.0) * 255.0) as u8,
+                                ((ca[2] * b0 + cb[2] * b1 + cc[2] * b2).clamp(0.0, 1.0) * 255.0) as u8,
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+        let pm_data = pm.data_mut();
+        for i in 0..(szu * szu) {
+            let o = i * 4;
+            pm_data[o] = bg_rgb[i][0];
+            pm_data[o + 1] = bg_rgb[i][1];
+            pm_data[o + 2] = bg_rgb[i][2];
+            pm_data[o + 3] = 255;
+        }
+    }
 
     // 8x8 background blueprint grid
     let mut gp = Paint::default();
     gp.anti_alias = true;
-    gp.set_color_rgba8(44, 54, 72, 255);
+    gp.set_color_rgba8(64, 82, 108, if has_photo_bg { 90 } else { 255 });
     let gst = Stroke { width: 1.0, ..Stroke::default() };
     let mut gpb = PathBuilder::new();
     for i in 1..8 {
@@ -5722,15 +6607,19 @@ pub fn render_uv_guide(mesh: &Mesh, size: u32) -> Result<(u32, u32, Vec<u8>), St
     // Fill triangles lightly & stroke edges crisply
     let mut fp = Paint::default();
     fp.anti_alias = true;
-    fp.set_color_rgba8(72, 168, 232, 42);
+    fp.set_color_rgba8(72, 168, 232, if has_photo_bg { 0 } else { 42 });
     let mut ep = Paint::default();
     ep.anti_alias = true;
-    ep.set_color_rgba8(135, 224, 255, 215);
-    let est = Stroke { width: 1.1, ..Stroke::default() };
+    ep.set_color_rgba8(
+        if has_photo_bg { 38 } else { 120 },
+        if has_photo_bg { 148 } else { 224 },
+        if has_photo_bg { 210 } else { 255 },
+        if has_photo_bg { 155 } else { 215 },
+    );
+    let est = Stroke { width: if has_photo_bg { 0.85 } else { 1.1 }, ..Stroke::default() };
     let mut pb = PathBuilder::new();
     for &[ia, ib, ic] in &mesh.indices {
         let [a, b, c] = mesh.tri_uvs(ia, ib, ic);
-        // Coherent per-triangle tile shift (never wraps individual vertices across opposite borders!)
         let min_u = a[0].min(b[0]).min(c[0]).floor();
         let min_v = a[1].min(b[1]).min(c[1]).floor();
         let ta = [a[0] - min_u, a[1] - min_v];
@@ -5752,7 +6641,9 @@ pub fn render_uv_guide(mesh: &Mesh, size: u32) -> Result<(u32, u32, Vec<u8>), St
         }
     }
     if let Some(p) = pb.finish() {
-        pm.fill_path(&p, &fp, FillRule::Winding, Transform::identity(), None);
+        if !has_photo_bg {
+            pm.fill_path(&p, &fp, FillRule::Winding, Transform::identity(), None);
+        }
         pm.stroke_path(&p, &ep, &est, Transform::identity(), None);
     }
 
@@ -5769,7 +6660,52 @@ pub fn render_uv_guide(mesh: &Mesh, size: u32) -> Result<(u32, u32, Vec<u8>), St
             out[o + 2] = (src[o + 2] as f32 * inv).min(255.0) as u8;
         }
     }
-    draw_mini_label(&mut out, sz, sz, 8, 8, "UV WIREFRAME (0,0)-(1,1)", [240, 245, 255]);
+    let draw_pill = |buf: &mut [u8], w: u32, h: u32, x0: u32, y0: u32, txt: &str| {
+        let tw = (txt.len() as u32 * 6).saturating_add(6);
+        let px0 = x0.saturating_sub(3);
+        let py0 = y0.saturating_sub(2);
+        let px1 = (px0 + tw).min(w);
+        let py1 = (y0 + 9).min(h);
+        for py in py0..py1 {
+            for px in px0..px1 {
+                let o = ((py * w + px) * 4) as usize;
+                buf[o] = ((buf[o] as u16 * 3 + 18 * 7) / 10) as u8;
+                buf[o + 1] = ((buf[o + 1] as u16 * 3 + 22 * 7) / 10) as u8;
+                buf[o + 2] = ((buf[o + 2] as u16 * 3 + 32 * 7) / 10) as u8;
+            }
+        }
+    };
+    let header = if has_photo_bg {
+        format!("UV GUIDE [{}] (0,0)-(1,1)", bg_mode.to_ascii_uppercase())
+    } else {
+        "UV WIREFRAME (0,0)-(1,1)".to_string()
+    };
+    draw_pill(&mut out, sz, sz, 8, 8, &header);
+    draw_mini_label(&mut out, sz, sz, 8, 8, &header, [255, 248, 210]);
+
+    // Draw semantic zone centroid labels when show_zones=true and zones exist!
+    if show_zones && !mesh.zones.is_empty() && sz >= 256 {
+        let mut placed: Vec<(u32, u32)> = Vec::new();
+        for (zname, vs) in &mesh.zones {
+            let (mut su, mut sv, mut cnt) = (0.0f32, 0.0f32, 0usize);
+            for &vi in vs {
+                if let Some(&uv) = mesh.uvs.get(vi as usize) {
+                    su += uv[0].rem_euclid(1.0);
+                    sv += uv[1].rem_euclid(1.0);
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 { continue; }
+            let cx = ((su / cnt as f32) * sf).clamp(6.0, (sz - 60).max(6) as f32) as u32;
+            let cy = ((sv / cnt as f32) * sf).clamp(20.0, (sz - 14).max(20) as f32) as u32;
+            let collides = placed.iter().any(|&(px, py)| cx.abs_diff(px) < 42 && cy.abs_diff(py) < 12);
+            if !collides {
+                placed.push((cx, cy));
+                draw_pill(&mut out, sz, sz, cx, cy, zname);
+                draw_mini_label(&mut out, sz, sz, cx, cy, zname, [255, 232, 120]);
+            }
+        }
+    }
     Ok((sz, sz, out))
 }
 
